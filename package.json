@@ -1,0 +1,38 @@
+{
+  "name": "arxiv-translator",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev -H 127.0.0.1 -p 3000",
+    "build": "next build",
+    "build:desktop": "node desktop/build.mjs",
+    "start": "next start -H 127.0.0.1 -p 3000",
+    "test": "tsx scripts/test-quality.ts && tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check:layout": "tsx scripts/check-layout.ts",
+    "check:papers": "tsx scripts/check-papers.ts",
+    "check:deepseek": "tsx scripts/test-llm.ts"
+  },
+  "dependencies": {
+    "katex": "^0.19.1",
+    "next": "^15.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tar": "^8.2.1",
+    "undici": "^6.29.1"
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.8",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.7.0"
+  },
+  "overrides": {
+    "postcss": "8.5.35"
+  }
+}

@@ -1,0 +1,166 @@
+import { collectMacroSpecs, scanLatex, type RawSegment } from './scan'
+import { preserveIdentifiers, restorePayload, toReadable } from './restore'
+import { inputExists, paperNames } from './document'
+import { translateTableLabel } from './table-label'
+import type { PaperMeta, Segment } from '../types'
+
+/** Isolated product names and API signatures are meant to stay verbatim.
+ * A paragraph or a table cell containing an explanation still needs a translation. */
+export function literalLabel(kind: Segment['kind'], latex: string) {
+  const text = latex.trim()
+  if (kind === 'heading') return /^[A-Z][A-Za-z0-9.+-]*[a-z][A-Z][A-Za-z0-9.+-]*$/.test(text)
+  if (kind !== 'cell' || !/[A-Za-z0-9_]\s*\(/.test(text)) return false
+  return /^\\texttt\{[^{}\r\n]+\}(?:\s*[,;/]\s*\\texttt\{[^{}\r\n]+\})*$/.test(text)
+}
+
+/**
+ * Older scans included run-in headings and page breaks in prose. Reuse the
+ * prose on either side only if the source, tokens and boundaries still match.
+ * The new scanner's ranges and restorePayload remain authoritative.
+ */
+function splitAtBoundaries(old: Segment, source: string): Segment[] {
+  if (!old.origLatex || !old.zhPayload || (old.kind !== 'para' && old.kind !== 'abstract') ||
+      !/\\(?:subparagraph|paragraph|parabf|clearpage|cleardoublepage|newpage|par)\b/.test(old.origLatex) ||
+      old.origLatex !== source.slice(old.start, old.end)) return []
+  const parts: Segment[] = []
+  let start = old.start
+  let tokenStart = 0
+  let en = old.payload
+  let zh = old.zhPayload
+  const renumber = (value: string) => value.trim().replace(/⟦(\d+)⟧/g, (_, n) => '⟦' + (Number(n) - tokenStart) + '⟧')
+  const add = (end: number, tokenEnd: number, english: string, chinese: string) => {
+    if (!english.trim() || !chinese.trim()) return
+    parts.push({ ...old, start, end, origLatex: source.slice(start, end),
+      tokens: old.tokens.slice(tokenStart, tokenEnd), payload: renumber(english), zhPayload: renumber(chinese) })
+  }
+  for (const [i, token] of old.tokens.entries()) {
+    if (!/^\\(?:subparagraph|paragraph|parabf|clearpage|cleardoublepage|newpage|par)\b/.test(token.raw)) continue
+    const at = source.indexOf(token.raw, start)
+    const marker = '⟦' + i + '⟧'
+    const a = en.indexOf(marker)
+    const b = zh.indexOf(marker)
+    if (at < start || at + token.raw.length > old.end || a < 0 || b < 0) return []
+    add(at, i, en.slice(0, a), zh.slice(0, b))
+    en = en.slice(a + marker.length)
+    zh = zh.slice(b + marker.length)
+    tokenStart = i + 1
+    start = at + token.raw.length
+    while (start < old.end && /\s/.test(source[start])) start++
+  }
+  if (tokenStart) add(old.end, old.tokens.length, en, zh)
+  return parts
+}
+
+// Before prompt fields became one token, their braces and underscores
+// each had a token ID. Reconstruct that exact signature from the *current*
+// source only. A changed field or marker must still fail the cache match.
+function cachedFieldTokens(raw: RawSegment, previous: Segment | null | undefined): RawSegment {
+  if (!previous?.zhPayload || previous.tokens.length <= raw.tokens.length ||
+      !raw.tokens.some(t => t.kind === 'other' && /^(?:\\\{.+\\\}$|[A-Z]\\lowercase\{)/.test(t.raw))) return raw
+  const tokens: RawSegment['tokens'] = []
+  const marker = (t: RawSegment['tokens'][number]) => '⟦' + (tokens.push(t) - 1) + '⟧'
+  const payload = raw.payload.replace(/⟦(\d+)⟧/g, (placeholder, n) => {
+    const t = raw.tokens[Number(n)]
+    if (!t) return placeholder
+    if (t.kind === 'other' && /^[A-Z]\\lowercase\{[a-z]\}(?:~|[ \t]+)[IVXLCDM]+$/.test(t.raw)) {
+      return t.raw.replace(/\\lowercase\{|\}/g, raw => marker({ kind: 'cmd', raw, display: '' }))
+    }
+    if (t.kind !== 'other' || !/^\\\{[A-Za-z](?:[A-Za-z0-9.:-]|\\_){0,79}\\\}$/.test(t.raw)) return marker(t)
+    return t.raw.replace(/\\[{}_]/g, raw => marker({ kind: 'other', raw, display: '' }))
+  })
+  if (payload !== previous.payload || tokens.length !== previous.tokens.length ||
+      tokens.some((t, i) => t.kind !== previous.tokens[i]?.kind || t.raw !== previous.tokens[i].raw)) return raw
+  return { ...raw, payload, tokens }
+}
+
+// An inserted comment can move every paragraph by the same number of bytes.
+// Use only an exact, unique match in the same file. Repeated captions and
+// labels are ambiguous, so they still require a matching source position.
+function uniqueOriginals(cached: Segment[]) {
+  const byFile = new Map<string, Map<string, Segment | null>>()
+  for (const row of cached) {
+    if (!row.origLatex) continue
+    const index = byFile.get(row.file) ?? new Map<string, Segment | null>()
+    index.set(row.origLatex, index.has(row.origLatex) ? null : row)
+    byFile.set(row.file, index)
+  }
+  return byFile
+}
+
+/** Rescan the live source. Byte ranges from an earlier scanner or paper revision are not reusable. */
+export function prepareSegments(sources: Map<string, string>, cached: Segment[], meta: PaperMeta, main: string) {
+  const names = paperNames(sources.values())
+  const macros = collectMacroSpecs(sources.values())
+  // Printed labels in existing translations may occupy one opaque token.
+  // Retain that signature for this manuscript when rereading a paid result.
+  for (const row of cached) {
+    if (!row.zhPayload) continue
+    for (const token of row.tokens) {
+      const name = /^\\([A-Za-z@]+)\{[\s\S]*\}$/.exec(token.raw)?.[1]
+      if (name && macros.get(name)?.mode === 'format') macros.delete(name)
+    }
+  }
+  const previous = new Map(cached.map(s => [s.file + ':' + s.start, s]))
+  const movable = uniqueOriginals(cached)
+  for (const s of cached) {
+    for (const part of splitAtBoundaries(s, sources.get(s.file) ?? '')) {
+      previous.set(part.file + ':' + part.start, part)
+    }
+  }
+  const byFile = new Map<string, Segment[]>()
+  let id = 0
+  for (const [file, source] of sources) {
+    const scan = scanLatex(source, false, undefined, macros, 0, inputExists(sources, main, file))
+    const candidates = movable.get(file)
+    const counts = new Map<string, number>()
+    if (candidates) for (const raw of scan.segments) {
+      const original = source.slice(raw.start, raw.end)
+      counts.set(original, (counts.get(original) ?? 0) + 1)
+    }
+    if (file === main) {
+      meta.title ??= scan.title?.replace(/\\([A-Za-z]+)\b/g, (raw, key: string) => names.get(key) ?? raw)
+      meta.abstract ??= scan.abstract
+      if (!meta.authors?.length) meta.authors = scan.authors
+    }
+    const rows = scan.segments.map(raw => {
+      const origLatex = source.slice(raw.start, raw.end)
+      const direct = previous.get(file + ':' + raw.start)
+      const old = direct?.origLatex === origLatex ? direct :
+        counts.get(origLatex) === 1 ? candidates?.get(origLatex) : undefined
+      raw = cachedFieldTokens(raw, old)
+      for (const t of raw.tokens) {
+        const name = /^\\([A-Za-z]+)(?:\{\})?$/.exec(t.raw)?.[1]
+        if (t.kind === 'cmd' && name && names.has(name)) t.display = names.get(name)!
+      }
+      const row: Segment = { ...raw, file, id: id++, origLatex,
+        enText: toReadable(raw.payload, raw.tokens, 'en'), status: 'pending', attempts: 0 }
+      const label = !old?.reviewed && raw.kind === 'cell' && translateTableLabel(raw.payload, source, raw.start)
+      if (label && (!old?.zhPayload || old.zhPayload === label)) {
+        const restored = restorePayload(label, raw.tokens, origLatex)
+        if (restored.ok) return { ...row, zhPayload: label, zhLatex: restored.latex,
+          zhText: toReadable(label, raw.tokens, 'zh'), status: 'done' as const }
+      }
+      if (!old?.zhPayload && literalLabel(row.kind, origLatex)) {
+        return { ...row, zhLatex: origLatex, zhText: row.enText, status: 'done' as const }
+      }
+      // Earlier scans classified several captions as prose. This is
+      // unambiguous at the original position, but never infer it after a move.
+      if (!old || (old.kind !== raw.kind && !(old === direct && old.kind === 'para' && raw.kind === 'caption')) ||
+        raw.payload !== old.payload || old.tokens.length !== raw.tokens.length ||
+        raw.tokens.some((t, i) => t.raw !== old.tokens[i]?.raw)) return row
+      if (old.zhPayload) {
+        const zhPayload = preserveIdentifiers(raw.payload, old.zhPayload, raw.tokens)
+        const restored = restorePayload(zhPayload, raw.tokens, origLatex)
+        if (restored.ok) Object.assign(row, { status: 'done', attempts: old.attempts, reviewed: old.reviewed || undefined,
+          zhPayload, zhLatex: restored.latex, zhText: toReadable(zhPayload, raw.tokens, 'zh') })
+      } else if (old.status === 'done' && !old.zhPayload && old.zhText === old.enText) {
+        Object.assign(row, { status: 'done', zhLatex: origLatex, zhText: row.enText })
+      } else if (old.status === 'fallback' && old.error) {
+        row.error = old.error
+      }
+      return row
+    })
+    byFile.set(file, rows)
+  }
+  return byFile
+}

@@ -1,0 +1,99 @@
+import type { PaperState, Stage } from './types'
+
+export const STAGE_LABEL: Record<Stage, string> = {
+  queued: '排队中',
+  paused: '已暂停',
+  downloading: '下载源码',
+  parsing: '解析结构',
+  segmenting: '切分段落',
+  translating: '翻译',
+  assembling: '组装',
+  compiling: '编译 PDF',
+  checking: '检查排版',
+  done: '已完成',
+  degraded: '仅对照',
+  failed: '失败',
+}
+
+export const STAGE_ORDER: Stage[] = [
+  'downloading',
+  'parsing',
+  'segmenting',
+  'translating',
+  'assembling',
+  'compiling',
+  'checking',
+]
+
+export const STAGE_DESC: Record<string, string> = {
+  queued: '等待前面的论文处理完成',
+  downloading: '抓取 arXiv e-print 源码包',
+  parsing: '定位主文件与文档类',
+  segmenting: '保护式切段，抽离公式与命令',
+  translating: '逐段翻译，校验占位标记',
+  assembling: '回填译文并注入中文支持',
+  compiling: '测量表格和图文尺寸，生成中文 PDF',
+  checking: '逐页检查 PDF 边界、图表位置与编译警告',
+}
+
+export function badgeClass(stage: Stage): string {
+  if (stage === 'done') return 'badge done'
+  if (stage === 'degraded' || stage === 'paused') return 'badge warn'
+  if (stage === 'failed') return 'badge fail'
+  return 'badge run'
+}
+
+export function needsReview(p: PaperState): boolean {
+  return p.stage === 'done' && (!!p.fallbackCount || !!p.pdfFallbackCount || (!!p.layout && p.layout.status !== 'pass'))
+}
+
+export function paperStatus(p: PaperState) {
+  if (p.stage === 'translating') return '翻译中 ' + p.segmentDone + '/' + p.segmentTotal
+  if (p.stage !== 'done') return p.preview && p.stage === 'degraded' ? '试排失败' : STAGE_LABEL[p.stage]
+  if (p.fallbackCount) return p.preview ? '样张待复核' : '待补译 ' + p.fallbackCount + ' 段'
+  if (p.pdfFallbackCount) return p.preview ? '样张待复核' : 'PDF 中保留原文 ' + p.pdfFallbackCount + ' 段'
+  if (p.layout?.status === 'review') return '排版待复核'
+  if (p.layout?.status === 'partial') return '检查不完整'
+  return p.preview ? '试排完成' : '已完成'
+}
+
+export function authorNames(authors: string[]) {
+  const names = authors.map(a => a.replace(/^center\s+(?=[A-Z])/, '')
+    .replace(/\$\s*\^\s*(?:\{[^{}$]{1,18}\}|[\d*,†‡§¶\s]+|\\(?:ast|dagger|ddagger|star))\s*\$/g, '')
+    .replace(/\s+/g, ' ').trim()).filter(Boolean)
+  return names.slice(0, 5).join('、') + (names.length > 5 ? ' 等' : '')
+}
+
+export function isRunning(stage: Stage): boolean {
+  return stage === 'queued' || STAGE_ORDER.includes(stage)
+}
+
+export function stageIndex(stage: Stage): number {
+  return STAGE_ORDER.indexOf(stage)
+}
+
+export function progressPercent(state: PaperState): number {
+  const idx = stageIndex(state.stage)
+  if (state.stage === 'done' || state.stage === 'degraded') return 100
+  if (state.stage === 'failed') return 100
+  if (idx < 0) return 0
+  const base = (idx / STAGE_ORDER.length) * 100
+  if (state.stage === 'translating' && state.segmentTotal > 0) {
+    const inner = (state.segmentDone / state.segmentTotal) * (100 / STAGE_ORDER.length)
+    return Math.min(99, base + inner)
+  }
+  return base
+}
+
+export function formatTime(iso: string): string {
+  const d = new Date(iso)
+  const diff = Date.now() - d.getTime()
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return `${min} 分钟前`
+  const h = Math.floor(min / 60)
+  if (h < 24) return `${h} 小时前`
+  const day = Math.floor(h / 24)
+  if (day < 30) return `${day} 天前`
+  return d.toLocaleDateString('zh-CN')
+}

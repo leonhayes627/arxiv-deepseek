@@ -1,0 +1,492 @@
+import { decodeTex } from './latex/source'
+import { extract } from 'tar'
+import { paperId, parseArxivId } from './paper-id'
+import { texExtension } from './latex/document'
+import { activeSource, collectFileInputs } from './latex/inputs'
+export { parseArxivId } from './paper-id'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { promisify } from 'node:util'
+import { EnvHttpProxyAgent, fetch } from 'undici'
+import { copyDir, ensureDir, listFiles, renameWithRetry, rmrf } from './fsx'
+import type { PaperMeta } from './types'
+
+const gunzip = promisify(zlib.gunzip)
+
+const UA = 'arxiv-deepseek/1.0 (local paper reader)'
+const MAX_DOWNLOAD = 150 * 1024 * 1024
+const MAX_UNPACKED = 400 * 1024 * 1024
+
+/** arXiv 官方要求客户端礼貌限速 */
+let lastRequest = 0
+let retryAfter = 0
+class RateLimited extends Error {}
+async function politeDelay(minGapMs = 3000) {
+  for (;;) {
+    const now = Date.now()
+    if (retryAfter > now) throw new RateLimited(`arXiv 暂时限制下载，请约 ${Math.ceil((retryAfter - now) / 1000)} 秒后重试。`)
+    const wait = lastRequest + minGapMs - now
+    if (wait <= 0) break
+    await new Promise((r) => setTimeout(r, wait))
+  }
+  lastRequest = Date.now()
+}
+
+export function retryAfterMs(value: string | null, now = Date.now()) {
+  const raw = value?.trim()
+  if (!raw) return null
+  if (/^\d+$/.test(raw)) return Math.min(86400, Number(raw)) * 1000
+  const time = Date.parse(raw)
+  return Number.isFinite(time) ? Math.max(0, Math.min(86400000, time - now)) : null
+}
+
+let arxivAgent: EnvHttpProxyAgent | undefined
+
+function describeRequestError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause = error.cause
+  if (cause instanceof Error) {
+    const code = (cause as NodeJS.ErrnoException).code
+    return [code, cause.message || error.message].filter(Boolean).join(' · ')
+  }
+  return error.message
+}
+
+async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<Buffer> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt < tries; attempt++) {
+    await politeDelay()
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(new Error(`连续 ${idleMs / 1000} 秒未收到数据`)), idleMs)
+    try {
+      arxivAgent ??= new EnvHttpProxyAgent()
+      const res = await fetch(url, {
+        dispatcher: arxivAgent,
+        headers: { 'User-Agent': UA, Accept: '*/*' },
+        signal: ctrl.signal,
+        redirect: 'follow',
+      })
+      if (!res.ok) {
+        await res.body?.cancel()
+        const retry = retryAfterMs(res.headers.get('retry-after'))
+        if (res.status === 429 || (res.status === 503 && retry !== null)) {
+          const gap = Math.max(3000, retry ?? 60000)
+          retryAfter = Math.max(retryAfter, Date.now() + gap)
+          throw new RateLimited(`arXiv 暂时限制下载，请约 ${Math.ceil(gap / 1000)} 秒后重试。`)
+        }
+        if (res.status === 404) throw new Error('NOT_FOUND')
+        throw new Error(`HTTP ${res.status}`)
+      }
+      if (!res.body) throw new Error('服务器返回空文件')
+      timer.refresh()
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for await (const chunk of res.body) {
+        size += chunk.byteLength
+        if (size > MAX_DOWNLOAD) throw new Error('文件超过 150 MB，已停止下载。')
+        chunks.push(chunk)
+        timer.refresh()
+      }
+      if (!chunks.length) throw new Error('服务器返回空文件')
+      return Buffer.concat(chunks)
+    } catch (e) {
+      lastErr = ctrl.signal.aborted ? ctrl.signal.reason : e
+      if (e instanceof RateLimited || (e instanceof Error && (e.message === 'NOT_FOUND' || e.message.includes('150 MB')))) break
+    } finally {
+      clearTimeout(timer)
+    }
+    if (attempt + 1 < tries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('下载失败')
+}
+
+type SourceKind = 'tar' | 'gzip' | 'single-tex' | 'pdf'
+class MissingTexMain extends Error {}
+class UnusableSource extends Error {}
+
+async function importPdf(buffer: Buffer, destDir: string) {
+  if (buffer.length < 64 || !buffer.subarray(-65536).includes('%%EOF')) throw new UnusableSource('原始 PDF 不完整，未开始翻译。')
+  const { createPdfSource } = await import('./pdf-source')
+  const stats = await createPdfSource(buffer, destDir)
+  await fs.writeFile(path.join(destDir, 'pdf-source.json'), JSON.stringify(stats), { flag: 'wx' })
+  return { kind: 'pdf' as const }
+}
+
+type RequestFile = (url: string, tries?: number, idleMs?: number) => Promise<Buffer>
+
+async function publishedPdf(fullId: string, request: RequestFile) {
+  const pdf = await request('https://arxiv.org/pdf/' + fullId, 2)
+  if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new Error('未取得有效的 PDF。')
+  return pdf
+}
+
+/** A few submissions have a TeX cover whose entire body includes one
+ * full-length PDF. Match only an explicit, whole-document include. Never
+ * pick a PDF by size or try to resolve an arbitrary path from TeX. */
+async function sourceAlternative(dir: string, main: Awaited<ReturnType<typeof findMainTex>>) {
+  const text = activeSource(decodeTex(await fs.readFile(path.join(dir, main.rel))))
+  const legacyPlates = main.docClass === 'aastex' && /\\plot(?:one|two)\s*\{[^{}\r\n]+\.(?:e?ps)\s*\}/i.test(text)
+  const legacyJournal = main.docClass === 'svjour' &&
+    /\\includegraphics\*?\s*(?:\[[^\]]{0,512}\]\s*)?\{[^{}\r\n]+\.(?:e?ps)\s*\}/i.test(text)
+  if ((legacyPlates || legacyJournal) &&
+      !(await listFiles(dir)).some(name => path.posix.basename(name).toLowerCase() === main.docClass + '.cls')) {
+    // Old journal classes with PostScript plates may not be available in
+    // current distributions. Prefer the published PDF to losing the plates
+    // or replacing the class. Keep the class if the authors supplied it.
+    const body = text.split(/\\begin\s*\{document\}/, 2)[1]?.split(/\\end\s*\{document\}/, 1)[0]
+    // A TeX cover or an image-only submission is not a text fallback.
+    const prose = body && !body.includes('\\includepdf') &&
+      (/(?:\b[A-Za-z]{2,}\s+){4}[A-Za-z]{2,}\b/.test(body) || /\\(?:input|include|subfile)\b/.test(body))
+    return prose ? 'legacy' : 'published'
+  }
+  if (!text.includes('\\includepdf')) return
+  const begin = /\\begin\s*\{document\}/.exec(text)
+  if (!begin) return
+  const wrapper = /^\s*\\includepdf\s*(?:\[([^\]]{0,512})\]\s*)?\{([^{}]{1,512})\}\s*\\end\s*\{document\}/
+    .exec(text.slice(begin.index + begin[0].length))
+  if (!wrapper) return
+  const options = (wrapper[1] || '').replace(/\s+/g, '')
+  if (!/^pages=(?:-|1-|1-last|\{(?:-|1-|1-last)\})$/.test(options)) return 'published'
+  const target = wrapper[2].trim().replace(/^(?:\.\/)+/, '')
+  if (!/^[\w.() /-]+\.pdf$/i.test(target) || target.split('/').some(part => !part || part === '.' || part === '..')) {
+    return 'published'
+  }
+  const rel = path.posix.join(path.posix.dirname(main.rel), target)
+  if (!(await listFiles(dir)).includes(rel)) return 'published'
+  const file = path.join(dir, rel)
+  if ((await fs.stat(file)).size > MAX_DOWNLOAD) return 'published'
+  const pdf = await fs.readFile(file)
+  if (!pdf.subarray(0, 5).equals(Buffer.from('%PDF-')) || !pdf.subarray(-65536).includes('%%EOF')) return 'published'
+  return pdf
+}
+
+/** Copy only source data from a cached submission into a fresh directory.
+ * The caller can download the published PDF when this returns false. */
+export async function copyCachedSource(from: string, to: string, keepLegacyText = false) {
+  const main = await findMainTex(from)
+  const alternative = await sourceAlternative(from, main)
+  if (alternative === 'published' || (alternative === 'legacy' && !keepLegacyText)) return false
+  if (Buffer.isBuffer(alternative)) {
+    await ensureDir(to)
+    await importPdf(alternative, to)
+  } else await copyDir(from, to)
+  return true
+}
+
+/** Only replace a missing, empty or incomplete source tree. A concurrent
+ * writer must not silently displace a valid source that may already have
+ * matching paid segments. Keep the old directory on the same volume. */
+export async function installSource(staging: string, destDir: string) {
+  const from = path.resolve(staging)
+  const to = path.resolve(destDir)
+  if (path.dirname(from) !== path.dirname(to) || !from.startsWith(to + '-')) {
+    throw new Error('临时源码目录与目标目录不匹配。')
+  }
+  const current = await fs.lstat(to).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  let previous: string | undefined
+  if (current) {
+    if (!current.isDirectory() || current.isSymbolicLink()) throw new Error('论文源码路径已被其他文件占用。')
+    if ((await fs.readdir(to)).length) {
+      try {
+        await findMainTex(to)
+        throw new Error('已有完整论文源码，已停止覆盖。请刷新任务后重试。')
+      } catch (error) {
+        if (!(error instanceof MissingTexMain)) throw error
+      }
+      previous = path.join(await fs.mkdtemp(to + '-incomplete-'), 'source')
+      await renameWithRetry(to, previous)
+    } else {
+      await fs.rmdir(to)
+    }
+  }
+  try {
+    await renameWithRetry(from, to)
+  } catch (error) {
+    if (previous) {
+      try { await renameWithRetry(previous, to) }
+      catch { throw new Error('源码写入失败，原目录已保留在 ' + path.basename(path.dirname(previous)) + '。') }
+    }
+    throw error
+  }
+}
+
+function mediaFailure(error: unknown) {
+  if (error instanceof MissingTexMain || error instanceof UnusableSource) return true
+  const { code, tarCode } = (error ?? {}) as { code?: string; tarCode?: string }
+  return ['Z_BUF_ERROR', 'Z_DATA_ERROR', 'TAR_BAD_ARCHIVE'].includes(code ?? '') || tarCode === 'TAR_BAD_ARCHIVE'
+}
+
+/** 优先源码。原页模式只下载对应版本的官方 PDF，绝不把压缩包中的插画当作整篇论文。 */
+export async function downloadSource(
+  arxivId: string,
+  version: string | undefined,
+  destDir: string,
+  preservePages = false,
+  request: RequestFile = fetchWithRetry,
+): Promise<{ kind: SourceKind }> {
+  const fullId = paperId(arxivId, version)
+  const parsed = parseArxivId(fullId)
+  if (!parsed || paperId(parsed.id, parsed.version) !== fullId) throw new Error('arXiv 编号或版本无效。')
+  await ensureDir(path.dirname(destDir))
+
+  // Only a legacy document with real prose can take this path. Keep the
+  // original extraction intact until PDF text extraction succeeds. Errors
+  // installing the selected source must still surface to the caller.
+  const preferPdf = async () => {
+    const { resolveBin } = await import('./latex/compile')
+    if (!resolveBin('pdftotext')) return
+    const pdf = await publishedPdf(fullId, request).catch(() => undefined)
+    if (!pdf) return
+    const staging = await fs.mkdtemp(destDir + '-published-')
+    try {
+      try {
+        await importPdf(pdf, staging)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code) throw error
+        return
+      }
+      await installSource(staging, destDir)
+      return { kind: 'pdf' as const }
+    } finally {
+      await rmrf(staging)
+    }
+  }
+
+  const stage = async (buffer: Buffer): Promise<{ kind: SourceKind }> => {
+    const staging = await fs.mkdtemp(destDir + '-extract-')
+    try {
+      const result = await unpackSource(buffer, staging)
+      const main = await findMainTex(staging)
+      if (result.kind !== 'pdf') {
+        const alternative = await sourceAlternative(staging, main)
+        if (alternative === 'published') throw new MissingTexMain('原稿需要使用 arXiv 的原版 PDF')
+        if (alternative === 'legacy') {
+          const preferred = await preferPdf()
+          if (preferred) return preferred
+        } else if (alternative) return await stage(alternative)
+      }
+      await installSource(staging, destDir)
+      return result
+    } finally {
+      await rmrf(staging)
+    }
+  }
+
+  const failures: string[] = []
+  if (!preservePages) {
+    for (const host of ['arxiv.org', 'export.arxiv.org']) {
+      let file: Buffer
+      try {
+        file = await request(`https://${host}/src/${fullId}`)
+      } catch (error) {
+        if (error instanceof RateLimited) throw error
+        const detail = describeRequestError(error)
+        failures.push(host + '（' + (detail === 'NOT_FOUND' ? 'HTTP 404' : detail) + '）')
+        if (detail.includes('150 MB')) break
+        continue
+      }
+      try {
+        return await stage(file)
+      } catch (error) {
+        // Do not turn disk failures, unsafe archive paths or extraction
+        // limits into a second job. Only retry invalid or absent media.
+        if (!mediaFailure(error)) throw error
+        failures.push(host + '（' + describeRequestError(error) + '）')
+        if (error instanceof MissingTexMain) break
+      }
+    }
+  }
+
+  let pdf: Buffer
+  try {
+    pdf = await publishedPdf(fullId, request)
+  } catch (error) {
+    if (error instanceof RateLimited) throw error
+    const detail = error instanceof Error && error.message === 'NOT_FOUND'
+      ? '请检查编号和版本。' : describeRequestError(error)
+    const source = failures.length ? '未取得可用源码。' + failures.join('，') + '。' : ''
+    throw new Error(source + '无法读取 arXiv 的 PDF。' + detail)
+  }
+  return stage(pdf)
+}
+
+export async function unpackSource(buf: Buffer, destDir: string) {
+  const gzip = buf[0] === 0x1f && buf[1] === 0x8b
+  const raw = gzip ? await gunzip(buf, { maxOutputLength: MAX_UNPACKED }) : buf
+  const header = raw.subarray(0, 300).toString('latin1').trim()
+  if (/^%PDF-/.test(header)) return importPdf(raw, destDir)
+  if (!raw.length || /^(?:\xEF\xBB\xBF)?<(?:!doctype|html|head|body)/i.test(header)) {
+    throw new UnusableSource('arXiv 没有返回有效的源码，请稍后重试。')
+  }
+
+  const isTar = raw.length >= 512 && (raw.subarray(257, 262).toString('latin1') === 'ustar' ||
+    (raw[0] !== 0 && raw.subarray(0, 100).includes(0) && /^[0-7 ]+\0? ?$/.test(raw.subarray(148, 156).toString('latin1'))))
+  if (!isTar) {
+    if (raw.includes(0)) throw new UnusableSource('不支持的源码包格式。')
+    await fs.writeFile(path.join(destDir, 'main.tex'), raw, { flag: 'wx' })
+    return { kind: gzip ? 'gzip' as const : 'single-tex' as const }
+  }
+
+  let count = 0
+  await extract({
+    input: raw, cwd: destDir, strict: true, maxDepth: 32, preserveOwner: false,
+    filter(name, entry) {
+      if (++count > 15_000) throw new Error('源码包内文件过多。')
+      if (!['File', 'OldFile', 'Directory'].includes(entry.type)) return false
+      if (/^[\\/]|[:\\\0]/.test(name) || name.split('/').includes('..')) {
+        throw new Error('源码包包含不安全的文件路径。')
+      }
+      return true
+    },
+  })
+  return { kind: 'tar' as const }
+}
+
+/** arXiv can mark the entry file explicitly. Match only names already
+ * discovered in the source tree. A manifest is never a path to open. */
+async function readSubmissionOrder(dir: string, files: string[]) {
+  const order = new Map<string, number>()
+  const ignored = new Set<string>()
+  const manifest = files.find(name => /^00readme\.json$/i.test(name))
+  if (manifest) {
+    const file = path.join(dir, manifest)
+    try {
+      if ((await fs.stat(file)).size <= 1024 * 1024) {
+        const metadata = JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
+        if (Array.isArray(metadata?.sources)) for (const item of metadata.sources) {
+          if (typeof item?.filename !== 'string') continue
+          const name = item.filename.replace(/^(?:\.\/)+/, '')
+          if (item.usage === 'toplevel' && !order.has(name)) order.set(name, order.size)
+          if (item.usage === 'ignore') ignored.add(name)
+        }
+      }
+    } catch { /* Malformed or stale optional metadata: fall back to the TeX files. */ }
+  }
+  return { order, ignored }
+}
+
+/** A source tree with only figure fragments can survive a failed import.
+ * Never mistake a permission or other I/O failure for missing source. */
+export async function findCachedMain(dir: string) {
+  try {
+    return await findMainTex(dir)
+  } catch (error) {
+    if (error instanceof MissingTexMain || (error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw new Error('本地源码目录暂时无法读取，请关闭占用文件的程序后重试。')
+  }
+}
+
+/** Prefer the declared article over standalone figures, rebuttals and
+ * supplements. A short root file often delegates the whole text to inputs. */
+export async function findMainTex(dir: string): Promise<{ rel: string; docClass: string }> {
+  const all = await listFiles(dir)
+  const files = all.filter(shouldTranslateFile)
+  const knownFiles = new Set(files)
+  const { order, ignored } = await readSubmissionOrder(dir, all)
+  const included = new Set<string>()
+  const candidates: Array<{ rel: string; docClass: string; size: number; score: number }> = []
+
+  for (const rel of files) {
+    const abs = path.join(dir, rel)
+    const st = await fs.stat(abs)
+    if (st.size > 8_000_000) continue
+    const source = decodeTex(await fs.readFile(abs))
+    if (!source.includes('\\documentclass')) continue
+    const text = activeSource(source).split(/\\end\s*\{document\}/, 1)[0]
+    const m = /(?<!\\)\\documentclass\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}/.exec(text)
+    if (!m) continue
+    const docClass = m[1].trim()
+    const file = path.posix.basename(rel)
+    let score = /\\begin\s*\{document\}/.test(text) ? 100 : 0
+    if (!rel.includes('/')) score += 10
+    if (/^(?:main|paper|manuscript|arxiv|article)$/i.test(file.replace(texExtension, ''))) score += 15
+    const stem = file.replace(texExtension, '')
+    const hasAbstract = /\\(?:abstract\b|begin\s*\{abstract\})/.test(text)
+    if (/(?:^|[-_.])(?:sup|supp(?:l|lement(?:ary|al)?)?|appendi(?:x|ces)|rebuttal|response)(?:$|[-_.\d])/i.test(stem)) score -= 60
+    // Authors often keep the conference's original "template" filename.
+    // A genuine abstract in that file is stronger evidence than its name.
+    if (/(?:^|[-_.])(?:example|sample|template)(?:$|[-_.\d])/i.test(stem)) score -= hasAbstract ? 15 : 50
+    if (/\\title\s*(?:\[[^\]]*\]\s*)?\{\s*(?:\\(?:textbf|bfseries|Large|LARGE|large|bf|itshape)(?:\s*\{)?\s*){0,3}(?:supplement(?:ary|al)?\s+(?:materials?|information|appendix|file|document)|supporting\s+(?:information|materials?)|(?:online\s+)?appendi(?:x|ces)\s+(?:to|for))\b/i.test(text)) score -= 90
+    if (/^(?:standalone|subfiles)$/i.test(docClass)) score -= 90
+    if (/\\(?:maketitle|title)\b/.test(text)) score += 8
+    if (hasAbstract) score += 15
+    if (ignored.has(rel)) score -= 500
+    const dependencies = new Set<string>()
+    for (const ref of collectFileInputs(source)) {
+      if (ref.dynamic) continue
+      const name = path.posix.join(ref.directory ?? '', ref.target)
+      const target = path.posix.join(path.posix.dirname(rel), texExtension.test(name) ? name : name + '.tex')
+      if (target !== rel && knownFiles.has(target)) {
+        included.add(target)
+        dependencies.add(target)
+      }
+    }
+    score += Math.min(dependencies.size, 4) * 3
+    candidates.push({ rel, docClass, size: st.size, score })
+  }
+
+  if (!candidates.length) throw new MissingTexMain('源码包里找不到 \\documentclass，可能不是 LaTeX 论文')
+
+  for (const item of candidates) if (included.has(item.rel)) item.score -= 120
+  const rank = (rel: string) => order.get(rel) ?? order.size
+  candidates.sort((a, b) => rank(a.rel) - rank(b.rel) || b.score - a.score || b.size - a.size)
+  return { rel: candidates[0].rel, docClass: candidates[0].docClass }
+}
+
+function xmlText(raw: string) {
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|&(amp|lt|gt|quot|apos|#x[a-fA-F0-9]+|#\d+);/g,
+    (whole, cdata: string | undefined, key: string) => {
+      if (cdata !== undefined) return cdata
+      if (key[0] !== '#') return named[key]
+      const point = key[1] === 'x' ? parseInt(key.slice(2), 16) : Number(key.slice(1))
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff) || (point < 32 && ![9, 10, 13].includes(point))) return whole
+      return String.fromCodePoint(point)
+    }).replace(/\s+/g, ' ').trim()
+}
+
+/** An Atom error also contains an entry and title. Only use metadata for
+ * the selected article and version, never a proxy page or error response. */
+export function parseMetadata(xml: string, arxivId: string): Partial<PaperMeta> {
+  const expected = parseArxivId(arxivId)
+  if (!expected || xml.length > 2_000_000) return {}
+  for (const [, entry] of xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/g)) {
+    const pick = (tag: string) => {
+      const match = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`).exec(entry)
+      return match ? xmlText(match[1]) : undefined
+    }
+    const actual = parseArxivId(pick('id') ?? '')
+    if (!actual || actual.id !== expected.id || (expected.version && actual.version !== expected.version)) continue
+    const authors = [...entry.matchAll(/<author(?:\s[^>]*)?>([\s\S]*?)<\/author>/g)]
+      .map(([, author]) => xmlText(/<name(?:\s[^>]*)?>([\s\S]*?)<\/name>/.exec(author)?.[1] ?? '')).filter(Boolean)
+    const category = /<arxiv:primary_category\b[^>]*\bterm\s*=\s*["']([^"']+)["']/.exec(entry)?.[1]
+    return {
+      title: pick('title'), abstract: pick('summary'), authors,
+      primaryClass: category, publishedAt: pick('published'),
+    }
+  }
+  return {}
+}
+
+/** 从 arXiv API 取元数据（标题/作者/摘要），失败不影响主流程 */
+export async function fetchMetadata(arxivId: string): Promise<Partial<PaperMeta>> {
+  try {
+    const buf = await fetchWithRetry(
+      `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`, 1, 12_000,
+    )
+    return parseMetadata(buf.toString('utf8'), arxivId)
+  } catch {
+    return {}
+  }
+}
+
+/** 解析 worker 侧需要翻译哪些 tex 文件（主文件 + 它引用到的） */
+export function shouldTranslateFile(rel: string): boolean {
+  if (!texExtension.test(rel)) return false
+  if (/^(?:\.\.|__|[\\/])|[:\\\0]|(?:^|\/)\.\.(?:\/|$)/.test(rel)) return false
+  return true
+}
