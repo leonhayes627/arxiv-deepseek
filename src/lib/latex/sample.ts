@@ -58,6 +58,11 @@ export function fillLayoutSample(rows: Segment[], profile: Profile) {
 export function markLayoutSample(tex: string) {
   const at = visibleSource(tex).search(/\\begin\s*\{document\}/)
   if (at < 0) throw new Error('未找到正文起点，无法标记排版样张。')
-  const mark = '\\AddToHook{shipout/foreground}{\\put(18,-18){\\normalfont\\sffamily\\scriptsize 排版样张 / LAYOUT SAMPLE}}\n'
+  // A listing may be mid-token when TeX ships a page. Typesetting CJK
+  // inside that hook can flush pending code into the margin. Prepare
+  // the stamp once in normal document mode and only copy its box.
+  const mark = '\\newsavebox{\\ArxivZhLayoutStamp}\n' +
+    '\\AddToHook{begindocument/end}{\\sbox{\\ArxivZhLayoutStamp}{\\normalfont\\sffamily\\scriptsize 排版样张 / LAYOUT SAMPLE}}\n' +
+    '\\AddToHook{shipout/foreground}{\\put(18,-18){\\usebox{\\ArxivZhLayoutStamp}}}\n'
   return tex.slice(0, at) + mark + tex.slice(at)
 }
