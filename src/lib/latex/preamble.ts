@@ -9,7 +9,7 @@ import { readableMetricTables } from './metric-tables'
 import { responsiveLayout } from './responsive'
 import { floatLayout } from './float-layout'
 import { codeLayout, fitIdentifierLists } from './code-layout'
-import { translateTableLabel } from './table-label'
+import { localizeTableHeaders, translateTableLabel } from './table-label'
 
 /**
  * 中文 preamble 注入与冲突宏包处理。
@@ -463,6 +463,7 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
   tex = tex.replace(/(\\newtheorem\*?\s*\{\s*[a-zA-Z@]+\s*\}\s*(?:\[\s*[a-zA-Z@]+\s*\]\s*)?\{)([A-Za-z]+)\}/g,
     (raw, prefix, name, at) => declarations.startsWith(raw, at) && theoremLabels.has(name)
       ? prefix + theoremLabels.get(name) + '}' : raw)
+  if (tex.includes('\\toprule')) tex = localizeTableHeaders(tex, visibleSource(tex))
   const original = visibleSource(tex)
   tex = tex.replace(/\\makecell\{[^{}]*\}/g, (cell, index: number) =>
     original[index] !== '\\' ? cell : cell.replace(/(?<=\{|\\\\)([a-zA-Z-]+)(?=\\\\| \(|\})/g, word =>

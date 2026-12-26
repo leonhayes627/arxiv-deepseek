@@ -185,3 +185,31 @@ D\; Budget exhausted while handling undocumented machine behavior & 2 & 3 \\
   assert.ok(!prepareSegments(new Map([['x.tex',other]]), [], {id:'test'}, 'x.tex')
     .get('x.tex')!.some(r => r.zhPayload === '合计'))
 })
+
+test('识别组合表头和多行指标，保留跨列参数、原始数值、标识符、注释和表外示例', async () => {
+  const { sanitizePreamble } = await import('../src/lib/latex/preamble')
+  const source = tex`\begin{tabular}{lrr}
+\toprule
+& \multicolumn{2}{c|}{Processed images} \\
+Benchmark & Depth view & \makecell{Processed\\images} \\
+\midrule
+% Scene & Verify & Inspect \\
+Test-Model & 22\% & 9 \\
+\bottomrule
+\end{tabular}`
+  const out = sanitizePreamble(source).tex
+  assert.ok(out.includes(tex`\multicolumn{2}{c|}{处理后图像}`))
+  assert.ok(out.includes(tex`基准 & 深度图 & \makecell{处理后\\图像}`))
+  assert.ok(out.includes(tex`Test-Model & 22\% & 9 \\`))
+  for (const token of ['&', tex`\\`, tex`\%`]) assert.equal(out.split(token).length, source.split(token).length)
+  assert.ok(out.includes('% Scene & Verify & Inspect'))
+  const example = tex`\toprule Purpose & Depth view \\ \midrule`
+  assert.equal(sanitizePreamble(example).tex, example)
+  const other = source.replace('Benchmark & Depth view', 'Benchmark & Inspect').replace('Processed images', 'Model')
+  assert.equal(sanitizePreamble(other).tex, other)
+  const labels = table(tex`Class & Sub-cause & Count \\
+A & Color threshold & 12 \\
+& Failed episodes & 12 \\`)
+  const rows = prepareSegments(new Map([['x.tex',labels]]), [], {id:'test'}, 'x.tex').get('x.tex')!
+  for (const label of ['类别','具体原因','颜色阈值','失败回合数']) assert.ok(rows.some(r => r.zhPayload === label),label)
+})
