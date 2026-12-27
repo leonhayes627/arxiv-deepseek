@@ -1,7 +1,8 @@
 import { collectMacroSpecs, scanLatex, type RawSegment } from './scan'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
 import { inputExists, paperNames } from './document'
-import { translateTableLabel } from './table-label'
+import { standaloneLabel, translateTableLabel } from './table-label'
+import { codeLabel } from './identifiers'
 import type { PaperMeta, Segment } from '../types'
 
 /** Isolated product names and API signatures are meant to stay verbatim.
@@ -9,8 +10,20 @@ import type { PaperMeta, Segment } from '../types'
 export function literalLabel(kind: Segment['kind'], latex: string) {
   const text = latex.trim()
   if (kind === 'heading') return /^[A-Z][A-Za-z0-9.+-]*[a-z][A-Z][A-Za-z0-9.+-]*$/.test(text)
+  if (codeLabel(text)) return true
   if (kind !== 'cell' || !/[A-Za-z0-9_]\s*\(/.test(text)) return false
   return /^\\texttt\{[^{}\r\n]+\}(?:\s*[,;/]\s*\\texttt\{[^{}\r\n]+\})*$/.test(text)
+}
+
+// A single ordinary-looking word can be a system's proper name. Require
+// independent evidence from the title and the authors' introduction or
+// an explicit model-name macro. The abstract scanner omits opaque macros.
+function namedSystem(text: string, meta: PaperMeta, names: Map<string, string>) {
+  const name = text.trim()
+  const title = meta.title?.replace(/^\s*(?:\\(?:centering|large|Large|bfseries|sffamily)\b\s*)*/, '')
+  if (!/^[A-Z][a-z]{2,48}$/.test(name) || !title?.startsWith(name + ':')) return false
+  if (['method', 'model', 'modelname', 'methodname', 'ourmodel', 'ourmethod'].some(k => names.get(k) === name)) return true
+  return new RegExp('\\b[Ww]e (?:introduce|present|propose|develop) ' + name + '\\b').test(meta.abstract ?? '')
 }
 
 /**
@@ -134,14 +147,16 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       }
       const row: Segment = { ...raw, file, id: id++, origLatex,
         enText: toReadable(raw.payload, raw.tokens, 'en'), status: 'pending', attempts: 0 }
-      const label = !old?.reviewed && raw.kind === 'cell' && translateTableLabel(raw.payload, source, raw.start)
+      if (!old?.zhPayload && literalLabel(row.kind, origLatex)) {
+        return { ...row, zhLatex: origLatex, zhText: row.enText, status: 'done' as const }
+      }
+      const label = !old?.reviewed && (raw.kind === 'cell'
+        ? translateTableLabel(raw.payload, source, raw.start)
+        : raw.kind === 'para' && standaloneLabel(raw.payload))
       if (label && (!old?.zhPayload || old.zhPayload === label)) {
         const restored = restorePayload(label, raw.tokens, origLatex)
         if (restored.ok) return { ...row, zhPayload: label, zhLatex: restored.latex,
           zhText: toReadable(label, raw.tokens, 'zh'), status: 'done' as const }
-      }
-      if (!old?.zhPayload && literalLabel(row.kind, origLatex)) {
-        return { ...row, zhLatex: origLatex, zhText: row.enText, status: 'done' as const }
       }
       // Earlier scans classified several captions as prose. This is
       // unambiguous at the original position, but never infer it after a move.
@@ -161,6 +176,16 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       return row
     })
     byFile.set(file, rows)
+  }
+  // A chapter file can be listed before the main document. Wait until
+  // title and abstract extraction is complete to make this decision.
+  for (const rows of byFile.values()) for (const row of rows) {
+    if (row.kind === 'heading' && row.status === 'pending' && row.origLatex && namedSystem(row.origLatex, meta, names)) {
+      row.status = 'done'
+      row.zhLatex = row.origLatex
+      row.zhText = row.enText
+      delete row.error
+    }
   }
   return byFile
 }

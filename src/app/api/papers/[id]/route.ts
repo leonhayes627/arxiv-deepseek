@@ -1,4 +1,4 @@
-import { getState, paperAction } from '@/lib/pipeline'
+import { getState, paperAction, retryPlan } from '@/lib/pipeline'
 import { checkLocalRequest, isBrowserRequest, requestedSettingsRevision } from '@/lib/local-api'
 import { parseRecordId } from '@/lib/paper-id'
 import { checkLegacyText } from '@/lib/latex/pdf-audit'
@@ -13,6 +13,14 @@ export async function GET(req: Request, ctx: Context) {
   const denied = checkLocalRequest(req)
   if (denied) return denied
   const { id } = await ctx.params
+  const revision = new URL(req.url).searchParams.get('retryPlan')
+  if (revision !== null) {
+    try {
+      return Response.json({ plan: await retryPlan(id, revision) }, { headers: { 'Cache-Control': 'no-store' } })
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : '无法检查当前译本。' }, { status: 409 })
+    }
+  }
   let state
   try { state = await getState(id) }
   catch { return Response.json({ error: '本地记录无法读取，请返回论文列表。' }, { status: 409 }) }

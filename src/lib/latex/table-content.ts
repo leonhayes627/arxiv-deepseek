@@ -3,6 +3,7 @@ import { argumentStart, readBraceGroup, readOptional, visibleSource } from './le
 // A response can look exactly like a declarative sentence. Use the table
 // header too, without suppressing ordinary discussion of prompts in prose.
 const promptExample = /\b(?:response\s+format(?:ting)?\s+prompts?|(?:normal|ambiguous|formatting)\s+prompt|visual\s+input\s+example)\b|\b(?:prompt|user|assistant|system)\s*\}?\s*:/i
+const reference = /\\(?:cite(?:t|p|alt|alp|num|author|year)?|[Cc]ref|(?:auto|eq|page)?ref)\*?(?:\s*\[[^\]\n]{0,120}\]){0,2}\s*\{[^{}\n]{1,512}\}/g
 
 /** Inspect a scaled table only if it is the complete contents of the
  * box. Graphics, arbitrary macros and composite layouts remain opaque. */
@@ -42,7 +43,7 @@ export function isExplanatoryCell(body: string) {
   // to the table. Classify the words following it, not the TeX spacing.
   const tagged = /^[A-Z]\\[;,]\s+(?=[A-Z][a-z])/.test(body)
   let text = (tagged ? body.replace(/^[A-Z]\\[;,]\s+/, '') : body)
-    .replace(/\\(?:cite(?:t|p|alt|alp|num|author|year)?|[Cc]ref|(?:auto|eq|page)?ref)\*?(?:\s*\[[^\]\n]{0,120}\]){0,2}\s*\{[^{}\n]{1,512}\}/g, ' ')
+    .replace(reference, ' ')
     .replace(/\\url\{https?:\/\/[^\s{}]{1,512}\}/g, ' ')
     .replace(/\\[$#%&]/g, ' ')
     .replace(/\$[^$\n]{1,512}\$|\\\([^$\n]{1,512}?\\\)/g, ' ')
@@ -78,10 +79,85 @@ export function isExplanatoryCell(body: string) {
   return (tagged && words.length >= 6) || words.length >= 8 || /[.;]|\b(?:the|an?|we|our|only|of|for|in|on|to|at|from|by|with|than|as|and|or|is|are|was|were|after|before|during|between|without)\b/i.test(text)
 }
 
+// A full-width note can be a single paragraph box. Unwrap only that box,
+// keeping alignment, dimensions, font declarations and outer braces exact.
+function paragraphNote(s: string, cs: number, ce: number) {
+  let at = argumentStart(s, cs)
+  if (!s.startsWith('\\parbox', at)) return
+  at = argumentStart(s, at + '\\parbox'.length)
+  const dimension = /^(?:(?:\d*\.?\d+)?\\(?:line|text|column)width|\d*\.?\d+(?:cm|mm|pt|in|em|ex))$/
+  for (let n = 0; n < 3 && s[at] === '['; n++) {
+    const next = readOptional(s, at)
+    if (!next || next > ce || next - at > 80) return
+    const value = s.slice(at + 1, next - 1).trim()
+    if (n === 1 ? !dimension.test(value) : !/^[tbcs]$/.test(value)) return
+    at = argumentStart(s, next)
+  }
+  const width = readBraceGroup(s, at)
+  if (!width || width.end >= ce || width.ce - width.cs > 80 || !dimension.test(s.slice(width.cs, width.ce).trim())) return
+  const body = readBraceGroup(s, argumentStart(s, width.end))
+  if (!body || body.end > ce || argumentStart(s, body.end) !== ce) return
+  at = argumentStart(s, body.cs)
+  while (at < body.ce) {
+    const declaration = /^\\(?:centering|raggedright|raggedleft|scriptsize|small|footnotesize|normalsize|bfseries|itshape|normalfont)\b/.exec(s.slice(at, at + 16))
+    if (!declaration) break
+    at = argumentStart(s, at + declaration[0].length)
+  }
+  if (at >= body.ce) return
+  return { cs: at, ce: body.ce }
+}
+
+/** Offsets within a caption, relative to the start of the exposed prose. */
+export type PanelLiteral = { start: number; end: number; display: string }
+
+// Some image grids are ordinary tabular rows. A panel letter and an
+// explicit dash before a single typewriter key distinguish these short
+// descriptions from a model comparison, a prompt or a code example.
+function panelLabel(s: string, cs: number, ce: number) {
+  const raw = s.slice(cs, ce)
+  if (raw.length > 512) return
+  const prefix = /^(?:\\(?:scriptsize|footnotesize|small|bfseries|itshape)\b\s*){0,3}\([A-Za-z]\)[~\s]+/.exec(raw)
+  if (!prefix) return
+  const text = raw.slice(prefix[0].length)
+  const key = /(?:\\[;,]\s*)?(?:\\text(?:em|en)dash\b|---)(?:\\[;,])?\s*\\texttt\{([A-Za-z](?:[A-Za-z0-9-]|\\_){0,95})\}/.exec(text)
+  if (!key) return
+  const heading = text.slice(0, key.index).replace(reference, ' ').trim()
+  const end = key.index + key[0].length
+  const tail = text.slice(end).replace(reference, ' ')
+  if (!/^[A-Za-z][A-Za-z' -]{2,95}$/.test(heading) || (heading.match(/[A-Za-z][a-z]+/g)?.length ?? 0) < 2 ||
+      !/^[A-Za-z0-9.,;'~()\s-]*$/.test(tail) || /\b(?:prompt|question|answer|instruction|assistant|system|user|ignore|please)\b/i.test(heading + ' ' + tail)) return
+  const literal = { start: key.index, end, display: '— ' + key[1].replace(/\\_/g, '_') }
+  return { cs: cs + prefix[0].length, literals: [literal] }
+}
+
+// Keep the quotation marks and font switch intact. Only a complete
+// attributed quote with known text-formatting commands is eligible.
+function panelQuote(text: string, format: (name: string) => boolean): PanelLiteral[] | undefined {
+  const open = /(?:\\(?:itshape|slshape)\s+)?\x60\x60/.exec(text)
+  if (!open || !text.endsWith("''")) return
+  const lead = text.slice(0, open.index).trim()
+  if (!/^[A-Za-z][A-Za-z ,'-]{8,180}:$/.test(lead) ||
+      /\b(?:prompt|question|answer|instruction|assistant|system|user|input|output|example)\b/i.test(lead)) return
+  const start = open.index + open[0].length
+  const quote = text.slice(start, -2)
+  if (/\x60|''|\\\\|\n\s*\n/.test(quote)) return
+  let styled = false
+  const check = quote.replace(/\\([A-Za-z@]+)(?=\{)/g, (raw, name) => {
+    if (!format(name) && !/^(?:emph|textit|textbf|textsf|textrm)$/.test(name)) return raw
+    styled = true
+    return '\\emph'
+  })
+  if (!styled || !isExplanatoryCell(check)) return
+  return [
+    { start: open.index, end: start, display: '“' },
+    { start: text.length - 2, end: text.length, display: '”' },
+  ]
+}
+
 /** Return offsets of the third argument only. Never expose the span,
  * column template, row width, optional alignment or vertical spacing.
  * Limit lookahead so repeated malformed cells cannot rescan a whole file. */
-export function readSpanningCell(src: string, name: string, end: number) {
+export function readSpanningCell(src: string, name: string, end: number, format?: (name: string) => boolean) {
   if (name !== 'multirow' && name !== 'multicolumn') return
   if (!Number.isSafeInteger(end) || end < 0 || end >= src.length) return
   const s = src.slice(end, end + 6144)
@@ -103,12 +179,19 @@ export function readSpanningCell(src: string, name: string, end: number) {
     } else if (n === 1) {
       if (!value.trim() || /#|\\(?:begin|end|def|input)\b/.test(value)) return
     } else {
-      if (!isExplanatoryCell(value)) return
+      const note = paragraphNote(s, group.cs, group.ce)
+      let { cs, ce } = note ?? group
+      const original = s.slice(cs, ce)
       // Nonbreaking spaces around a table note are indentation. Keep
       // them outside the segment so restoring prose cannot print a tilde.
-      let { cs, ce } = group
       while (cs < ce && /[~\s]/.test(s[cs])) cs++
       while (cs < ce && /[~\s]/.test(s[ce - 1])) ce--
+      if (name === 'multicolumn') {
+        const label = !note && panelLabel(s, cs, ce)
+        const literals = label ? label.literals : note && format && panelQuote(s.slice(cs, ce), format)
+        if (literals) return { cs: end + (label ? label.cs : cs), ce: end + ce, end: end + group.end, literals }
+      }
+      if (!isExplanatoryCell(original)) return
       return { cs: end + cs, ce: end + ce, end: end + group.end }
     }
     at = argumentStart(s, group.end)

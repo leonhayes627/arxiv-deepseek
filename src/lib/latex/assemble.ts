@@ -30,8 +30,9 @@ export function assembleWithMap(
     line += countNewlines(gap)
 
     const original = source.slice(s.start, s.end)
+    const prefix = s.reviewed && s.kind === 'cell' ? source.slice(Math.max(0, s.start - 8192), s.start) : gap
     const translated = s.status === 'fallback' || s.zhLatex === original ? original
-      : (original.match(/^\s*/)?.[0] ?? '') + typesetTitleEnd(s, s.zhLatex!.trim(), gap) + (original.match(/\s*$/)?.[0] ?? '')
+      : (original.match(/^\s*/)?.[0] ?? '') + typesetEntry(s, s.zhLatex!.trim(), prefix) + (original.match(/\s*$/)?.[0] ?? '')
     // A literal closing bracket from Chinese prose must not terminate the
     // optional argument or turn the remaining text into a figure body.
     const insert = s.optionalCaption && translated !== original && /[[\]]/.test(translated)
@@ -48,10 +49,17 @@ export function assembleWithMap(
   return { text: out, ranges }
 }
 
-/** Avoid stranding one or two Chinese characters on a new title line.
- * Group only the final run of plain prose, never a label, URL, equation
- * or explicit line break. The reader and model still see unstyled text. */
-function typesetTitleEnd(s: Segment, value: string, prefix: string) {
+/** Display-only substitutions. Reader and model always see unstyled text. */
+function typesetEntry(s: Segment, value: string, prefix: string) {
+  // User-added Chinese glosses next to long code names can make a whole
+  // table shrink. Split only an exact, reviewed identifier + short gloss.
+  if (s.reviewed && s.kind === 'cell' && s.origLatex?.includes('\\_')) {
+    const code = /^(\\texttt\{(?:[A-Za-z0-9.\/:+-]|\\_)+\})\s*(（[\p{Script=Han}A-Za-z0-9 ]{1,20}）)$/u.exec(value)
+    if (code && code[1] === s.origLatex.trim() &&
+      prefix.lastIndexOf('\\begin{tabular') > prefix.lastIndexOf('\\end{tabular')) {
+      return '\\shortstack[l]{\\strut ' + code[1] + '\\\\[-.25ex]' + code[2] + '}'
+    }
+  }
   // Only group the end of a literal section or main caption. Optional
   // captions, narrow subfigure boxes and run-in headings need every break.
   const heading = s.kind === 'heading' && /\\(?:(?:sub){0,2}section|chapter)\*?\s*\{\s*$/.test(prefix.slice(-96))

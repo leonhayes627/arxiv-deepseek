@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("arXiv 译读")]
 [assembly: AssemblyProduct("arXiv 译读")]
 [assembly: AssemblyDescription("DeepSeek 论文翻译与中英对照阅读")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 internal static class Program {
     internal const string Title = "arXiv 译读";
@@ -149,7 +149,7 @@ internal sealed class ReaderForm : Form {
     }
 
     internal ReaderForm() {
-        Text = Program.Title;
+        Text = Program.Title + " " + Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;

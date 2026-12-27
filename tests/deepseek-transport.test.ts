@@ -92,7 +92,7 @@ test('截断和过滤只上报有效整数用量，不返回残缺正文或推�
   }))
   const complete = deepSeekCompletion(key, model, u => usage.push(u))
   assert.equal(await complete(messages, signal), '')
-  assert.equal(await complete(messages, signal), '')
+  await assert.rejects(complete(messages, signal), hasCode('CONTENT_FILTER'))
   assert.deepEqual(usage, [{ promptTokens: 12, completionTokens: 0 }, { promptTokens: 0, completionTokens: 0 }])
 })
 

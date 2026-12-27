@@ -1,4 +1,4 @@
-import type { PaperState, Stage } from './types'
+import { SCAN_REVISION, type PaperState, type Stage } from './types'
 
 export const STAGE_LABEL: Record<Stage, string> = {
   queued: '排队中',
@@ -45,6 +45,13 @@ export function badgeClass(stage: Stage): string {
 
 export function needsReview(p: PaperState): boolean {
   return p.stage === 'done' && (!!p.fallbackCount || !!p.pdfFallbackCount || (!!p.layout && p.layout.status !== 'pass'))
+}
+
+/** A zero fallback count covers only the text known to that scanner.
+ * Check older completed papers on open, without modifying their files. */
+export function shouldInspectScan(p: PaperState) {
+  return !p.preview && p.segmentTotal > 0 && (p.stage === 'done' || p.stage === 'degraded') &&
+    (!!p.fallbackCount || (p.scanRevision ?? 0) < SCAN_REVISION)
 }
 
 export function paperStatus(p: PaperState) {

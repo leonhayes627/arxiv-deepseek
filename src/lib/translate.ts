@@ -3,8 +3,12 @@ import { DEFAULT_CONCURRENCY } from './models'
 import { deepSeekCompletion, TranslationError, type Completion, type Usage } from './deepseek'
 import { getDeepSeekKey, getSettings } from './settings'
 import { methodName, preserveIdentifiers, restorePayload, toReadable } from './latex/restore'
+import { codeLabel, compactCode } from './latex/identifiers'
 import { dataOrMarker, dataProblem } from './translation-values'
+import { bindingProblem } from './translation-bindings'
+import { restoreCounts } from './translation-literals'
 import { translationEnvelopeProblem } from './translation-review'
+import { recoverEnvelope, recoverLiterals, referenceOrder } from './translation-markers'
 import type { ProtectedToken, Segment, TranslationSettings } from './types'
 
 export interface PaperContext {
@@ -55,11 +59,13 @@ function buildUserPrompt(seg: Segment, ctx: SegmentContext, terms: string, sente
   if (ctx.section) parts.push('当前章节（仅供理解）：' + ctx.section)
   if (ctx.previous) parts.push('前文末尾（仅供消解指代，禁止重复输出）：' + ctx.previous)
   if (ctx.sharedContext) parts.push('本段出现在不同语境，请保留原文指代，勿补出特定对象。')
+  const needed = sentences && new Set(sentences.flatMap(markers))
   const meanings = seg.tokens.flatMap((t, i) => {
+    if (needed && !needed.has('⟦' + i + '⟧')) return []
     const value = t.raw === '\\%' ? '百分号，紧跟原数值' : t.raw === '\\,' ? '数值与单位间的细空格'
       : t.kind === 'math' ? t.raw : t.kind === 'cmd' && t.display ? t.display
       : t.kind === 'ref' || t.kind === 'cite' ? t.raw
-      : !reason ? '' : t.raw.endsWith('{') ? '格式开始，随后为待译文字'
+      : !reason && !sentences ? '' : t.raw.endsWith('{') ? '格式开始，随后为待译文字'
       : t.raw === '}' ? '格式结束' : '固定内容，原样保留标记'
     return value ? ['⟦' + i + '⟧ = ' + value.slice(0, 180)] : []
   })
@@ -73,6 +79,7 @@ function buildUserPrompt(seg: Segment, ctx: SegmentContext, terms: string, sente
     abstract: '摘要',
     footnote: '脚注',
     item: '列表项',
+    cell: '表格单元格，简明翻译表头、条件或任务描述，不加句号或解释，保留专名和代码标识符',
   }
   parts.push(`片段类型：${kindLabel[seg.kind] ?? '正文段落'}`)
   if (reason) parts.push(`上次问题：${reason}。请重新翻译。数值和型号标记也只写编号，不重复写出其内容，切勿遗漏、合并或改写。`)
@@ -96,12 +103,18 @@ function hasChinese(s: string): boolean {
  * 强行送模型只会得到"不是中文"的假失败。
  * 但标题、章节名、图注这类结构文本一定要翻，不受词数启发式限制。
  */
-function needsTranslation({ payload, kind, tokens }: Segment): boolean {
+function needsTranslation({ payload, kind, tokens, origLatex }: Segment): boolean {
+  if (origLatex && codeLabel(origLatex)) return false
   const text = payload.replace(/⟦\d+⟧/g, ' ').replace(/\s+/g, ' ').trim()
   if (!text) return false
   if ((kind === 'title' || kind === 'heading' || kind === 'keywords') && methodName(text) &&
       tokens.every(t => t.kind === 'cmd' && /^(?:\\(?:emph|textit|textbf|textsf|textsc)\{|\})$/.test(t.raw))) return false
   if (kind === 'keywords') return /[A-Za-z]{2,}/.test(text) && /[a-z]/.test(text)
+  if (kind === 'heading' && /^(?:[A-Z][A-Za-z]*\d+[.-][A-Z][\w.-]*|[A-Z]{2,}(?:-[A-Z0-9]{2,})+)\.?$/.test(text) &&
+      !/^(?:STEP|STAGE|CHAPTER|PART|SECTION|APPENDIX|TABLE|FIGURE)-\d+\.?$/.test(text)) return false
+  if (kind === 'cell' && tokens.filter(t => t.kind === 'cite').length >= 2 &&
+      /^(?:[\w.+-]+(?: [\w.+-]+){0,2}~?\s*⟦\d+⟧\s*,\s*)+⟦\d+⟧,?$/.test(payload) &&
+      /^\\textcolor\{[^{}]+\}\{[A-Z][\w .-]{1,75}\}$/.test(tokens.at(-1)!.raw)) return false
   if (kind === 'caption' && /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/.test(text) && /[A-Z].*[A-Z]/.test(text)) return false
   // Benchmark and dataset lists should retain their published names and citations.
   // A formatting span can also produce two markers. Short titles like
@@ -122,6 +135,11 @@ function needsTranslation({ payload, kind, tokens }: Segment): boolean {
 
   const lower = words.filter((w) => /^[a-z]/.test(w) && w.length >= 2)
   if (lower.length >= 2) return true
+  // Imperatives in benchmark tables are often only a verb and an object.
+  // Keep identifiers and capitalized model names out of this rule.
+  if ((kind === 'cell' || kind === 'item') && !origLatex?.includes('\\texttt{') &&
+      /^(?:make|put|take|pour|fold|move|draw|write|remove|pick|place|carry|close|open|lift|insert|rotate|sort|stack|arrange|push|pull|press|turn|find|measure|add|build|collect|select|compare|compute|estimate|calculate|predict|generate|train|evaluate) (?:a |an |the )?[a-z]+(?:[ -][a-z]+){0,2}[.!]?$/i.test(text) &&
+      lower.length > 0 && !/[A-Z]/.test(text.slice(1))) return true
   if (words.length >= 5 && /[.,;:]/.test(text)) return true
   return false
 }
@@ -140,19 +158,20 @@ const denseRetryLength = 240
 
 // Compact only immutable runs. Restore the exact source marker IDs before
 // checking each sentence, so the usual structure and data checks still apply.
-function compactRetry(seg: Segment) {
-  const groups = new Map<string, { original: string; display: string }>()
-  const lock = (original: string, display: string) => {
+function compactRetry(seg: Segment, dense: boolean) {
+  const groups = new Map<string, { original: string; display: string; name?: string }>()
+  const lock = (original: string, display: string, name?: string) => {
     const key = markers(original)[0]
     if (!key) return original
-    groups.set(key, { original, display })
+    groups.set(key, { original, display, name })
     return key
   }
-  const payload = seg.payload
+  const code = compactCode(seg.payload, seg.tokens, (s, name) => lock(s, name + '（代码标识符，勿另写名称）', name), dense)
+  const payload = !dense ? code : code
     .replace(/⟦(\d+)⟧([\w./:+-]{1,80})⟦(\d+)⟧/g, (s, i, text, j) => {
       if (seg.tokens[j]?.raw !== '}' || Number(j) !== Number(i) + 1) return s
       const open = seg.tokens[i]?.raw
-      if (open === '\\texttt{' || (open === '\\mbox{' && /^\d+(?:\.\d+)?(?:--?\d+(?:\.\d+)?)?$/.test(text))) {
+      if (open === '\\mbox{' && /^\d+(?:\.\d+)?(?:--?\d+(?:\.\d+)?)?$/.test(text)) {
         return lock(s, text + '（含原排版）')
       }
       return s
@@ -168,21 +187,26 @@ function compactRetry(seg: Segment) {
   return { payload, groups, beforeLetters }
 }
 
-function retryPrompt(seg: Segment) {
+function protectedPrompt(seg: Segment, retry: boolean) {
   const tokens: ProtectedToken[] = []
   const originals: string[] = []
-  const compact = seg.payload.length >= denseRetryLength ? compactRetry(seg) : undefined
+  const names = new Map<string, string | null>()
+  const record = (name: string) => names.set(name, names.has(name) ? null : '⟦' + (tokens.length - 1) + '⟧')
+  const dense = retry && seg.payload.length >= denseRetryLength
+  const compact = dense || seg.tokens.some(t => t.raw === '\\texttt{') ? compactRetry(seg, dense) : undefined
+  if (!retry && !compact?.groups.size) return
   let count = 0
   let hasModel = false
   let payload = ''
-  for (const value of (compact?.payload ?? seg.payload).split(dataOrMarker)) {
-    if (!/\d/.test(value)) {
+  for (const value of (compact?.payload ?? seg.payload).split(retry ? dataOrMarker : /(⟦\d+⟧)/g)) {
+    if (!/\d/.test(value) || (!retry && !value.startsWith('⟦'))) {
       payload += value
       continue
     }
     const group = compact?.groups.get(value)
     if (group) {
       tokens.push({ kind: 'cmd', raw: group.original, display: group.display })
+      if (group.name && /[a-zA-Z]/.test(group.name)) record(group.name)
     } else if (value.startsWith('⟦')) {
       const token = seg.tokens[Number(value.slice(1, -1))]
       if (!token) return undefined
@@ -190,12 +214,14 @@ function retryPrompt(seg: Segment) {
       // the unit visible for translation and validation. Only edit temporary tokens.
       const spacing = token.raw === '\\,' && compact?.beforeLetters.has(value)
       if ((token.raw === '\\%' || spacing) && payload.endsWith('⟧') && /\d$/.test(originals.at(-1) ?? '')) {
+        if (token.raw === '\\%' && /^\d+(?:\.\d+)?$/.test(originals.at(-1)!)) record(originals.at(-1) + '%')
         originals[originals.length - 1] += value
         tokens[tokens.length - 1].display += spacing ? '（含细空格，后接原单位）' : '%'
         continue
       }
-      if (compact && token.kind === 'cite' && payload.endsWith('⟧~') && /^[A-Z][\w.-]*\d/.test(originals.at(-1) ?? '')) {
+      if (dense && token.kind === 'cite' && payload.endsWith('⟧~') && /^[A-Z][\w.-]*\d/.test(originals.at(-1) ?? '')) {
         payload = payload.slice(0, -1)
+        names.set(originals.at(-1)!, null)
         originals[originals.length - 1] += '~' + value
         tokens[tokens.length - 1].display += '（含原文引用）'
         continue
@@ -205,22 +231,34 @@ function retryPrompt(seg: Segment) {
       count++
       if (/[A-Z]/.test(value)) hasModel = true
       tokens.push({ kind: 'cmd', raw: value, display: value })
+      if (/^[A-Z][\w.-]*\d[\w.-]*$|^[1234]D$|^\d+(?:\.\d+)?[kKMBT]$/.test(value)) record(value)
     }
     originals.push(group?.original ?? value)
     payload += '⟦' + (tokens.length - 1) + '⟧'
   }
-  if (count < (compact ? 3 : 4) && !hasModel && !compact?.groups.size) return undefined
-  return { segment: { ...seg, payload, tokens }, originals }
+  if (count < (dense ? 3 : 4) && !hasModel && !compact?.groups.size) return undefined
+  const aliases = new Map<string, string>()
+  for (const [name, mark] of names) {
+    if (mark && !payload.includes(name)) aliases.set(mark, name)
+  }
+  return { segment: { ...seg, payload, tokens }, originals, aliases }
 }
 
 function markers(text: string) {
   return text.match(/⟦\d+⟧/g) ?? []
 }
 
-function decodeResponse(value: unknown, prompt: string, originals?: string[]) {
+function decodeResponse(value: unknown, prompt: string, protection: ReturnType<typeof protectedPrompt>, sentenceOf?: Segment) {
   if (typeof value !== 'string' || !value.trim()) return undefined
-  const text = value.trim().replace(/⟦[ \t]*(\d+)[ \t]*⟧/g, '⟦$1⟧')
-  if (!originals) return text
+  let text = value.trim().replace(/⟦[ \t]*([0-9０-９]+)[ \t]*⟧/g, (_, id) => '⟦' + id.normalize('NFKC') + '⟧')
+  if (sentenceOf && markers(prompt).length > markers(text).length) text = recoverEnvelope(text, prompt, sentenceOf)
+  if (!protection) return text
+  const { originals, aliases } = protection
+  if (markers(prompt).length > markers(text).length) {
+    const expanded = prompt.replace(/⟦(\d+)⟧/g, (_, id) => originals[Number(id)])
+    text = restoreCounts(expanded, text)
+    text = recoverLiterals(text, prompt, aliases)
+  }
   // Check each ID once, even if two measurements have identical values.
   if (markers(prompt).sort().join() !== markers(text).sort().join()) return undefined
   return text.replace(/⟦(\d+)⟧/g, (_, id) => originals[Number(id)])
@@ -264,12 +302,18 @@ function repeatsInput(source: string, raw: string, ctx: SegmentContext) {
     if (prior && isProse(prior) && !source.includes(prior) && raw.includes(prior)) return true
   }
   const body = source.trim()
-  return isProse(body) && raw.includes(body) && (raw.match(/[\u4e00-\u9fff]/g) ?? []).length < 5
+  if (isProse(body) && raw.includes(body) && (raw.match(/[\u4e00-\u9fff]/g) ?? []).length < 5) return true
+  // A Chinese lead-in used to hide a verbatim English sentence in the
+  // remainder. Check complete sentences, not method names or short quotations.
+  return body.split(/(?<=[.!?])\s+/).some(s => isProse(s) &&
+    /\b(?:is|was|were|are|can|will|has|have|we|our|they|this|the)\b/i.test(s) && raw.includes(s))
 }
 
 function echoesPrompt(source: string, value: string, terms: string, prompt: string) {
   const reply = value.replace(/^["“]|["”]$/g, '').trim()
   if (/^(?:以下是|以下为|下面是)?(?:完整的?)?(?:译文|翻译结果|中文翻译|中文译文|翻译(?=如下))(?:如下)?\s*[:：]/.test(reply)) return true
+  if (!/\b(?:sorry|apologi[sz]e|translate|translation|request|refuse|cannot assist)\b/i.test(source) &&
+      /^(?:(?:非常|很)?抱歉|对不起)[，,。！\s]*(?:我|本模型|系统|您提供的|你提供的).{0,36}(?:无法|不能|未提供|不支持|没[有能])|^请(?:先)?提供(?:需要|要|待)翻译的(?:原文|内容|文本|片段)/.test(reply)) return true
   // Short generic phrases such as “严格遵守以下规则” may also occur in a paper.
   const marker = /^⟦\d+⟧\s*[=＝]/
   const instruction = marker.test(reply) ? !marker.test(source)
@@ -288,6 +332,49 @@ function echoesPrompt(source: string, value: string, terms: string, prompt: stri
   return body !== reply || !head || !items.some(item => item.startsWith(compact(head) + '='))
 }
 
+function sentencePlan(seg: Segment) {
+  const protection = protectedPrompt(seg, true)
+  const prompt = protection?.segment ?? seg
+  const sentences = seg.payload.length > 340 || (protection && seg.payload.length >= denseRetryLength)
+    ? splitSentences(prompt) : []
+  return { protection, prompt, sentences: sentences.length > 1 && sentences.length <= 35 ? sentences : [] }
+}
+
+/** Long or data-heavy paragraphs get sentence-level validation on the FIRST
+ * call. Retain good items in memory for one scoped retry only. No additional
+ * requests beyond the usual two, and nothing partial reaches the cache. */
+function highRisk(seg: Segment) {
+  return seg.payload.length >= 800 || (seg.payload.length > 340 &&
+    (seg.tokens.length >= 5 || (seg.payload.replace(/⟦\d+⟧/g, '').match(/\d+/g)?.length ?? 0) >= 6))
+}
+
+function combineSentences(items: string[]) {
+  return items.reduce((out, item) =>
+    out + (/[.!?]$/.test(out) && /^[A-Za-z0-9]/.test(item) ? ' ' : '') + item, '')
+}
+
+// Some replies put an array in a single "translations" field. Never guess
+// the order of a dictionary, discard extra items or extract lists from prose.
+function sentenceReply(response: string, count: number) {
+  const text = response.replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, '')
+  try {
+    const value: unknown = JSON.parse(text)
+    if (Array.isArray(value)) return value
+    if (count === 1 && typeof value === 'string') return [value]
+    if (value && typeof value === 'object') {
+      const fields = Object.entries(value)
+      if (fields.length !== 1) return
+      const [key, items] = fields[0]
+      if (key === 'translations' && Array.isArray(items)) return items
+      if (count === 1 && key === 'translation' && typeof items === 'string') return [items]
+    }
+  } catch {
+    // On a one-sentence repair, plain text can be checked unambiguously.
+    // Require the same data, marker, Chinese and length checks as JSON.
+    if (count === 1 && !/[\[\]{}"\r\n]/.test(text) && hasChinese(text)) return [text]
+  }
+}
+
 export async function translateOne(
   seg: Segment,
   ctx: SegmentContext,
@@ -296,69 +383,95 @@ export async function translateOne(
 ): Promise<TranslateOneResult> {
   let lastReason = ''
   const terms = (ctx.matchTerms ?? termMatcher(ctx.glossary))(seg.payload)
+  const accepted = new Map<number, string>()
+  let plan: ReturnType<typeof sentencePlan> | undefined
 
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted()
-    const protection = attempt ? retryPrompt(seg) : undefined
+    if (attempt || highRisk(seg)) plan ??= sentencePlan(seg)
+    const protection = plan ? plan.protection : protectedPrompt(seg, false)
     const prompt = protection?.segment ?? seg
-    const sentences = attempt && (seg.payload.length > 340 || (protection && seg.payload.length >= denseRetryLength))
-      ? splitSentences(prompt) : []
-    const split = sentences.length > 1 && sentences.length <= 35
-    const system = systemPrompt(!!protection, split ? sentences.length : 0)
-    const user = buildUserPrompt(prompt, ctx, terms, split ? sentences : undefined, lastReason)
+    const sentences = plan?.sentences ?? []
+    const due = sentences.flatMap((_, i) => accepted.has(i) ? [] : [i])
+    const split = due.length > 0
+    const system = systemPrompt(!!plan && !!protection, due.length)
+    const user = buildUserPrompt(prompt, ctx, terms, split ? due.map(i => sentences[i]) : undefined, lastReason)
     const instructions = '\n' + system + '\n' + user + '\n'
     seg.attempts++
-    const response = (await complete([
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ], signal)).trim()
+    let response: string
+    try {
+      response = (await complete([
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ], signal)).trim()
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof TranslationError && error.code === 'CONTENT_FILTER') {
+        return { ok: false, reason: 'DeepSeek 对该段进行了内容过滤，已保留原文，建议手动校对。' }
+      }
+      throw error
+    }
     signal.throwIfAborted()
     let raw: string
     if (split) {
-      let values: unknown
-      try {
-        values = JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/gi, ''))
-      } catch { lastReason = '分句校对返回格式错误'; continue }
-      if (!Array.isArray(values) || values.length !== sentences.length) {
+      const values = sentenceReply(response, due.length)
+      if (!values) { lastReason = '分句校对返回格式错误'; continue }
+      if (values.length !== due.length) {
         lastReason = '分句校对返回的句数不正确'
         continue
       }
-      const translated: string[] = []
-      for (const [i, sentence] of sentences.entries()) {
-        const source = decodeResponse(sentence, sentence, protection?.originals)!
-        const decoded = decodeResponse(values[i], sentence, protection?.originals)
-        if (!decoded || markers(source).join() !== markers(decoded).join()) {
-          lastReason = '分句校对时第 ' + (i + 1) + ' 句标记或数值不匹配'
-          break
+      const issues: string[] = []
+      for (const [pos, i] of due.entries()) {
+        const sentence = sentences[i]
+        const source = decodeResponse(sentence, sentence, protection)!
+        const decoded = decodeResponse(values[pos], sentence, protection, prompt)
+        const report = (problem: string) => issues.push('第 ' + (i + 1) + ' 句' + problem)
+        if (!decoded || (markers(source).join() !== markers(decoded).join() && !referenceOrder(source, decoded, seg.tokens))) {
+          report('标记或数值不匹配')
+          continue
         }
         if (echoesPrompt(source, decoded, terms, instructions)) {
-          lastReason = '分句校对时第 ' + (i + 1) + ' 句重复了提示或术语表'
-          break
+          report('重复了提示或术语表')
+          continue
         }
-        const value = preserveIdentifiers(source, decoded, seg.tokens, { methodNames: true })
-        const problem = dataProblem(source, value, seg.tokens)
+        const value = preserveIdentifiers(source, restoreCounts(source, decoded), seg.tokens, { methodNames: true })
+        const problem = bindingProblem(source, value, seg.tokens) ?? dataProblem(source, value, seg.tokens)
         if (problem || repeatsInput(source, value, ctx)) {
-          lastReason = '分句校对时第 ' + (i + 1) + ' 句' + (problem || '重复了原句或上一段内容')
-          break
+          report(problem || '重复了原句或上一段内容')
+          continue
+        }
+        if (!hasChinese(value) && (sentence.replace(/⟦\d+⟧/g, ' ').match(/\b[A-Z]?[a-z]{2,}\b/g)?.length ?? 0) >= 3) {
+          report('没有译成中文')
+          continue
         }
         if (tooShort(source, value)) {
-          lastReason = '分句校对时第 ' + (i + 1) + ' 句译文明显过短'
-          break
+          report('译文明显过短')
+          continue
         }
-        const needsSpace = /[.!?]$/.test(translated.at(-1) ?? '') && /^[A-Za-z0-9]/.test(value)
-        translated.push(needsSpace ? ' ' + value : value)
+        if (/[\r\n]|\\[a-zA-Z]+/.test(value)) {
+          report('出现换行或排版命令')
+          continue
+        }
+        accepted.set(i, value)
       }
-      if (translated.length !== sentences.length) continue
-      raw = translated.join('')
+      if (issues.length) {
+        lastReason = '分句校对时' + issues.slice(0, 3).join('、') +
+          (accepted.size && !attempt ? '。只翻译本次数组中的句子，数组顺序和标记编号以本次为准' : '')
+        continue
+      }
+      raw = combineSentences(sentences.map((_, i) => accepted.get(i)!))
+      // The complete paragraph must still pass the ordinary structural and
+      // semantic checks. If it fails, no fragment can be trusted in isolation.
+      accepted.clear()
     } else {
-      const value = decodeResponse(response, prompt.payload, protection?.originals)
+      const value = decodeResponse(response, prompt.payload, protection)
       if (!value) {
         lastReason = response ? '数值或型号标记缺失、重复或被改写' : '返回内容为空或被截断'
         continue
       }
       raw = value
     }
-    raw = preserveIdentifiers(seg.payload, raw, seg.tokens, { methodNames: true })
+    raw = preserveIdentifiers(seg.payload, restoreCounts(seg.payload, raw), seg.tokens, { methodNames: true })
     if (echoesPrompt(seg.payload, raw, terms, instructions)) {
       lastReason = '请仅翻译当前片段，不要回显术语表、提示或额外说明'
       continue
@@ -386,7 +499,7 @@ export async function translateOne(
       continue
     }
     // 中文语序可调整同一结构内的引用和公式。命令、单位、格式边界不可越过。
-    if (restored.reordered && [...raw.matchAll(/⟦(\d+)⟧/g)].some((m, i) => {
+    if (restored.reordered && !referenceOrder(seg.payload, raw, seg.tokens) && [...raw.matchAll(/⟦(\d+)⟧/g)].some((m, i) => {
       const j = Number(m[1])
       if (seg.tokens[i].raw === seg.tokens[j].raw) return false
       return seg.tokens.slice(Math.min(i, j), Math.max(i, j) + 1)
@@ -395,7 +508,8 @@ export async function translateOne(
       lastReason = '占位标记顺序发生变化'
       continue
     }
-    const problem = translationEnvelopeProblem(seg, raw) ?? dataProblem(seg.payload, raw, seg.tokens)
+    const problem = translationEnvelopeProblem(seg, raw) ??
+      bindingProblem(seg.payload, raw, seg.tokens) ?? dataProblem(seg.payload, raw, seg.tokens)
     if (problem) {
       lastReason = problem
       continue

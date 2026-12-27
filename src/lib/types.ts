@@ -1,3 +1,7 @@
+// Increment when new readable content can be found in a previously
+// completed scan. Never infer scanner capabilities from wall-clock time.
+export const SCAN_REVISION = 1
+
 /** 论文处理阶段。degraded 表示"只出双语对照，未出中文 PDF"。 */
 export type Stage =
   | 'queued'
@@ -58,6 +62,7 @@ export interface PaperState {
   id: string
   /** 只记录公开的模型信息，凭据不进入论文缓存。 */
   translation?: TranslationSettings
+  scanRevision?: number
   fallbackCount?: number
   /** 有有效译文但 PDF 为保证排版使用原文的段落，不需要付费补译。 */
   pdfFallbackCount?: number
@@ -79,6 +84,16 @@ export interface PaperState {
   pdfPath?: string
   createdAt: string
   updatedAt: string
+}
+
+/** Read-only local scan of an existing edition, before a paid retry. */
+export interface RetryPlan {
+  updatedAt: string
+  refresh: boolean
+  preserved: number
+  localized: number
+  added: number
+  remaining: number
 }
 
 export interface TranslationSettings {

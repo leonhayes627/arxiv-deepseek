@@ -43,7 +43,7 @@ export function fillLayoutSample(rows: Segment[], profile: Profile) {
   for (const s of rows) {
     if (s.status === 'done' || s.zhPayload) continue
     const simulated = placeholder(s, profile)
-    const text = s.kind === 'title' ? preserveIdentifiers(s.payload, simulated, s.tokens, { methodNames: true }) : simulated
+    const text = preserveIdentifiers(s.payload, simulated, s.tokens, { methodNames: s.kind === 'title' })
     if (text === s.payload) {
       Object.assign(s, { status: 'done', zhText: s.enText, zhLatex: s.origLatex })
       continue

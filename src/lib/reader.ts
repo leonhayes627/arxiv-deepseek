@@ -7,6 +7,7 @@ import { listFiles } from './fsx'
 import { documentOrder, inputExists, mathNotation, paperNames, texExtension } from './latex/document'
 import { readReferences } from './latex/references'
 import { readableMath, toReadable } from './latex/restore'
+import { codeLabel } from './latex/identifiers'
 import { buildDir, srcDir } from './paths'
 import { conservativeReview } from './translation-review'
 import type { Segment } from './types'
@@ -172,7 +173,8 @@ export async function readerSegments(id: string, segments: Segment[]) {
     else if (s.status === 'done' && s.zhText && s.zhText !== s.enText) zh = s.zhText
     const equation = s.id < 0 ? equationNumbers(s, reference.numberOf) : undefined
     const review = translated ? conservativeReview(s) : undefined
-    return { id: s.id, kind: s.kind, en, zh, equation, review, status: s.status, reviewed: s.reviewed,
+    const verbatim = s.status === 'done' && !s.zhPayload && codeLabel(s.origLatex ?? '') || undefined
+    return { id: s.id, kind: s.kind, en, zh, equation, review, status: s.status, reviewed: s.reviewed, verbatim,
       reason: s.error, pdfFallback: translated && s.status === 'fallback' }
   })
 }

@@ -1,3 +1,5 @@
+import { readBraceGroup, visibleSource } from './lex'
+
 /** Short table labels are often skipped by prose detection. Preserve any formatting wrappers. */
 const labels: Record<string, string> = {
   'sub-cause': '具体原因', 'failed episodes': '失败回合数',
@@ -21,6 +23,136 @@ const labels: Record<string, string> = {
   width: '宽度', depth: '深度', 'norm type': '归一化方式', 'loss type': '损失类型',
   'stage 1': '阶段一', 'stage 2': '阶段二', 'stage 3': '阶段三', 'semi-supervised': '半监督',
   'question:': '问题：', 'answer:': '回答：', '0-shot': '零样本', 'few-shot': '少样本',
+  'zero-shot': '零样本', 'zero-shot (baseline)': '零样本（基线）',
+  'zero shot': '零样本', 'one-shot': '单样本', 'in-context learning': '上下文学习',
+  'not available': '不可用', 'not applicable': '不适用', success: '成功', failure: '失败',
+  'no perturbation': '无扰动', 'visual observation': '视觉观测', 'coordinate mapping': '坐标映射',
+  'action execution': '动作执行', 'with demonstration': '有示范', 'without demonstration': '无示范',
+  'text demonstration': '文本示范', 'image demonstration': '图像示范',
+  'correct hand': '用手正确', 'end-to-end': '端到端', 'cross-attn': '交叉注意力',
+  'left wrist': '左腕', 'right wrist': '右腕', 'head camera': '头部相机', 'wrist camera': '腕部相机',
+  'negated cartesian axes': '笛卡尔坐标轴取反', 'no demonstration': '无示范',
+  'no skills': '无技能', 'skills on': '启用技能', 'tasks / skills': '任务 / 技能',
+  'images only': '仅图像', 'full system': '完整系统', 'earlier run': '早期实验',
+  'robot calls': '机器人调用次数', 'pictures shown': '显示图像数', 'prompt tokens': '提示词元数',
+  'output tokens': '输出词元数', 'per task': '按任务', 'step limit': '步数上限',
+  'time limit': '时间上限', 'reply limit': '回复上限', 'all trajectories': '全部轨迹',
+  'general text': '通用文本', 'verified parameters': '已验证参数', 'scripted tests': '脚本测试',
+  'image encoder': '图像编码器', 'context length': '上下文长度', 'training tokens': '训练词元数',
+  'training epochs': '训练轮数', 'packed batch size': '打包批大小', 'image tile threshold': '图像分块阈值',
+  'model type': '模型类型', 'model date': '模型日期', 'primary intended uses': '主要预期用途',
+  'out-of-scope uses': '范围外用途', 'multi-task': '多任务', 'structured language': '结构化语言',
+  'avg': '平均', 'samples': '样本数',
+}
+
+const proseLabels = new Map([
+  ['scaled dot-product attention', '缩放点积注意力'], ['multi-head attention', '多头注意力'],
+  ['cross-attention', '交叉注意力'], ['self-attention', '自注意力'], ['input prompt', '输入提示'],
+  ['detailed description', '详细描述'], ['complex reasoning', '复杂推理'], ['model output', '模型输出'],
+  ['example input', '输入示例'], ['example output', '输出示例'], ['experimental results', '实验结果'],
+  ['qualitative results', '定性结果'], ['quantitative results', '定量结果'], ['ablation study', '消融实验'],
+  ['multimodal chatbot', '多模态聊天机器人'], ['science qa', '科学问答'],
+])
+
+export function standaloneLabel(payload: string) {
+  if (payload.length <= 48) return proseLabels.get(payload.trim().toLowerCase())
+}
+
+// Many short column headings are ambiguous in body text or benchmark lists.
+// Confine those translations to the actual heading region of a ruled table.
+const columnNames = new Map([
+  ['condition', '条件'], ['conditions', '条件'], ['entry', '条目'], ['type', '类型'], ['score', '得分'],
+  ['scores', '得分'], ['best policy', '最佳策略'], ['policy', '策略'], ['successes', '成功次数'],
+  ['failures', '失败次数'], ['task subset', '任务子集'], ['pairs', '配对数'], ['image demo', '图像示范'],
+  ['text demo', '文本示范'], ['perturbed component', '受扰部件'], ['layout', '布局'], ['outcome', '结果'],
+  ['calls', '调用次数'], ['call', '调用'], ['change', '变化'], ['notes', '说明'], ['tries', '尝试次数'],
+  ['observation', '观测'], ['media', '媒体'], ['input', '输入'], ['output', '输出'], ['text', '文本'],
+  ['setup', '设置'], ['setting', '设置'], ['settings', '设置'], ['environment', '环境'], ['control', '控制'],
+  ['split', '划分'], ['size', '大小'], ['parameters', '参数'], ['params', '参数'], ['params.', '参数'],
+  ['results', '结果'], ['time', '时间'], ['latency', '延迟'], ['cost', '成本'], ['speed', '速度'],
+  ['number', '数量'], ['count', '数量'], ['source', '来源'], ['target', '目标'], ['input size', '输入大小'],
+  ['description', '说明'], ['value', '值'], ['category', '类别'], ['metric', '指标'], ['metrics', '指标'],
+  ['step', '步骤'], ['steps', '步数'], ['data', '数据'], ['example', '示例'], ['examples', '示例'],
+  ['tasks', '任务'], ['skills', '技能'], ['instances', '实例数'], ['suite', '任务集'],
+  ['simulator', '模拟器'], ['robot', '机器人'], ['cameras', '相机'], ['code lines', '代码行数'],
+  ['prompt chars.', '提示字符数'], ['median lines', '行数中位数'], ['max. lines', '最大行数'],
+  ['median chars.', '字符数中位数'], ['total chars.', '总字符数'], ['effect', '作用'],
+  ['benchmark, setting', '基准与设置'], ['before', '之前'], ['after', '之后'],
+  ['solved', '成功数'], ['rows', '行数'], ['records', '记录数'], ['turns', '轮次'],
+  ['returns', '返回值'], ['perception', '感知'], ['geometry', '几何'], ['outlines', '轮廓'],
+  ['and camera', '与相机'], ['seen', '已见'], ['unseen', '未见'], ['atomic', '原子任务'],
+  ['trainable', '可训练'], ['layers', '层数'], ['filters', '滤波器数'], ['heads', '头数'],
+])
+
+const perturbationLabels = new Map([
+  ['base', '无扰动'], ['static', '静态'], ['dynamic', '动态'], ['condition', '条件'],
+  ['environment', '环境'], ['observation', '观测'], ['execution', '执行'],
+  ['robot', '机器人'], ['language', '语言'],
+])
+
+function contextualLabel(word: string, source: string, at: number) {
+  if (word.length > 72) return
+  const before = source.slice(Math.max(0, at - 1800), at)
+  const after = source.slice(at, at + 1800)
+  const neighborhood = before.slice(-192) + after.slice(0, 192)
+  if (word === 'head' && /left wrist/i.test(neighborhood) && /right wrist/i.test(neighborhood)) return '头部'
+  if (word === 'none' && /&\s*No (?:perturbation|change|augmentation|noise)\b/i.test(after.slice(0, 96))) return '无'
+  const start = before.lastIndexOf('\\begin{tabular')
+  const rule = before.lastIndexOf('\\hline')
+  const from = Math.max(before.lastIndexOf('\\toprule'),
+    start >= 0 && rule > start && !before.slice(start, rule).includes('\\\\') ? rule : -1)
+  const to = after.search(/\\(?:midrule|hline)\b/)
+  if (from >= 0 && to >= 0) {
+    const header = before.slice(from) + after.slice(0, to)
+    if (header.includes('&') && !/\\(?:end|begin|midrule|bottomrule|caption)\b|(?<!\\)%/.test(header)) {
+      const table = before.split(/\\(?:begin|end)\{table\*?\}/).at(-1) + after.split(/\\(?:begin|end)\{table\*?\}/, 1)[0]
+      if (/\bscore\b/i.test(header) && /\bnotes\b/i.test(header) &&
+          /\b(?:piano|semitones?|chords?|melody|musical|octaves?|midi)\b/i.test(table)) {
+        if (word === 'score') return '乐谱'
+        if (word === 'notes') return '音符数'
+      }
+      if (word === 'wall' && /\b(?:tries|runtime|time)\b/i.test(header)) return '耗时'
+      if (word === 'body' && /\b(?:task|observation|robot)\b/i.test(header)) return '本体'
+      if (word === 'head' && /\bwrist\b/i.test(header)) return '头部'
+      if (/\bLost\s*&\s*Gained\b/i.test(header)) {
+        if (word === 'lost') return '转败'
+        if (word === 'gained') return '转胜'
+      }
+      if (/\bGen(?:eralization|\.)\s*&\s*Prec(?:ision|\.)\s*&\s*(?:Long-Horizon|LH)\b/i.test(header)) {
+        if (word === 'mem.') return '记忆'
+        if (word === 'all') return '总体'
+        const name = benchmarkGroups.get(word)
+        if (name) return name
+      }
+      return columnNames.get(word)
+    }
+  }
+  const tasks = /^(official )?(\d+)(?:-task| tasks?)$/.exec(word)
+  if (tasks) return (tasks[1] ? '官方 ' : '') + tasks[2] + ' 项任务'
+  const subset = /^zero-shot (\d+\/\d+) \((\d+) tasks?\)$/.exec(word)
+  if (subset) return '零样本 ' + subset[1] + '（' + subset[2] + ' 项任务）'
+  const steps = /^([+-]?\d+) semitones?$/.exec(word)
+  if (steps) return steps[1] + ' 个半音'
+  if (start >= 0 && !before.slice(start).includes('\\end{tabular')) {
+    const region = before.slice(start)
+    const block = region + after.split(/\\(?:end|begin)\{tabular/, 1)[0]
+    if (perturbationLabels.has(word) && /\bStatic\s*&/.test(block) && /\bDynamic\s*&/.test(block) &&
+        /\bBase\s*&/.test(block) && /\\quad\s+Observation\s*&/.test(block)) return perturbationLabels.get(word)
+    if (word === 'leaderboard' && /\b(?:SR|Score|Method|Rank)\s*&/i.test(block)) return '排行榜'
+    if (word === 'skills' && /\b(?:Characters|Verified parameters|Step costs)\s*&/.test(block)) return '技能'
+    if (word === 'characters' && /\bSkills\s*&/.test(block)) return '字符数'
+    if (/\bPrompt tokens\s*&/i.test(block)) {
+      if (word === 'turns') return '轮次'
+      if (word === 'steps') return '步数'
+      if (word === 'median') return '中位数'
+    }
+    if (word === 'text' && /\b(?:image|condition|modality)\b/i.test(region)) return '文本'
+    if (word === 'diagnostic' && /\b(?:score|entry|type)\b/i.test(region)) return '诊断'
+    if (word === 'report' && /\bmedia\b/i.test(region)) return '报告'
+    if (word === 'humanoid' && /\b(?:body|robot)\b/i.test(region)) return '人形机器人'
+  }
+  const shots = /^(\d+)-shot$/.exec(word)
+  if (shots) return shots[1] + ' 样本'
 }
 
 // A train can be a vehicle category or a named benchmark scene. Keep the
@@ -58,6 +190,9 @@ export function codedColumn(payload: string, source: string, at: number) {
 }
 
 export function translateTableLabel(payload: string, source?: string, at = 0): string | undefined {
+  if (source && /^time ⟦\d+⟧\d+(?:\.\d+)?$/.test(payload) && /^\s*time\s*\$\\times\$/.test(source.slice(at, at + 50))) {
+    return '时间' + payload.slice(4)
+  }
   const m = /^((?:⟦\d+⟧\s*)*)([^⟦⟧]+?)((?:\s*⟦\d+⟧)*)$/.exec(payload)
   if (!m) return
   const word = m[2].trim().toLowerCase()
@@ -65,13 +200,63 @@ export function translateTableLabel(payload: string, source?: string, at = 0): s
     return m[1] + '类别' + m[3]
   }
   if (word === 'train' && source && objectRow(source, at)) return
-  const label = labels[word] ?? (source && codedColumn(word, source, at))
+  const label = labels[word] ?? standaloneLabel(word) ?? (source && (contextualLabel(word, source, at) ?? codedColumn(word, source, at)))
   if (typeof label === 'string') return m[1] + label + m[3]
+}
+
+// Literal headings inside the definition of a figure layout are not normal
+// prose segments. Only localize a complete, typeset field in a figure; never
+// edit a file path, ref key, TikZ node, inline code, or a comment.
+const panelLabels = new Map([
+  ['left wrist', '左腕'], ['right wrist', '右腕'], ['head', '头部'],
+  ['early turn', '前一轮'], ['later turn', '后一轮'], ['masked', '已遮蔽'],
+  ['capabilities', '能力'], ['limits', '局限'], ['limitations', '局限'],
+  ['input', '输入'], ['output', '输出'], ['prediction', '预测'], ['ground truth', '真实值'],
+  ['before', '之前'], ['after', '之后'], ['results', '结果'], ['reference', '参考'],
+])
+
+export function localizePanelLabels(tex: string) {
+  if (!tex.includes('\\begin{figure') || !tex.includes('\\includegraphics')) return tex
+  const edits: { at: number; end: number; label: string }[] = []
+  for (const m of visibleSource(tex).matchAll(/\\begin\{(figure\*?)\}([\s\S]{1,65536}?)\\end\{\1\}/g)) {
+    const body = m[2]
+    if (!body.includes('\\includegraphics') || body.includes('\\begin{figure')) continue
+    const offset = m.index! + m[0].indexOf('}') + 1
+    const views = /(?:Left wrist|左腕)/i.test(body) && /(?:Right wrist|右腕)/i.test(body)
+    const macros = new Set<string>()
+    for (const decl of body.matchAll(/\\newcommand\{\\([a-zA-Z]*?(?:head|header|heading|cell|title))\}\s*\[1\]\s*(?=\{)/gi)) {
+      const group = readBraceGroup(body, decl.index! + decl[0].length)
+      if (!group || body[group.ce] !== '}' || group.ce - group.cs > 512) continue
+      const def = body.slice(group.cs, group.ce)
+      if ((def.match(/#1/g) ?? []).length !== 1 || !/\\(?:bfseries|scriptsize|footnotesize|centering)\b/.test(def) ||
+          /\\(?:includegraphics|input|def|write|label|ref|csname|url|href|path)\b/.test(def)) continue
+      if (/(?:\s|\\(?:bfseries|scriptsize|scshape)|\\textcolor\{[a-zA-Z!0-9]+\}\{)#1\s*\}/.test(def)) macros.add(decl[1])
+    }
+    for (const field of body.matchAll(/(?:\\([a-zA-Z]+)\{|\{(?:\\(?:centering|scriptsize|footnotesize|small|bfseries|scshape)\s*)+)([A-Za-z][A-Za-z ]{1,22})\}/g)) {
+      if (field[1] && !macros.has(field[1])) continue
+      const word = field[2].toLowerCase()
+      const label = panelLabels.get(word)
+      if (!label || (!views && /wrist|^head$| turn$/.test(word))) continue
+      const end = offset + field.index! + field[0].length - 1
+      const at = end - field[2].length
+      if (tex.slice(at, end) !== field[2]) continue
+      const prefix = body.slice(0, field.index)
+      if (prefix.lastIndexOf('\\begin{tikzpicture}') > prefix.lastIndexOf('\\end{tikzpicture}')) continue
+      edits.push({ at, end, label })
+    }
+  }
+  for (const { at, end, label } of edits.reverse()) tex = tex.slice(0, at) + label + tex.slice(end)
+  return tex
 }
 
 // Only match complete fields in a booktabs header. The same words can be
 // benchmark names, prompts or file identifiers in the body of a table.
 const headers = new Map([
+  ['leaderboard', '排行榜'], ['agent track', '智能体赛道'], ['sr per dimension', '各维度成功率'],
+  ['composite', '组合任务'], ['success rate', '成功率'], ['episodes', '回合数'],
+  ['ended by the agent', '智能体终止'],
+  ['rank', '排名'], ['model', '模型'], ['average', '平均'], ['task', '任务'], ['accuracy', '准确率'],
+  ['dataset', '数据集'], ['parameters', '参数'], ['precision', '精确率'], ['recall', '召回率'],
   ['purpose', '用途'], ['scene', '场景'], ['verify', '验证'], ['inspect', '检查'],
   ['crop / zoom', '裁剪 / 缩放'], ['grid / markers', '网格 / 标记'], ['depth view', '深度图'],
   ['mask overlay', '掩码叠加'], ['mosaic', '拼接图'], ['processed images', '处理后图像'],
@@ -86,6 +271,11 @@ const headers = new Map([
   ['cost per\\\\success (\\$)', '每次成功\\\\费用（\\$）'],
 ])
 
+const benchmarkGroups = new Map([
+  ['gen.', '泛化'], ['prec.', '精度'], ['long-hor.', '长时程'], ['memory', '记忆'], ['open', '开放'],
+  ['long-horizon', '长时程'], ['generalization', '泛化'], ['precision', '精度'],
+])
+
 export function localizeTableHeaders(source: string, masked: string) {
   const changes: Array<{ at: number; end: number; value: string }> = []
   for (const header of masked.matchAll(/\\toprule\b([\s\S]{1,2560}?)\\midrule\b/g)) {
@@ -95,17 +285,33 @@ export function localizeTableHeaders(source: string, masked: string) {
     if (!/^\\begin\{(?:tabular\*?|tabularx|longtable)\}/.test(before.slice(before.lastIndexOf('\\begin{'))) ||
         before.lastIndexOf('\\end{') > before.lastIndexOf('\\begin{')) continue
     const start = header.index + '\\toprule'.length
+    const ranking = /\brank\s*&\s*model\b/i.test(text)
+    const subsets = ranking && /Gen\.\s*&\s*Prec\.\s*&\s*Long-Hor\.\s*&\s*Memory\s*&\s*Open\b/i.test(text)
+    const end = masked.indexOf('\\end{tabular', start)
+    let grouped = false
+    if (end > start && end - start < 32768 && /^\s*Task\s*&/.test(text)) {
+      const table = masked.slice(start, end)
+      const groups = [...table.matchAll(/\\multicolumn\{[2-9]\d*\}\{[lcr]\}\{\\textit\{([A-Za-z-]+)\}\}/g)]
+      grouped = !table.includes('\\begin{') && groups.some(m => m[1] === 'Generalization') &&
+        groups.some(m => m[1] === 'Long-Horizon')
+      if (grouped) for (const item of groups) {
+        const value = benchmarkGroups.get(item[1].toLowerCase())
+        const at = start + item.index + item[0].lastIndexOf(item[1])
+        if (value && source.slice(at, at + item[1].length) === item[1]) changes.push({ at, end: at + item[1].length, value })
+      }
+    }
     // Preserve the span count, column specification, line breaks, units
     // and any unrecognized LaTeX. Never edit across a source comment.
     const edits: typeof changes = []
     for (const item of text.matchAll(/(?:^|&|\\\\)\s*(?:\\(?:multi(?:row|column)\{[^{}]*\}\{[^{}]*\}|makecell)\{)*([A-Za-z][A-Za-z /(),.$%\\-]{0,86}?)(?=\}*\s*(?:&|\\\\(?![A-Za-z(])|$))/g)) {
       const key = item[1]
       const at = start + item.index + item[0].length - key.length
-      const value = headers.get(key.toLowerCase())
+      const value = (subsets && benchmarkGroups.get(key.toLowerCase())) || headers.get(key.toLowerCase())
       if (value && source.slice(at, at + key.length) === key) edits.push({ at, end: at + key.length, value })
     }
-    if (edits.length >= 2 && /(?:depth view|processed images|motion commands|reads\\\\force|traced to|cost per|model \(effort\)|\btool\s*&\s*purpose\b)/i.test(text)) changes.push(...edits)
+    const spans = /\\multicolumn\{\d+\}\{[lcr]\}\{(?:Leaderboard|Agent track|SR per dimension|Success Rate|Ended by the agent)\}/i.test(text)
+    if (grouped || spans || (edits.length >= 2 && (ranking || /(?:depth view|processed images|motion commands|reads\\\\force|traced to|cost per|model \(effort\)|\btool\s*&\s*purpose\b)/i.test(text)))) changes.push(...edits)
   }
-  for (const { at, end, value } of changes.reverse()) source = source.slice(0, at) + value + source.slice(end)
+  for (const { at, end, value } of changes.sort((a,b) => b.at - a.at)) source = source.slice(0, at) + value + source.slice(end)
   return source
 }

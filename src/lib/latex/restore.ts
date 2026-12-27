@@ -30,7 +30,8 @@ export function preserveIdentifiers(source: string, translated: string, tokens: 
     if (start < 0 || end <= start) continue
     // Never delete unrelated markers to repair a moved or damaged span.
     const inner = translated.slice(start + open.length, end)
-    if (!mono && /[⟦⟧]/.test(inner)) continue
+    if (/[⟦⟧]/.test(inner) && (!mono || /[⟦⟧]/.test(inner.replace(/⟦\d+⟧/g, '')) ||
+        inner.match(/⟦\d+⟧/g)?.join() !== original.match(/⟦\d+⟧/g)?.join())) continue
     translated = translated.slice(0, start + open.length) + original + translated.slice(end)
   }
   return translated

@@ -43,6 +43,10 @@ function invalidResponse() {
   return new TranslationError('RESPONSE', 'DeepSeek 返回中断或格式异常。为避免重复计费，已停止自动重发，请稍后继续。')
 }
 
+function invalidModelList() {
+  return new TranslationError('MODEL_RESPONSE', '无法读取 DeepSeek 模型列表，请检查网络连接后重新测试。')
+}
+
 function uncertainRequest(reason: string) {
   return new TranslationError('REQUEST_UNCERTAIN', reason + '，无法确认请求是否已处理。为避免重复计费，已停止自动重发，请核对用量后再继续。')
 }
@@ -90,7 +94,8 @@ function embeddedError(error: unknown, retryAfter: string | null) {
 // A non-streaming completion can still arrive in arbitrary UTF-8 chunks.
 // Bound decoded input and cancel the reader on pause, including during a
 // keep-alive or a stalled response. Never wait for server-side cancellation.
-async function readJson(response: Response, signal: AbortSignal) {
+async function readJson(response: Response, signal: AbortSignal, errorBody = false) {
+  signal.throwIfAborted()
   const reader = response.body?.getReader()
   if (!reader) throw invalidResponse()
   const cancel = () => { void reader.cancel().catch(() => {}) }
@@ -101,7 +106,13 @@ async function readJson(response: Response, signal: AbortSignal) {
     while (true) {
       const { value, done } = await reader.read()
       signal.throwIfAborted()
-      if (done) return JSON.parse(text + decoder.decode())
+      if (done) {
+        text += decoder.decode()
+        // Rate limit responses can also be empty or plain text. Never
+        // echo error bodies, even when they are not valid JSON.
+        if (errorBody && !text.trimStart().startsWith('{')) return
+        return JSON.parse(text)
+      }
       size += value.byteLength
       if (size > MAX_RESPONSE_BYTES) throw invalidResponse()
       text += decoder.decode(value, { stream: true })
@@ -113,6 +124,12 @@ async function readJson(response: Response, signal: AbortSignal) {
     signal.removeEventListener('abort', cancel)
     reader.releaseLock()
   }
+}
+
+function hasCompletion(result: { choices?: unknown[]; usage?: Record<string, unknown> } | null | undefined) {
+  const usage = result?.usage
+  return !!(result?.choices?.length || tokenCount(usage?.prompt_tokens) ||
+    tokenCount(usage?.completion_tokens) || tokenCount(usage?.total_tokens))
 }
 
 async function request(key: string, signal: AbortSignal, body?: object) {
@@ -140,18 +157,31 @@ async function request(key: string, signal: AbortSignal, body?: object) {
     received = true
     const retryAfter = response.headers.get('retry-after')
     if (!response.ok || active.aborted) {
-      void response.body?.cancel().catch(() => {})
+      const error = httpError(response.status, retryAfter)
+      if (body && error.retryable && response.status !== 502 && response.status !== 504 &&
+          response.body && !active.aborted) {
+        // A retryable HTTP status can still carry a generated result. Bound
+        // this check separately so a stalled error never hangs the worker.
+        const check = AbortSignal.any([active, AbortSignal.timeout(3000)])
+        let result
+        try { result = await readJson(response, check, true) }
+        catch {
+          active.throwIfAborted()
+          throw uncertainRequest('DeepSeek 错误响应不完整')
+        }
+        if (hasCompletion(result)) throw uncertainRequest('DeepSeek 同时返回了错误和生成结果或用量')
+      } else {
+        void response.body?.cancel().catch(() => {})
+      }
       active.throwIfAborted()
-      throw httpError(response.status, retryAfter)
+      throw error
     }
     const result = await readJson(response, active)
     active.throwIfAborted()
     if (result?.error) {
       // A completion or non-zero usage alongside a nominally retryable error
       // may mean the model already ran. Trust neither part of this envelope.
-      const usage = result.usage
-      if (body && (result.choices?.length || tokenCount(usage?.prompt_tokens) ||
-          tokenCount(usage?.completion_tokens) || tokenCount(usage?.total_tokens))) {
+      if (body && hasCompletion(result)) {
         throw uncertainRequest('DeepSeek 同时返回了错误和生成结果或用量')
       }
       throw embeddedError(result.error, retryAfter)
@@ -160,8 +190,11 @@ async function request(key: string, signal: AbortSignal, body?: object) {
   } catch (error) {
     signal.throwIfAborted()
     const failure = transportFailure(error)
-    if (timeout.aborted || failure === 'timeout') throw new TranslationError('TIMEOUT', 'DeepSeek 请求超时，已停止自动重发，请稍后重试。')
+    if (timeout.aborted || failure === 'timeout') throw new TranslationError('TIMEOUT', body
+      ? 'DeepSeek 请求超时，已停止自动重发，请核对用量后再继续。'
+      : '查询 DeepSeek 模型列表超时，请检查网络后重试。')
     if (error instanceof TranslationError) {
+      if (!body && error.code === 'RESPONSE') throw invalidModelList()
       // The gateway can lose the reply after the upstream accepted the POST.
       if (body && (error.code === 'DEEPSEEK_502' || error.code === 'DEEPSEEK_504')) {
         throw uncertainRequest('DeepSeek 网关响应异常（HTTP ' + error.code.slice(-3) + '）')
@@ -169,7 +202,7 @@ async function request(key: string, signal: AbortSignal, body?: object) {
       throw error
     }
     // The server may already have charged for a completion after HTTP 200.
-    if (received) throw invalidResponse()
+    if (received) throw body ? invalidResponse() : invalidModelList()
     if (body && failure !== 'before-connect') {
       throw uncertainRequest('收到 DeepSeek 响应前连接中断')
     }
@@ -182,7 +215,9 @@ async function request(key: string, signal: AbortSignal, body?: object) {
 export async function testDeepSeek(key: string, model: string, signal: AbortSignal) {
   const result = await request(key, signal)
   signal.throwIfAborted()
-  if (!Array.isArray(result?.data) || !result.data.some((item: { id?: string }) => item?.id === model)) {
+  if (!Array.isArray(result?.data)) throw invalidModelList()
+  if (!result.data.some((item: { id?: string }) => item?.id === model)) {
+    if (result.data.some((item: { id?: string }) => typeof item?.id !== 'string' || !item.id.trim())) throw invalidModelList()
     throw new TranslationError('MODEL', '连接成功，但该账户的模型列表中没有所选模型。')
   }
 }
@@ -243,6 +278,9 @@ export function deepSeekCompletion(key: string, model: string, onUsage?: (usage:
         promptTokens: tokenCount(result.usage?.prompt_tokens),
         completionTokens: tokenCount(result.usage?.completion_tokens),
       })
+      if (choice.finish_reason === 'content_filter') {
+        throw new TranslationError('CONTENT_FILTER', 'DeepSeek 已过滤此段内容，已保留原文，未自动重发。')
+      }
       return incomplete ? '' : content.trim()
     }
   }

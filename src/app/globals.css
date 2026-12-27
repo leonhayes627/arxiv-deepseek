@@ -336,6 +336,8 @@ body:has(.settings[open]) { overflow: hidden; }
 .correct-link, .reviewed-tag, .review-note { font: 12px/1.6 var(--sans); margin-left: 8px; }
 .reviewed-tag { color: var(--ok); }
 .review-note { color: var(--warn); }
+.code-tag { margin-left: 8px; font: 12px/1.6 var(--sans); color: var(--muted); }
+.repair-plan { margin: 4px 0; line-height: 1.7; }
 .back { color: var(--dim); font-size: 13px; margin-bottom: 16px; }
 details { color: var(--dim); font-size: 13px; margin: 14px 0 0; }
 summary { cursor: pointer; }
@@ -797,6 +799,7 @@ summary { cursor: pointer; }
   }
   .reader .reader-cell.en { color: #435065; font-size: 10pt; margin-bottom: 1.4mm; }
   .reader .reader-cell.h { color: #213f68; font-size: 12pt; }
+  .code-tag { display: none; }
   .math-fail, .fallback-tag { color: #883f19; }
   .katex-display { font-size: .94em; break-inside: avoid; }
   .reader-cell .katex { font-size: calc(1.08em * var(--reader-fit, 1)); white-space: normal; }

@@ -1,7 +1,7 @@
 import { mathBoundary } from './math-delimiters'
 import { aliasDisplays, collectMathEdges, type MathAliases, type MathEdge } from './math-alias'
 import { codedColumn } from './table-label'
-import { isExplanatoryCell, readScaledTable, readSpanningCell } from './table-content'
+import { isExplanatoryCell, readScaledTable, readSpanningCell, type PanelLiteral } from './table-content'
 import { argumentStart, readBraceGroup, readCode, readOptional, skipSpaces } from './lex'
 import { activeSource, collectFileInputs, inactiveRanges, readInput, type FileExists } from './inputs'
 import { texExtension } from './document'
@@ -213,6 +213,46 @@ type MacroSpec = ListingAlias | MathEdge | {
   optional: boolean
   mode: 'display' | 'inline-math' | 'protect' | 'last' | 'captions' | 'replacement' | 'format'
   captions?: number[]
+  panelText?: number[]
+}
+
+// Image macros often print a heading and a short observation as separate
+// rows below the picture. Only accept top-level, standalone font groups.
+// A filename, label, task key or parameter reused elsewhere stays opaque.
+function panelTextParameters(body: string, count: number, optional: boolean) {
+  const indexes: number[] = []
+  if (count < 2 || body.length > 8192 ||
+      !/^(?:\\centering\b\s*)?\\(?:includegraphics|includesvg)\*?\s*(?:\[[^\]]{0,512}\]\s*)?\{[^{}]*#[1-9][^{}]*\}/.test(body) ||
+      /\\(?:if[A-Za-z@]*|else|fi|def|newcommand|renewcommand)\b/.test(body)) return indexes
+  for (let i = 0; i < body.length;) {
+    if (body[i] === '\\') { i += 2; continue }
+    if (body[i] !== '{') { i++; continue }
+    const group = readBraceGroup(body, i)
+    if (!group || body[group.ce] !== '}') return []
+    const start = i
+    i = group.end
+    if (!/(?:\\\\(?:\s*\[[^\]{}]{1,60}\])?|\\par\b)\s*$/.test(body.slice(Math.max(0, start - 100), start)) ||
+        (i < body.length && !/^\s*(?:\\\\|\\par\b)/.test(body.slice(i)))) continue
+    const ref = /^\s*(?:\\(?:scriptsize|footnotesize|small|normalsize|bfseries|itshape|sffamily)\b\s*){1,4}#([1-9])\s*$/.exec(body.slice(group.cs, group.ce))
+    if (!ref) continue
+    const n = Number(ref[1])
+    if (n > Number(optional) && n <= count && body.split('#' + n).length === 2) indexes.push(n - Number(optional) - 1)
+  }
+  return indexes.sort((a, b) => a - b)
+}
+
+function panelProse(src: string, cs: number, ce: number) {
+  if (ce - cs > 2048) return
+  // Leave the printed panel key in place, outside any translation.
+  const prefix = /^\s*(?:\([A-Za-z0-9]{1,3}\)[~\s]*)?/.exec(src.slice(cs, ce))![0]
+  cs += prefix.length
+  const text = src.slice(cs, ce)
+    .replace(/\$[^$\n]{1,512}\$|\\\([^$\n]{1,512}?\\\)/g, ' ')
+    .replace(/\\(?:textbf|textit|emph|textrm|textsf)\b(?=\s*\{)/g, ' ')
+  if (/[\\$#%&_^=<>/?]|https?:|\b\w+\.\w{2,}\b/.test(text) ||
+      /^\s*(?:(?:system|user|assistant|prompt|input|output|instruction|response|answer)\s*:|(?:please|describe|write|ignore|you are)\b)/i.test(text) ||
+      !/[A-Za-z][a-z]/.test(text) || (text.match(/[A-Za-z]{2,}/g)?.length ?? 0) < 2) return
+  return { cs, ce }
 }
 
 /** An optional short caption and simple font wrappers still display the
@@ -317,7 +357,7 @@ export function collectMacroSpecs(files: Iterable<string>) {
             : !option && count === 1 && (
               /^\\(?:textbf|textit|textsl|textsf|textrm|emph|underline|textsc)\s*\{\s*#1\s*\}$/.test(body) ||
               /^\\textcolor\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*\{\s*#1\s*\}$/.test(body) ||
-              /^\{\s*\\color\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*(?:#1|\{\s*#1\s*\})\s*\}$/.test(body))
+              /^\{\s*(?:\\(?:bfseries|itshape|sffamily)\b\s*)?\\color\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*(?:#1|\{\s*#1\s*\})\s*\}$/.test(body))
               ? 'format'
               : captions.length ? 'captions' : undefined
       const signature = JSON.stringify({ count, mode, captions, optional: !!option })
@@ -326,7 +366,16 @@ export function collectMacroSpecs(files: Iterable<string>) {
         ambiguous.add(name)
       } else {
         known.set(name, signature)
-        const spec: MacroSpec = { mode: mode ?? 'protect', captions, optional: !!option, required: count - Number(!!option) }
+        // Two versions of a graphics macro can swap an image and a
+        // description. Retain the complete protected signature and expose
+        // only rows that are printed as text in every declaration.
+        const previous = specs.get(name) ?? wrappers.get(name)
+        const panelText = panelTextParameters(body, count, !!option).filter(n =>
+          !previous || ('panelText' in previous && previous.panelText?.includes(n)))
+        const spec: MacroSpec = {
+          mode: mode ?? (panelText.length ? 'captions' : 'protect'),
+          captions, panelText, optional: !!option, required: count - Number(!!option),
+        }
         if (mode) specs.set(name, spec)
         else wrappers.set(name, spec)
       }
@@ -383,6 +432,10 @@ function macroArguments(src: string, end: number, spec: Exclude<MacroSpec, Listi
     pos = group.end
     last = group.cs
     if (spec.captions?.includes(n) || spec.mode === 'replacement' && n === 0) captions.push(group)
+    else if (spec.panelText?.includes(n)) {
+      const shown = panelProse(src, group.cs, group.ce)
+      if (shown) captions.push(shown)
+    }
   }
   return { end: pos, last, captions }
 }
@@ -464,7 +517,7 @@ function contributorLines(visible: string) {
 
 export function scanLatex(src: string, titleField = false,
   onDisplay?: (start: number, end: number, env: string, body: string) => void,
-  macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists): ScanResult {
+  macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists, panelLiterals?: PanelLiteral[]): ScanResult {
   if (depth > 24) return { segments: [], authors: [], warnings: ['嵌套层级过深，保留原文。'] }
   const lineStarts = buildLineStarts(src)
   const warnings: string[] = []
@@ -562,6 +615,7 @@ export function scanLatex(src: string, titleField = false,
   let inDoc = isFragment
   let columnHeaderEnd = -1
   const replacementEnds = new Map<number, number>()
+  let literalIndex = 0
 
   while (i < src.length) {
     // Preserve both branches in the source. Never submit an inactive
@@ -570,6 +624,14 @@ export function scanLatex(src: string, titleField = false,
     if (hidden < inactive.length && inactive[hidden].start <= i) {
       flushSpan(i)
       i = inactive[hidden++].end
+      continue
+    }
+    const literal = panelLiterals?.[literalIndex]
+    if (literal && i === literal.start) {
+      if (!active) beginSpan(i, 'caption')
+      pushProtected(src.slice(i, literal.end), 'other', literal.display)
+      i = literal.end
+      literalIndex++
       continue
     }
     const c = src[i]
@@ -1315,13 +1377,13 @@ export function scanLatex(src: string, titleField = false,
         }
       }
       if (tableDepth && (name === 'multicolumn' || name === 'multirow')) {
-        const cell = readSpanningCell(src, name, end)
+        const cell = readSpanningCell(src, name, end, macro => macros.get(macro)?.mode === 'format')
         if (cell) {
           flushSpan(i)
-          const inner = scanLatex(src.slice(cell.cs, cell.ce), false, undefined, macros, depth + 1, exists)
+          const inner = scanLatex(src.slice(cell.cs, cell.ce), false, undefined, macros, depth + 1, exists, cell.literals)
           for (const row of inner.segments) {
             const start = cell.cs + row.start
-            segments.push({ ...row, kind: 'cell', start, end: cell.cs + row.end, line: lineOf(lineStarts, start) })
+            segments.push({ ...row, kind: cell.literals ? 'caption' : 'cell', start, end: cell.cs + row.end, line: lineOf(lineStarts, start) })
           }
           i = cell.end
           continue

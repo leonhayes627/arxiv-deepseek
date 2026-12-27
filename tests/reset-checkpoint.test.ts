@@ -177,17 +177,26 @@ test('重译下载失败仍能逐次找回人工校对、旧译本和部分进�
     const bytes = Buffer.concat([Buffer.from('%PDF-fixture'), Buffer.alloc(1024 * 1024)])
     await fs.writeFile(p.pdfPath(id), bytes)
     const copy = fs.copyFile
-    t.mock.method(fs, 'copyFile', async (from: string, to: string) => {
+    const full = t.mock.method(fs, 'copyFile', async (from: string, to: string) => {
       if (from !== p.pdfPath(id)) return copy(from, to)
       await fs.writeFile(to, bytes.subarray(0, 512))
       throw Object.assign(new Error('磁盘已满'), { code: 'ENOSPC' })
     })
     await assert.rejects(paperAction(id, 'reset'), /磁盘已满/)
+    // Restoring B must not overwrite C if its reviewed PDF cannot be saved.
+    await assert.rejects(paperAction(id, 'restore'), /恢复写入失败/)
     assert.deepEqual(await getState(id), state)
     assert.equal((await getSegments(id))[0].zhPayload, C)
     assert.deepEqual(await fs.readFile(p.pdfPath(id)), bytes)
     assert.deepEqual(await checkpoints(id), before)
+    full.mock.restore()
     await restore(id, B, true)
+    await restore(id, C, true)
+    assert.deepEqual(await fs.readFile(p.pdfPath(id)), bytes)
+    await restore(id, A, true)
+    await restore(id, C, false)
+    assert.deepEqual(await fs.readFile(p.pdfPath(id)), bytes)
+    assert.deepEqual(await checkpoints(id), [])
   })
   await t.test('备份、发布、清空或恢复途中写盘失败都保留两份原稿', async t => {
     const id = '2601.70303'

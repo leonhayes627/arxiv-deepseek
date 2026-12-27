@@ -1,14 +1,25 @@
+const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+
 /** 现代编号、旧分类编号、版本号以及 arXiv 的常用链接。 */
 export function parseArxivId(input: string): { id: string; version?: string } | null {
   if (typeof input !== 'string' || input.length > 1024) return null
-  let value = input.trim().replace(/[。．，,;；.]$/, '').trim()
-  if (/^arxiv\s*[:：]/i.test(value)) {
-    value = value.replace(/^arxiv\s*[:：]\s*/i, '').replace(/\s+\[[a-z][a-z.-]{0,39}\]$/i, '')
+  let value = input.trim().replace(/[。．，,;；.]$/, '').trim().replace(/^arxiv\s*[:：]\s*/i, '')
+  // PDF margin text can include an archive tag and the submission date.
+  // Match the entire form, then apply the same ID and version checks below.
+  const sidebar = /^(\S+)\s+\[([a-z][a-z.-]{0,39})\](?:\s+(\d{1,2})\s+([a-z]{3})\s+(\d{4}))?$/i.exec(value)
+  if (sidebar) {
+    if (!/^[a-z]+(?:[.-][a-z]+)*$/i.test(sidebar[2])) return null
+    if (sidebar[3]) {
+      const day = Number(sidebar[3]), month = months.indexOf(sidebar[4].toLowerCase()), year = Number(sidebar[5])
+      if (year < 1991 || month < 0 || day < 1 || day > new Date(Date.UTC(year, month + 1, 0)).getUTCDate()) return null
+    }
+    value = sidebar[1]
+  } else {
+    const url = /^(?:https?:\/\/)?(?:www\.|export\.|browse\.|ar5iv\.labs\.)?arxiv\.org\/(?:abs|pdf|html|src|e-print)\/([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
+    const doi = /^(?:(?:https?:\/\/)?(?:dx\.)?doi\.org\/|doi\s*[:：]\s*)?10\.48550\/arxiv\.([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
+    if (url || doi) value = (url ?? doi)![1].replace(/\/$/, '').replace(/%2f/i, '/')
+    value = value.replace(/\.pdf$/i, '')
   }
-  const url = /^(?:https?:\/\/)?(?:www\.|export\.|browse\.|ar5iv\.labs\.)?arxiv\.org\/(?:abs|pdf|html|src|e-print)\/([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
-  const doi = /^(?:(?:https?:\/\/)?(?:dx\.)?doi\.org\/|doi\s*[:：]\s*)?10\.48550\/arxiv\.([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
-  if (url || doi) value = (url ?? doi)![1].replace(/\/$/, '').replace(/%2f/i, '/')
-  value = value.replace(/\.pdf$/i, '')
   const match = /^([a-z][a-z.-]{0,39}\/\d{7}|\d{4}\.\d{4,5})(?:v([1-9]\d{0,4}))?$/i.exec(value)
   if (!match) return null
   const base = match[1]

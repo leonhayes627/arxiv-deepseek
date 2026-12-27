@@ -2,6 +2,8 @@
 import { createHash } from 'node:crypto'
 import { preserveIdentifiers, restorePayload, toReadable } from './latex/restore'
 import { dataProblem } from './translation-values'
+import { bindingProblem } from './translation-bindings'
+import { referenceOrder } from './translation-markers'
 import { translationEnvelopeProblem, unchangedReviewData } from './translation-review'
 import type { Segment } from './types'
 
@@ -83,10 +85,14 @@ function correctedRow(row: Segment, input: string): Segment {
   const restored = restorePayload(text, row.tokens, row.origLatex)
   if (!restored.ok || !restored.latex) throw new Error(restored.reason || '译文格式有误。')
   const marks = (s: string) => (s.match(/⟦\d+⟧/g) ?? []).join('')
-  if (restored.reordered && marks(text) !== marks(info.translation)) throw new Error('请保持公式、引用及格式标记的顺序。')
+  if (restored.reordered && marks(text) !== marks(info.translation) && !referenceOrder(row.payload, text, row.tokens)) {
+    throw new Error('请保持公式、引用及格式标记的顺序。')
+  }
   if (preserveIdentifiers(row.payload, text, row.tokens) !== text) throw new Error('请勿修改受保护的标识符或路径。')
   const envelope = translationEnvelopeProblem(row, text)
   if (envelope) throw new Error(envelope)
+  const binding = bindingProblem(row.payload, text, row.tokens)
+  if (binding) throw new Error(binding)
   const problem = dataProblem(row.payload, text, row.tokens)
   if (problem && !unchangedReviewData(row, text)) throw new Error(problem)
   return { ...row, zhPayload: text, zhLatex: restored.latex, zhText: toReadable(text, row.tokens, 'zh'),

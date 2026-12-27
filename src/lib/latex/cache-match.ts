@@ -1,4 +1,5 @@
 import type { Segment } from '../types'
+import { strayCodeText } from './identifiers'
 
 export function sameSource(old: Segment, row: Segment | undefined, allowCaption = false) {
   return !!row && old.file === row.file && old.start === row.start && old.end === row.end &&
@@ -23,7 +24,7 @@ function oldColour(row: Segment, text?: string) {
  * captions and cells. Match the retained rows in order using their source
  * offsets, tokens and text, never by numeric ID. Paid retries use the
  * stricter, one-to-one check in the pipeline. */
-export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: Map<string, string>) {
+export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: Map<string, string>, afterCleanup = false) {
   let at = 0, added = 0, removed = 0
   const addedRow = (row: Segment) => row.kind === 'keywords' || row.kind === 'caption' || row.kind === 'cell' ||
     (row.kind === 'heading' && row.optionalCaption)
@@ -36,7 +37,11 @@ export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: M
       if (!addedRow(scanned[at++])) return
       added++
     }
-    if (at === scanned.length || (old.zhPayload && old.zhPayload !== scanned[at].zhPayload)) return
+    if (at === scanned.length) return
+    const next = scanned[at]
+    if (old.zhPayload && old.zhPayload !== next.zhPayload &&
+        !(afterCleanup && ((next.reviewed && next.zhPayload) ||
+          (strayCodeText(old) && !next.zhPayload && next.zhLatex === old.origLatex)))) return
     at++
   }
   while (at < scanned.length) {

@@ -3,8 +3,8 @@
 import Link from 'next/link'
 import { useCallback, useEffect, useState } from 'react'
 import type { PaperAction } from '@/lib/pipeline'
-import type { PaperState, Segment } from '@/lib/types'
-import { authorNames, badgeClass, isRunning, needsReview, paperStatus, progressPercent, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
+import type { PaperState, RetryPlan, Segment } from '@/lib/types'
+import { authorNames, badgeClass, isRunning, needsReview, paperStatus, progressPercent, shouldInspectScan, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
 import { modelLabel } from '@/lib/models'
 import { paperId, paperUrl, recordId } from '@/lib/paper-id'
 import { settingsHeaders, useSettings } from './TranslationSettings'
@@ -25,6 +25,7 @@ interface SlimSegment {
   equation?: string
   reviewed?: boolean
   review?: string
+  verbatim?: boolean
 }
 
 export default function PaperView({ initial }: { initial: PaperState }) {
@@ -41,6 +42,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const [retry, setRetry] = useState(0)
   const [fallbackOnly, setFallbackOnly] = useState(false)
   const [review, setReview] = useState<ReviewSession>()
+  const [preflight, setPreflight] = useState<{ revision: string; plan?: RetryPlan; error?: string }>()
   const running = isRunning(stage)
   const hasPdf = stage === 'done' && !!state.pdfPath
   const showPdf = mode === 'pdf' && hasPdf
@@ -48,6 +50,11 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const duplicatePdf = interrupted && state.error?.code === 'PDF_ALREADY_TRANSLATED'
   const showSegments = !state.preview && !showPdf && !!state.segmentTotal
   const savedRevision = running ? '' : state.updatedAt
+  const inspectScan = shouldInspectScan(state)
+  const checkRetry = !!state.fallbackCount && inspectScan
+  const checked = inspectScan && preflight?.revision === savedRevision ? preflight : undefined
+  const plan = checked?.plan
+  const newlyFound = !checkRetry && plan?.remaining && plan.refresh ? plan.remaining : 0
   // Never attach a fresh revision to an old list of segment IDs, including
   // during the render before the effect for a new revision starts.
   const segments = loaded?.revision === savedRevision ? loaded.rows : []
@@ -64,6 +71,28 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const accept = useCallback((next: PaperState) => {
     setState(current => next.id === current.id && next.updatedAt >= current.updatedAt ? next : current)
   }, [])
+
+  useEffect(() => {
+    if (!inspectScan || !savedRevision) return
+    const controller = new AbortController()
+    async function check() {
+      try {
+        const result = await fetch(api + '?retryPlan=' + encodeURIComponent(savedRevision),
+          { cache: 'no-store', signal: controller.signal })
+        const data = await result.json()
+        if (controller.signal.aborted) return
+        if (!result.ok || data.plan?.updatedAt !== savedRevision) {
+          setPreflight({ revision: savedRevision, error: data.error || '请刷新后重新检查待补译段落。' })
+          return
+        }
+        setPreflight({ revision: savedRevision, plan: data.plan })
+      } catch {
+        if (!controller.signal.aborted) setPreflight({ revision: savedRevision, error: '本地检查未完成，请重试。' })
+      }
+    }
+    void check()
+    return () => controller.abort()
+  }, [api, inspectScan, savedRevision, retry])
 
   useEffect(() => {
     if (new URLSearchParams(location.search).get('static') === '1') return
@@ -240,11 +269,13 @@ export default function PaperView({ initial }: { initial: PaperState }) {
           {usage && <span title={`输入 ${usage.promptTokens}，输出 ${usage.completionTokens}`}>
             模型已回复 {usage.requests} 次 · {(usage.promptTokens + usage.completionTokens).toLocaleString('zh-CN')} tokens
           </span>}
-          <span className={needsReview(state) ? 'badge warn' : badgeClass(stage)}>{paperStatus(state)}</span>
+          <span className={needsReview(state) || newlyFound ? 'badge warn' : badgeClass(stage)}>
+            {newlyFound ? '新发现 ' + newlyFound + ' 段待核对' : paperStatus(state)}
+          </span>
         </div>
 
         <div className="actions">
-          {hasPdf && <a className="btn" href={api + '/pdf?download=1'} download><Icon name="download" size={16} />{state.preview ? '下载试排样张' : '下载中文 PDF'}</a>}
+          {hasPdf && <a className="btn" href={api + '/pdf?download=1&v=' + encodeURIComponent(state.updatedAt)} download><Icon name="download" size={16} />{state.preview ? '下载试排样张' : '下载中文 PDF'}</a>}
           {state.preview && !running && <>
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('recompile')}>重新试排</button>
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void startEdition(false)}>正式翻译</button>
@@ -267,11 +298,12 @@ export default function PaperView({ initial }: { initial: PaperState }) {
           </>}
           {!state.preview && !running && !duplicatePdf && <>
             {interrupted && <button className="btn btn-ghost" onClick={openSettings}>翻译设置</button>}
-            {!!state.fallbackCount && !interrupted && <button className="btn btn-ghost" disabled={!!busy}
-              onClick={() => void act('resume')}>补译 {state.fallbackCount} 段</button>}
-            {(!interrupted || state.compileOnly) && !!state.segmentTotal &&
+            {checkRetry && !plan?.refresh && !checked?.error && <button className="btn btn-ghost" disabled={!!busy || !plan}
+              onClick={() => void act('resume')}>{plan ? '补译 ' + state.fallbackCount + ' 段' : '正在检查待补译段落'}</button>}
+            {(!interrupted || state.compileOnly || !!state.segmentDone) && !!state.segmentTotal &&
               <button className="btn btn-ghost" onClick={() => void act('recompile')} disabled={!!busy}
-                title="仅使用本地译文，不请求翻译模型">重新编译</button>}
+                title="仅使用本地译文，不请求翻译模型">{plan?.refresh ? '免费修复并重新编译'
+                  : interrupted && !state.compileOnly ? '免费重编已有译文' : '重新编译'}</button>}
             <button className="btn btn-ghost" onClick={() => void act('reset')} disabled={!!busy}
               title={`使用 ${modelLabel(settings)} 重新翻译全文`}>重新翻译</button>
             {state.previousAvailable && <button className="btn btn-ghost" onClick={() => void act('restore')} disabled={!!busy}>
@@ -306,9 +338,23 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         {interrupted && <div className={'notice' + (stage === 'failed' ? ' err' : '')} role="status">
           {state.error?.message || '任务中断。'}{!!state.segmentTotal && ` 已处理 ${state.segmentDone} / ${state.segmentTotal} 段。`}
         </div>}
-        {(stage === 'degraded' || !!state.warnings.length) && <div className="notice">
+        {(stage === 'degraded' || !!state.warnings.length || checkRetry || plan?.refresh || !!checked?.error) && <div className="notice">
           {stage === 'degraded' && <div>{state.preview ? '样张未能生成，未产生翻译费用。' : '中文 PDF 未生成，可逐段对照阅读或导出文本。'}</div>}
           {state.warnings.map((w, i) => <div key={i}>{w}</div>)}
+          {plan?.refresh && <div className="repair-plan" role="status">
+            {!!newlyFound && '这份旧译本还有未识别的内容。'}
+            {!!plan.preserved && '可原样保留 ' + plan.preserved + ' 处代码标识符。'}
+            {!!plan.localized && '可在本地翻译 ' + plan.localized + ' 个短标签。'}
+            {!!plan.added && '新识别出 ' + plan.added + ' 段文字。'}
+            {plan.remaining ? '预计重编后还需核对 ' + plan.remaining + ' 段。' : '预计无需付费补译。'}
+            请先点「免费修复并重新编译」，不会调用 DeepSeek。
+          </div>}
+          {checked?.error && <div className="repair-plan" role="alert">{checked.error}{' '}
+            <button className="text-btn" onClick={() => { setPreflight(undefined); setRetry(n => n + 1) }}>重新检查</button>
+          </div>}
+          {checkRetry && !(fallbackOnly && showSegments) && <button className="text-btn" onClick={() => {
+            setMode('parallel'); setFallbackOnly(true)
+          }}>查看未译段落和原因</button>}
         </div>}
         {hasPdf && state.layout && <LayoutCheck report={state.layout} pdf={api + '/pdf?v=' + encodeURIComponent(state.updatedAt)} />}
         {!!state.notes?.length && <details>
@@ -348,7 +394,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       {showPdf ? (
         <object className="paper-preview" data={api + '/pdf?v=' + encodeURIComponent(state.updatedAt) + '#view=FitH'}
           type="application/pdf" aria-label={state.preview ? '试排样张' : '中文论文 PDF'}>
-          <a href={api + '/pdf'}>打开中文 PDF</a>
+          <a href={api + '/pdf?v=' + encodeURIComponent(state.updatedAt)}>打开中文 PDF</a>
         </object>
       ) : state.preview ? null : <>
         {segmentError && <p className="notice err">加载对照数据失败。<button className="text-btn" onClick={() => setRetry(n => n + 1)}>重试</button></p>}
@@ -370,9 +416,12 @@ export default function PaperView({ initial }: { initial: PaperState }) {
                   <MathText text={s.zh} />
                   {s.equation && <span className="equation-number">{s.equation}</span>}
                   {s.reviewed && <span className="reviewed-tag">已校对</span>}
+                  {s.verbatim && <span className="code-tag">代码原名</span>}
                   {(s.status === 'fallback' || s.status === 'failed') && <span className="fallback-tag" title={s.reason}>
                     {s.pdfFallback ? 'PDF 中保留原文' : '原文'}
                   </span>}
+                  {canReview && !s.pdfFallback && (s.status === 'fallback' || s.status === 'failed') && s.reason &&
+                    <span className="review-note">{s.reason}</span>}
                   {canReview && s.review && <span className="review-note">{s.review}</span>}
                   {canReview && (s.review || s.status === 'fallback' || s.status === 'failed') && s.id >= 0 &&
                     <button className="text-btn correct-link" onClick={() => startReview(s.id)}>校对此段</button>}

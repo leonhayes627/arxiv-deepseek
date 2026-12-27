@@ -76,7 +76,10 @@ function numbers(s: string, tokens: ProtectedToken[]) {
     return token?.kind === 'math' && /^(?:\$\s*[kp]\s*\$|\\\(\s*[kp]\s*\\\))$/i.test(token.raw)
       ? raw.slice(0, -1) : raw
   })
-  const text = decimalText(prose.replace(/⟦\s*\d+\s*⟧/g, ' '))
+  // Normalize only an ASCII hyphen before an integer label, before a
+  // mathematical minus or spaces get normalized by decimalText.
+  const labels = prose.replace(/(?<![\w.-])(stage|phase|step)-(?=\d+\b(?!\.\d))/gi, '$1 ')
+  const text = decimalText(labels.replace(/⟦\s*\d+\s*⟧/g, ' '))
     .replace(englishDayRange, (_, first, last, month, usMonth, a, b) =>
       dayRange(monthIndex.get(month ?? usMonth)!, first ?? a, last ?? b))
     .replace(/(?<![\d一二三四五六七八九十])(\d{1,2}|十[一二]?|[一二三四五六七八九])\s*月\s*(\d{1,2})\s*[日号]?\s*(?:至|到|--?|[–—])\s*(?:\1\s*月\s*)?(\d{1,2})\s*[日号]/g,
@@ -165,9 +168,17 @@ function rateUnit(text: string, m: RegExpExecArray, unit: string) {
   return dataRates[rate] ?? rate
 }
 
+// Lowercase "-d" is dimensional in "64-d output", but a duration in
+// "7-d follow-up". Do not assign a dimension to every bare d.
+export function disambiguateD(text: string) {
+  return text
+    .replace(/(\d)-d(?=\s+(?:follow[- ]?ups?|periods?|intervals?|washouts?|courses?)\b)/g, '$1 days')
+    .replace(/(\d)-d(?=\s+(?:outputs?|inputs?|vectors?|embeddings?|features?|representations?|descriptors?|poses?|spaces?)\b)/gi, '$1D')
+}
+
 function explicitUnits(text: string, kelvin: Set<string>) {
   const required: string[] = [], implied: string[] = []
-  const visible = text
+  const visible = disambiguateD(text)
     .replace(/(\d)\s*(?:--?|[–—])\s*(?=\d)/g, '$1至')
     .replace(/(\d)[xX](?=\d)/g, '$1×')
     .replace(/\bpercentage[ -]points?\b/gi, '百分点')
@@ -211,14 +222,15 @@ function explicitUnits(text: string, kelvin: Set<string>) {
   return { required, implied }
 }
 
-// Reuse the rate parser for old conversions, but do not infer which
-// measurement belongs to which statement in a list of several rates.
-export function singleFrameRate(text: string) {
-  if (!/(?:fps|frames?|帧)/i.test(text)) return
-  const rates = explicitUnits(text, new Set()).required.filter(v => /:(?:fps|frame\/[^:]+)$/.test(v))
+// Compare conversions only within the same kind of item. Never guess
+// which rate maps to which statement if several candidates exist.
+const rateNames = { frame: /fps|frames?|帧/i, token: /tokens?|词元|令牌/i, sample: /samples?|样本|采样/i }
+export function singleItemRate(text: string, item: keyof typeof rateNames) {
+  if (!rateNames[item].test(text) || (item !== 'frame' && !/[\/／每]|\b(?:per|every|each)\b/i.test(text))) return
+  const rates = explicitUnits(text, new Set()).required.filter(v => v.includes(':' + item + '/') || (item === 'frame' && v.endsWith(':fps')))
   if (rates.length !== 1) return
   const [value, unit] = rates[0].split(':')
-  return { value, time: unit === 'fps' ? 's' : unit.slice('frame/'.length) }
+  return { value, time: unit === 'fps' ? 's' : unit.slice(item.length + 1) }
 }
 
 function covers(declared: ReturnType<typeof explicitUnits>, other: ReturnType<typeof explicitUnits>) {
@@ -454,6 +466,33 @@ function changedMovement(source: string, target: string) {
   })
 }
 
+// Both counts can be present yet attributed to the opposite transitions.
+// Only interpret shorthand "up/down" if the paragraph spells out both
+// failure → success and success → failure. Ambiguous counts stay unassigned.
+function reversedOutcomes(source: string, target: string) {
+  if (!/\bfailures?\b/i.test(source) || !/成功/.test(target) || !/失败/.test(target)) return false
+  const expected = new Map<string, number>(), given = new Map<string, number>()
+  const set = (map: Map<string, number>, n: string, up: boolean) => {
+    const direction = up ? 1 : -1
+    map.set(n, map.has(n) && map.get(n) !== direction ? 0 : direction)
+  }
+  for (const [, n, a, b] of source.matchAll(/(?<![\d.+-])(\d+)\s+(failures?|success(?:es)?)\s+into\s+(failures?|success(?:es)?)\b/gi)) {
+    if (a[0].toLowerCase() !== b[0].toLowerCase()) set(expected, n, /^s/i.test(b))
+  }
+  const changes = [...expected.values()]
+  if (!changes.includes(1) || !changes.includes(-1)) return false
+  for (const [, a, up, b, down] of source.matchAll(/\bturn(?:s|ed|ing)?\s+(\d+)\s+(up|down)\s*,?\s+and\s+(\d+)\s+(up|down)\b/gi)) {
+    if (up.toLowerCase() === down.toLowerCase()) continue
+    set(expected, a, /^up$/i.test(up))
+    set(expected, b, /^up$/i.test(down))
+  }
+  for (const [, n, a, b] of target.matchAll(/(?<![\d.+-])(\d+)\s*(?:个|次|项|例|条)?\s*[由从]?(成功|失败)(?:转[变化]?为|变成|变为|转成)(成功|失败)/g)) {
+    if (a !== b) set(given, n, b === '成功')
+  }
+  const reversed = [...expected].filter(([n, d]) => d && given.get(n) === -d)
+  return reversed.some(([, d]) => d > 0) && reversed.some(([, d]) => d < 0)
+}
+
 // The digits may all be present but assigned to the wrong dimensions,
 // metrics or references. Require a reciprocal swap of two distinct labels.
 // A missing label or a paraphrase is insufficient evidence on its own.
@@ -534,7 +573,16 @@ function contradictoryCounts(source: string, target: string) {
     const counts = expected.filter(m => nouns[m[2].toLowerCase()] === noun)
       .map(m => cnCountWords[countWords.indexOf(m[1].toLowerCase())])
     const actual = given.filter(m => m[2] === noun).map(m => m[1] === '两' ? '二' : m[1])
-    if (actual.length === 1 && counts.length === 1 && actual[0] !== counts[0]) return true
+    if (actual.length === 1 && counts.length === 1 && actual[0] !== counts[0]) {
+      // A Chinese modifier can separate the count from its noun. The
+      // immediate count may translate an elliptical "another helps one."
+      const extra = countWords[cnCountWords.indexOf(actual[0])]
+      const number = counts[0] === '二' ? '[二两]' : counts[0]
+      if (extra && new RegExp('\\b' + extra + '(?=\\s*[,.;:!?]|$)', 'i').test(source) &&
+          new RegExp('(?<![第零一二三四五六七八九十百千万亿两\\d])' + number +
+            '\\s*[个次组台种项张条][^，。；,;]{1,30}的' + noun).test(target)) continue
+      return true
+    }
   }
   return false
 }
@@ -542,6 +590,13 @@ function contradictoryCounts(source: string, target: string) {
 /** Called only for a new completion. Existing caches do not incur validation
  * calls, network requests or migrations. */
 export function valueProblem(source: string, target: string, tokens: ProtectedToken[]) {
+  // A Chinese comma may also separate distinct list entries. Treat it as
+  // grouping only when the original explicitly groups the identical digits.
+  if (target.includes('，') && /\d,\d/.test(source)) {
+    const grouped = new Set(source.match(/(?<![\d.])\d{1,3}(?:,\d{3})+(?!\d|,\d)/g))
+    if (grouped.size) target = target.replace(/(?<![\d０-９.．])[\d０-９]{1,3}(?:，[\d０-９]{3})+(?![\d０-９]|，[\d０-９])/g,
+      raw => grouped.has(raw.normalize('NFKC')) ? raw.normalize('NFKC') : raw)
+  }
   if (numbers(source, tokens) !== numbers(target, tokens)) return '原文中的数字缺失或被改写，请逐个保留阿拉伯数字'
   const a = decimalText(source), b = decimalText(target)
   if ((/[%％]\s*[%％]/.test(b) && !/[%％]\s*[%％]/.test(a)) ||
@@ -558,6 +613,7 @@ export function valueProblem(source: string, target: string, tokens: ProtectedTo
   if (changedRange(x, y)) return '范围的起止值顺序或连接方式与原文不一致'
   if (changedComparison(x, y)) return '比较方向或公式两侧的标记与原文不一致'
   if (changedMovement(x, y)) return '增减方向或变化量与最终数值的含义不一致'
+  if (reversedOutcomes(x, y)) return '成功与失败两个转换方向对应的数量被对调'
   if (swappedAssignments(x, y)) return '数值与对应的指标、对象或图表编号发生了对调'
   if (brokenProduct(x, y)) return '乘法或幂次被改成了区间或并列数值'
   if (contradictoryCounts(a, b)) return '英文数量词与译文的对象数量不匹配'
@@ -640,6 +696,7 @@ function oppositeAttention(source: string, target: string) {
 // Used by the read-only cache review after checking for legitimate unit
 // conversions. Missing a word or rephrasing a comparison is not a conflict.
 export function explicitRelationIssue(source: string, target: string) {
+  if (reversedOutcomes(source, target)) return '请核对由失败转为成功和由成功转为失败的数量，译文可能把两个方向对调。'
   if (oppositeAttention(source, target)) return '请核对自注意力和交叉注意力，译文可能使用了相反的术语。'
   if (swappedAssignments(source, target)) return '请核对两个数值各自对应的指标或对象，译文可能将二者对调。'
   if (/[<>≤≥=≠]/.test(source) && changedSymbolBound(source, target)) {

@@ -1,5 +1,6 @@
 import type { ProtectedToken, Segment } from './types'
-import { dataProblem, explicitRelationIssue, lengthPowers, normalizeNegatedBounds, singleFrameRate } from './translation-values'
+import { bindingProblem } from './translation-bindings'
+import { dataProblem, disambiguateD, explicitRelationIssue, lengthPowers, normalizeNegatedBounds, singleItemRate } from './translation-values'
 
 // The reader deals with historic translations, including deliberate Chinese
 // number and unit conversions. Review exact contradictions without applying
@@ -77,13 +78,13 @@ const measured = new RegExp('(?<![A-Za-z0-9._])(' + scalar.source +
 const chineseDigit = '零一二三四五六七八九十'
 
 function visible(s: string, tokens: ProtectedToken[]) {
-  return normalizeNegatedBounds(lengthPowers(s)).replace(/⟦\s*(\d+)\s*⟧/g, (_, index) => {
+  return normalizeNegatedBounds(lengthPowers(disambiguateD(s))).replace(/⟦\s*(\d+)\s*⟧/g, (_, index) => {
     const raw = tokens[Number(index)]?.raw
     if (raw === '\\%') return '%'
     return raw && /^\\(?:,|;| |thinspace)$/.test(raw) ? ' ' : '|'
   }).replace(/[０-９．％＋－]/g, c => c.normalize('NFKC'))
     .replace(/(?<=\d)[,，\u00a0\u2009\u202f](?=\d{3}(?!\d))/g, '')
-    .replace(/(\d)(?=(?:fps|frames?)\b)/gi, '$1 ')
+    .replace(/(\d)(?=(?:fps|frames?|tokens?|samples?)\b)/gi, '$1 ')
     .replace(/---/g, ' ')
     .replace(/\b(\d+)(?:st|nd|rd|th)\b/gi, '$1')
     .replace(/(\d)-[dD]\b/g, '$1D')
@@ -124,15 +125,14 @@ function measures(text: string) {
 }
 type Measure = ReturnType<typeof measures>[number]
 
-// Convert an unambiguous frame rate to frames per hour using the same
-// exact integer arithmetic as all other measures. Zero stays zero.
-function frameRate(text: string, values: Measure[]) {
-  const rate = singleFrameRate(text)
+// Compare unambiguous rates per hour using exact integer arithmetic.
+function itemRate(text: string, values: Measure[], item: 'frame' | 'token' | 'sample') {
+  const rate = singleItemRate(text, item)
   if (!rate) return
   const time = units.get(rate.time)
   const matches = values.filter(m => !m.unit && m.raw.toLowerCase() === rate.value)
   if (time?.kind !== 'time' || 3600 % time.factor || matches.length !== 1) return
-  const amount = magnitude(rate.value, { kind: 'fps', exponent: -time.exponent, factor: 3600 / time.factor })
+  const amount = magnitude(rate.value, { kind: item, exponent: -time.exponent, factor: 3600 / time.factor })
   if (amount) return { measure: matches[0], amount }
 }
 
@@ -336,7 +336,7 @@ export function conservativeReview(row: Segment): string | undefined {
 
 function reviewIssue(row: Segment, mode: 'read' | 'edit'): string | undefined {
   if (row.status !== 'done' || !row.zhPayload?.trim() || !row.payload) return
-  const mathIssue = mathComparison(row)
+  const mathIssue = bindingProblem(row.payload, row.zhPayload, row.tokens) ?? mathComparison(row)
   if (mathIssue) return mathIssue
   const source = visible(row.payload, row.tokens), target = visible(row.zhPayload, row.tokens)
   if (source === target) return
@@ -348,10 +348,20 @@ function reviewIssue(row: Segment, mode: 'read' | 'edit'): string | undefined {
     if (candidates.length === 1) return '请核对型号，原文为 ' + model.label + '，译文为 ' + candidates[0].label + '。'
   }
   const a = measures(source), b = measures(target)
-  const from = frameRate(source, a), to = from && frameRate(target, b)
-  if (from && to) {
-    if (from.amount !== to.amount) return '请核对帧率，译文和原文在相同时间内对应的帧数不同。'
-    from.measure.key = to.measure.key = 'fps:' + from.amount
+  let unmatchedFrame: Measure | undefined
+  for (const item of ['frame', 'token', 'sample'] as const) {
+    const from = itemRate(source, a, item)
+    if (!from) continue
+    const to = itemRate(target, b, item)
+    if (!to) {
+      if (item === 'frame') unmatchedFrame = from.measure
+      continue
+    }
+    if (from.amount !== to.amount) {
+      if (item === 'frame') return '请核对帧率，译文和原文在相同时间内对应的帧数不同。'
+      return '请核对速率，译文和原文在相同时间内对应的' + (item === 'token' ? '词元' : '样本') + '数不同。'
+    }
+    from.measure.key = to.measure.key = item + ':' + from.amount
   }
   const issue = comparison(source, target, a, b) ?? rangeIssue(source, target, a, b) ?? numericIssue(source, target, a, b)
   if (issue) return issue
@@ -362,7 +372,7 @@ function reviewIssue(row: Segment, mode: 'read' | 'edit'): string | undefined {
     const relation = explicitRelationIssue(source, target)
     if (relation) return relation
   }
-  if (mode === 'read') return readerAdvice(source, target, a, b, from && !to ? from.measure : undefined)
+  if (mode === 'read') return readerAdvice(source, target, a, b, unmatchedFrame)
 }
 
 // A correction may retain a historic conversion (e.g. 5.5B → 55 亿).

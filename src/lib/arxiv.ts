@@ -22,6 +22,9 @@ const MAX_UNPACKED = 400 * 1024 * 1024
 let lastRequest = 0
 let retryAfter = 0
 class RateLimited extends Error {}
+class DownloadError extends Error {
+  constructor(message: string, readonly retryable = false) { super(message) }
+}
 async function politeDelay(minGapMs = 3000) {
   for (;;) {
     const now = Date.now()
@@ -44,13 +47,22 @@ export function retryAfterMs(value: string | null, now = Date.now()) {
 let arxivAgent: EnvHttpProxyAgent | undefined
 
 function describeRequestError(error: unknown): string {
-  if (!(error instanceof Error)) return String(error)
-  const cause = error.cause
-  if (cause instanceof Error) {
-    const code = (cause as NodeJS.ErrnoException).code
-    return [code, cause.message || error.message].filter(Boolean).join(' · ')
+  // Proxy errors may contain credentials, URLs or local paths. Only
+  // publish our own messages, HTTP status numbers and known error codes.
+  if (error instanceof DownloadError || error instanceof MissingTexMain || error instanceof UnusableSource) return error.message
+  if (error instanceof Error && /^(?:NOT_FOUND|HTTP [1-5]\d\d)$/.test(error.message)) return error.message
+  if (mediaFailure(error)) return '下载的源码包损坏或不完整。'
+  for (let i = 0; i < 3 && error && typeof error === 'object'; i++) {
+    const { code, cause } = error as { code?: unknown; cause?: unknown }
+    if (typeof code === 'string') {
+      if (/^(?:EAI_AGAIN|EAI_FAIL|ENOTFOUND)$/.test(code)) return '域名解析失败，请检查网络或代理设置。'
+      if (/^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|BODY|HEADERS)_TIMEOUT)$/.test(code)) return '下载超时，请稍后重试。'
+      if (/^(?:ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_SOCKET)$/.test(code)) return '下载连接失败或中断，请检查网络或代理设置。'
+      if (/^(?:CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|ERR_TLS_CERT_ALTNAME_INVALID)$/.test(code)) return '下载站点证书验证失败，请检查系统时间和网络设置。'
+    }
+    error = cause
   }
-  return error.message
+  return '下载失败，请检查网络或代理设置后重试。'
 }
 
 async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<Buffer> {
@@ -58,7 +70,7 @@ async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<
   for (let attempt = 0; attempt < tries; attempt++) {
     await politeDelay()
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(new Error(`连续 ${idleMs / 1000} 秒未收到数据`)), idleMs)
+    const timer = setTimeout(() => ctrl.abort(new DownloadError(`连续 ${idleMs / 1000} 秒未收到数据`, true)), idleMs)
     try {
       arxivAgent ??= new EnvHttpProxyAgent()
       const res = await fetch(url, {
@@ -68,31 +80,33 @@ async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<
         redirect: 'follow',
       })
       if (!res.ok) {
-        await res.body?.cancel()
+        // A stalled or rejected stream cancellation must never hide a
+        // Retry-After header or keep the entire paper queue waiting.
+        void res.body?.cancel().catch(() => {})
         const retry = retryAfterMs(res.headers.get('retry-after'))
         if (res.status === 429 || (res.status === 503 && retry !== null)) {
           const gap = Math.max(3000, retry ?? 60000)
           retryAfter = Math.max(retryAfter, Date.now() + gap)
           throw new RateLimited(`arXiv 暂时限制下载，请约 ${Math.ceil(gap / 1000)} 秒后重试。`)
         }
-        if (res.status === 404) throw new Error('NOT_FOUND')
-        throw new Error(`HTTP ${res.status}`)
+        if (res.status === 404) throw new DownloadError('NOT_FOUND')
+        throw new DownloadError(`HTTP ${res.status}`, res.status === 408 || res.status === 425 || res.status >= 500)
       }
-      if (!res.body) throw new Error('服务器返回空文件')
+      if (!res.body) throw new DownloadError('服务器返回空文件', true)
       timer.refresh()
       const chunks: Uint8Array[] = []
       let size = 0
       for await (const chunk of res.body) {
         size += chunk.byteLength
-        if (size > MAX_DOWNLOAD) throw new Error('文件超过 150 MB，已停止下载。')
+        if (size > MAX_DOWNLOAD) throw new DownloadError('文件超过 150 MB，已停止下载。')
         chunks.push(chunk)
         timer.refresh()
       }
-      if (!chunks.length) throw new Error('服务器返回空文件')
+      if (!chunks.length) throw new DownloadError('服务器返回空文件', true)
       return Buffer.concat(chunks)
     } catch (e) {
       lastErr = ctrl.signal.aborted ? ctrl.signal.reason : e
-      if (e instanceof RateLimited || (e instanceof Error && (e.message === 'NOT_FOUND' || e.message.includes('150 MB')))) break
+      if (e instanceof RateLimited || (e instanceof DownloadError && !e.retryable)) break
     } finally {
       clearTimeout(timer)
     }
@@ -117,7 +131,7 @@ type RequestFile = (url: string, tries?: number, idleMs?: number) => Promise<Buf
 
 async function publishedPdf(fullId: string, request: RequestFile) {
   const pdf = await request('https://arxiv.org/pdf/' + fullId, 2)
-  if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new Error('未取得有效的 PDF。')
+  if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new DownloadError('未取得有效的 PDF。')
   return pdf
 }
 
@@ -317,15 +331,21 @@ export async function downloadSource(
 export async function unpackSource(buf: Buffer, destDir: string) {
   const gzip = buf[0] === 0x1f && buf[1] === 0x8b
   const raw = gzip ? await gunzip(buf, { maxOutputLength: MAX_UNPACKED }) : buf
-  const header = raw.subarray(0, 300).toString('latin1').trim()
+  const header = raw.subarray(0, 512).toString('utf8').trimStart()
   if (/^%PDF-/.test(header)) return importPdf(raw, destDir)
-  if (!raw.length || /^(?:\xEF\xBB\xBF)?<(?:!doctype|html|head|body)/i.test(header)) {
-    throw new UnusableSource('arXiv 没有返回有效的源码，请稍后重试。')
-  }
 
   const isTar = raw.length >= 512 && (raw.subarray(257, 262).toString('latin1') === 'ustar' ||
     (raw[0] !== 0 && raw.subarray(0, 100).includes(0) && /^[0-7 ]+\0? ?$/.test(raw.subarray(148, 156).toString('latin1'))))
   if (!isTar) {
+    // A proxy can return a status page with HTTP 200. Treat only obvious
+    // error pages as bad media. Ordinary non-LaTeX submissions still use
+    // the published PDF without a redundant download from the source mirror.
+    const markup = /^<(?:!doctype|html|head|body|\?xml|error(?:response)?|feed)\b/i
+    const json = /^(?:\[\s*)?\{\s*"[^"\r\n]{1,80}"\s*:/
+    const failure = /^(?:(?:HTTP\/\d(?:\.\d)?\s+)?[45]\d\d[\s:-]+)?(?:service (?:temporarily )?unavailable|bad gateway|gateway time-?out|internal server error|access denied|forbidden|not found|proxy error|upstream connect error)\b/i
+    if (!raw.length || markup.test(header) || json.test(header) || failure.test(header)) {
+      throw new UnusableSource('arXiv 没有返回有效的源码，请稍后重试。')
+    }
     if (raw.includes(0)) throw new UnusableSource('不支持的源码包格式。')
     await fs.writeFile(path.join(destDir, 'main.tex'), raw, { flag: 'wx' })
     return { kind: gzip ? 'gzip' as const : 'single-tex' as const }

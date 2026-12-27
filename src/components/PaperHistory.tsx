@@ -93,7 +93,7 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
               {p.stage === 'done' && p.pdfPath && <a className="icon-btn quick-download"
                 aria-label={'下载 ' + paperId(p.meta.id, p.meta.version) + (p.preview ? ' 试排样张' : ' 中文 PDF')}
                 title={p.preview ? '下载试排样张' : '下载中文 PDF'}
-                href={`/api/papers/${encodeURIComponent(p.id)}/pdf?download=1`} download><Icon name="download" size={17} /></a>}
+                href={`/api/papers/${encodeURIComponent(p.id)}/pdf?download=1&v=${encodeURIComponent(p.updatedAt)}`} download><Icon name="download" size={17} /></a>}
             </article>
           ))}
         </div>
