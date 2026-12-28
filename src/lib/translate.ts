@@ -2,8 +2,9 @@ import { termMatcher } from './glossary'
 import { DEFAULT_CONCURRENCY } from './models'
 import { deepSeekCompletion, TranslationError, type Completion, type Usage } from './deepseek'
 import { getDeepSeekKey, getSettings } from './settings'
-import { methodName, preserveIdentifiers, restorePayload, toReadable } from './latex/restore'
-import { codeLabel, compactCode } from './latex/identifiers'
+import { preserveIdentifiers, restorePayload, toReadable } from './latex/restore'
+import { compactCode } from './latex/identifiers'
+import { needsTranslation, shortProse } from './translation-selection'
 import { dataOrMarker, dataProblem } from './translation-values'
 import { bindingProblem } from './translation-bindings'
 import { restoreCounts } from './translation-literals'
@@ -95,53 +96,6 @@ export async function createCompletion(settings: TranslationSettings, onUsage?: 
 /** 译文里没有任何汉字 → 视为没翻（模型原样返回或答非所问） */
 function hasChinese(s: string): boolean {
   return /[\u4e00-\u9fff]/.test(s)
-}
-
-/**
- * 判断片段是否值得翻译。
- * 独有名、表头、纯数字单元格（ResNet / VGG-16 / Top-1 error）不该翻译，
- * 强行送模型只会得到"不是中文"的假失败。
- * 但标题、章节名、图注这类结构文本一定要翻，不受词数启发式限制。
- */
-function needsTranslation({ payload, kind, tokens, origLatex }: Segment): boolean {
-  if (origLatex && codeLabel(origLatex)) return false
-  const text = payload.replace(/⟦\d+⟧/g, ' ').replace(/\s+/g, ' ').trim()
-  if (!text) return false
-  if ((kind === 'title' || kind === 'heading' || kind === 'keywords') && methodName(text) &&
-      tokens.every(t => t.kind === 'cmd' && /^(?:\\(?:emph|textit|textbf|textsf|textsc)\{|\})$/.test(t.raw))) return false
-  if (kind === 'keywords') return /[A-Za-z]{2,}/.test(text) && /[a-z]/.test(text)
-  if (kind === 'heading' && /^(?:[A-Z][A-Za-z]*\d+[.-][A-Z][\w.-]*|[A-Z]{2,}(?:-[A-Z0-9]{2,})+)\.?$/.test(text) &&
-      !/^(?:STEP|STAGE|CHAPTER|PART|SECTION|APPENDIX|TABLE|FIGURE)-\d+\.?$/.test(text)) return false
-  if (kind === 'cell' && tokens.filter(t => t.kind === 'cite').length >= 2 &&
-      /^(?:[\w.+-]+(?: [\w.+-]+){0,2}~?\s*⟦\d+⟧\s*,\s*)+⟦\d+⟧,?$/.test(payload) &&
-      /^\\textcolor\{[^{}]+\}\{[A-Z][\w .-]{1,75}\}$/.test(tokens.at(-1)!.raw)) return false
-  if (kind === 'caption' && /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/.test(text) && /[A-Z].*[A-Z]/.test(text)) return false
-  // Benchmark and dataset lists should retain their published names and citations.
-  // A formatting span can also produce two markers. Short titles like
-  // "Scaling with \emph{ModelName}" still contain translatable prose.
-  if (!tokens.some(t => t.raw.endsWith('{')) && /[A-Z]/.test(text) &&
-      /^(?:[\w.+-]+(?: [\w.+-]+){0,2}~?\s*⟦\d+⟧\s*,?\s*)+$/.test(payload)) {
-    // A label such as "Results for $x$" is prose, unlike a list of
-    // product names with citations or a sequence of math identifiers.
-    const label = kind === 'title' || kind === 'heading' || kind === 'caption'
-    return label && [...payload.matchAll(/\b(?:for|of|with|without|on|from|using|under|over|versus|vs|see)~?\s*⟦(\d+)⟧/gi)]
-      .some(m => tokens[Number(m[1])]?.kind === 'math')
-  }
-  const words = text.split(' ').filter(Boolean)
-
-  if (kind === 'title' || kind === 'heading' || kind === 'abstract' || kind === 'caption' || kind === 'footnote') {
-    return words.length >= 1 && /[A-Za-z]/.test(text)
-  }
-
-  const lower = words.filter((w) => /^[a-z]/.test(w) && w.length >= 2)
-  if (lower.length >= 2) return true
-  // Imperatives in benchmark tables are often only a verb and an object.
-  // Keep identifiers and capitalized model names out of this rule.
-  if ((kind === 'cell' || kind === 'item') && !origLatex?.includes('\\texttt{') &&
-      /^(?:make|put|take|pour|fold|move|draw|write|remove|pick|place|carry|close|open|lift|insert|rotate|sort|stack|arrange|push|pull|press|turn|find|measure|add|build|collect|select|compare|compute|estimate|calculate|predict|generate|train|evaluate) (?:a |an |the )?[a-z]+(?:[ -][a-z]+){0,2}[.!]?$/i.test(text) &&
-      lower.length > 0 && !/[A-Z]/.test(text.slice(1))) return true
-  if (words.length >= 5 && /[.,;:]/.test(text)) return true
-  return false
 }
 
 export interface TranslateOneResult {
@@ -248,9 +202,26 @@ function markers(text: string) {
   return text.match(/⟦\d+⟧/g) ?? []
 }
 
+// A one-item response may have been serialized once more by the model.
+// Verify the *entire* envelope. Never pick one of several translations,
+// discard notes or change JSON examples already present in the paper.
+const responseContainer = /^(?:\{\s*"|\[\s*(?:"|\{\s*"))/
+function singleReply(value: unknown, prompt: string) {
+  if (typeof value !== 'string' || !value.trim()) return
+  const text = value.trim()
+  if (responseContainer.test(prompt.trimStart())) return text
+  const body = text.match(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i)?.[1] ?? text
+  if (!responseContainer.test(body)) return text
+  const items = sentenceReply(body, 1)
+  if (items?.length !== 1 || typeof items[0] !== 'string') return
+  const inner = items[0].trim()
+  return inner && !responseContainer.test(inner) ? inner : undefined
+}
+
 function decodeResponse(value: unknown, prompt: string, protection: ReturnType<typeof protectedPrompt>, sentenceOf?: Segment) {
-  if (typeof value !== 'string' || !value.trim()) return undefined
-  let text = value.trim().replace(/⟦[ \t]*([0-9０-９]+)[ \t]*⟧/g, (_, id) => '⟦' + id.normalize('NFKC') + '⟧')
+  const reply = singleReply(value, prompt)
+  if (!reply) return undefined
+  let text = reply.replace(/⟦[ \t]*([0-9０-９]+)[ \t]*⟧/g, (_, id) => '⟦' + id.normalize('NFKC') + '⟧')
   if (sentenceOf && markers(prompt).length > markers(text).length) text = recoverEnvelope(text, prompt, sentenceOf)
   if (!protection) return text
   const { originals, aliases } = protection
@@ -289,6 +260,9 @@ function splitSentences({ payload, tokens }: Segment) {
 
 function tooShort(source: string, translated: string) {
   const length = source.replace(/⟦\d+⟧/g, '').length
+  if (/^(?:好的|已完成|翻译完成|已翻译|翻译完毕)[。.!！]?$/.test(translated.replace(/⟦\d+⟧/g, '').trim()) &&
+      !/\b(?:finish(?:ed)?|completed?|done|translated|ok(?:ay)?|fine|good|all right)\b/i.test(source) &&
+      /\b(?:we|this|the|our|they|it|these|those)\b/i.test(source)) return true
   if (length < 64) return false
   return translated.replace(/⟦\d+⟧/g, '').length < length * (length > 220 ? 0.15 : 0.10)
 }
@@ -303,17 +277,37 @@ function repeatsInput(source: string, raw: string, ctx: SegmentContext) {
   }
   const body = source.trim()
   if (isProse(body) && raw.includes(body) && (raw.match(/[\u4e00-\u9fff]/g) ?? []).length < 5) return true
+  // One source sentence should not produce the same full sentence twice.
+  if (/[。！？]\s*$/.test(raw) && !/[.!?]\s+\S/.test(body)) {
+    const compact = raw.replace(/\s/g, '')
+    const first = compact.slice(0, compact.length / 2)
+    if (first + first === compact && (first.match(/[\u4e00-\u9fff]/g)?.length ?? 0) >= 12) return true
+  }
   // A Chinese lead-in used to hide a verbatim English sentence in the
   // remainder. Check complete sentences, not method names or short quotations.
-  return body.split(/(?<=[.!?])\s+/).some(s => isProse(s) &&
-    /\b(?:is|was|were|are|can|will|has|have|we|our|they|this|the)\b/i.test(s) && raw.includes(s))
+  return body.split(/(?<=[.!?])\s+/).some(s => {
+    const at = raw.indexOf(s)
+    if (at < 0) return false
+    if (isProse(s) && /\b(?:is|was|were|are|can|will|has|have|we|our|they|this|the)\b/i.test(s)) return true
+    return s.length >= 8 && !/["“‘「『(（]\s*$/.test(raw.slice(0, at)) &&
+      shortProse({ kind: 'para', payload: s, tokens: [] })
+  })
 }
 
 function echoesPrompt(source: string, value: string, terms: string, prompt: string) {
   const reply = value.replace(/^["“]|["”]$/g, '').trim()
-  if (/^(?:以下是|以下为|下面是)?(?:完整的?)?(?:译文|翻译结果|中文翻译|中文译文|翻译(?=如下))(?:如下)?\s*[:：]/.test(reply)) return true
-  if (!/\b(?:sorry|apologi[sz]e|translate|translation|request|refuse|cannot assist)\b/i.test(source) &&
-      /^(?:(?:非常|很)?抱歉|对不起)[，,。！\s]*(?:我|本模型|系统|您提供的|你提供的).{0,36}(?:无法|不能|未提供|不支持|没[有能])|^请(?:先)?提供(?:需要|要|待)翻译的(?:原文|内容|文本|片段)/.test(reply)) return true
+  // A restored caption/emphasis wrapper must not turn a refusal, a status
+  // line or a serialized response into apparently valid academic prose.
+  const visible = (s: string) => s.replace(/⟦\d+⟧/g, '').trim().replace(/^["“]|["”]$/g, '').trim()
+  const plain = visible(reply)
+  if (responseContainer.test(plain) && !responseContainer.test(visible(source))) return true
+  if (/^(?:好的[，,。！\s]+)?(?:以下是|以下为|下面是)?(?:完整的?)?(?:译文|翻译结果|中文翻译|中文译文|翻译)(?:如下)?\s*[:：]/.test(plain) &&
+      !/^(?:Chinese )?translation\s*[:：]/i.test(visible(source))) return true
+  // The topic 'machine translation' is not itself a quoted refusal.
+  const refusal = /^(?:(?:非常|很)?抱歉|对不起)[，,。！\s]*(?:我|本模型|系统|您提供的|你提供的).{0,36}(?:无法|不能|未提供|不支持|没[有能])/.test(plain) ||
+    /^请(?:先)?提供(?:需要|要|待)翻译的(?:原文|内容|文本|片段)/.test(plain) ||
+    /^(?:我|本模型|系统)(?:目前|暂时)?(?:无法|不能).{0,12}(?:翻译请求|为您翻译|翻译这段)/.test(plain)
+  if (refusal && !/\b(?:sorry|apologi[sz]e|refus(?:e|al)|cannot|can['’]t|unable to|please (?:provide|send|supply))\b/i.test(source)) return true
   // Short generic phrases such as “严格遵守以下规则” may also occur in a paper.
   const marker = /^⟦\d+⟧\s*[=＝]/
   const instruction = marker.test(reply) ? !marker.test(source)
@@ -330,6 +324,11 @@ function echoesPrompt(source: string, value: string, terms: string, prompt: stri
   if (!items.every(item => supplied.has(item))) return false
   const head = source.match(/^(?:the (?:term|acronym|abbreviation) )?(.+?)(?:[=＝:：]|\s+(?:stands? for|means?|denotes?|refers? to|is short for)\b)/i)?.[1]
   return body !== reply || !head || !items.some(item => item.startsWith(compact(head) + '='))
+}
+
+function extraFormatting(source: string, raw: string) {
+  return /[\r\n]|```|\\[a-zA-Z]+/.test(raw) ||
+    (/\*\*[^*\n]+\*\*|\[[^\]\n]*\]\(https?:\/\//.test(raw) && !/\*\*|\]\(https?:\/\//.test(source))
 }
 
 function sentencePlan(seg: Segment) {
@@ -353,6 +352,29 @@ function combineSentences(items: string[]) {
     out + (/[.!?]$/.test(out) && /^[A-Za-z0-9]/.test(item) ? ' ' : '') + item, '')
 }
 
+// A model can duplicate one array item and omit the other while still
+// returning the expected item count. Recheck both candidates, never guess
+// which one is right. Shared wording and short labels remain unrestricted.
+function duplicateSentences(source: string[], accepted: Map<number, string>) {
+  const seen = new Map<string, { index: number; words: Set<string> }[]>()
+  const retry = new Set<number>()
+  for (const [index, translation] of accepted) {
+    if (source[index].length < 80 || (translation.match(/[\u4e00-\u9fff]/g)?.length ?? 0) < 18) continue
+    const words = new Set(source[index].toLowerCase().match(/\b[a-z]{5,}\b/g))
+    if (words.size < 5) continue
+    const key = translation.replace(/\s+/g, '')
+    const earlier = seen.get(key) ?? []
+    for (const prior of earlier) {
+      if ([...words].some(word => prior.words.has(word))) continue
+      retry.add(prior.index)
+      retry.add(index)
+    }
+    earlier.push({ index, words })
+    seen.set(key, earlier)
+  }
+  return [...retry]
+}
+
 // Some replies put an array in a single "translations" field. Never guess
 // the order of a dictionary, discard extra items or extract lists from prose.
 function sentenceReply(response: string, count: number) {
@@ -364,6 +386,13 @@ function sentenceReply(response: string, count: number) {
     if (value && typeof value === 'object') {
       const fields = Object.entries(value)
       if (fields.length !== 1) return
+      // JSON.parse silently keeps the final occurrence of a duplicate key.
+      // A supported envelope contains exactly one property and only strings
+      // in its payload. Ignore escaped quotes and colons inside those strings.
+      let properties = 0
+      for (const field of text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)) {
+        if (field[1] && ++properties > 1) return
+      }
       const [key, items] = fields[0]
       if (key === 'translations' && Array.isArray(items)) return items
       if (count === 1 && key === 'translation' && typeof items === 'string') return [items]
@@ -440,7 +469,8 @@ export async function translateOne(
           report(problem || '重复了原句或上一段内容')
           continue
         }
-        if (!hasChinese(value) && (sentence.replace(/⟦\d+⟧/g, ' ').match(/\b[A-Z]?[a-z]{2,}\b/g)?.length ?? 0) >= 3) {
+        if (!hasChinese(value) && ((sentence.replace(/⟦\d+⟧/g, ' ').match(/\b[A-Z]?[a-z]{2,}\b/g)?.length ?? 0) >= 3 ||
+            shortProse({ kind: 'para', payload: source, tokens: seg.tokens }))) {
           report('没有译成中文')
           continue
         }
@@ -448,11 +478,16 @@ export async function translateOne(
           report('译文明显过短')
           continue
         }
-        if (/[\r\n]|\\[a-zA-Z]+/.test(value)) {
+        if (extraFormatting(source, value)) {
           report('出现换行或排版命令')
           continue
         }
         accepted.set(i, value)
+      }
+      const repeated = duplicateSentences(sentences, accepted)
+      if (repeated.length) {
+        for (const index of repeated) accepted.delete(index)
+        issues.push('第 ' + repeated.map(i => i + 1).join('、') + ' 句原文不同却返回了相同译文')
       }
       if (issues.length) {
         lastReason = '分句校对时' + issues.slice(0, 3).join('、') +
@@ -466,7 +501,9 @@ export async function translateOne(
     } else {
       const value = decodeResponse(response, prompt.payload, protection)
       if (!value) {
-        lastReason = response ? '数值或型号标记缺失、重复或被改写' : '返回内容为空或被截断'
+        lastReason = !response ? '返回内容为空或被截断'
+          : responseContainer.test(response) ? '返回格式有误，请仅输出一段完整译文'
+          : '数值或型号标记缺失、重复或被改写'
         continue
       }
       raw = value
@@ -476,8 +513,7 @@ export async function translateOne(
       lastReason = '请仅翻译当前片段，不要回显术语表、提示或额外说明'
       continue
     }
-    if (/[\r\n]|```|\\[a-zA-Z]+/.test(raw) ||
-        (/\*\*[^*\n]+\*\*|\[[^\]\n]*\]\(https?:\/\//.test(raw) && !/\*\*|\]\(https?:\/\//.test(seg.payload))) {
+    if (extraFormatting(seg.payload, raw)) {
       lastReason = '请去掉换行、额外说明与排版命令'
       continue
     }

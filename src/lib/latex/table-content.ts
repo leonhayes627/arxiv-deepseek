@@ -107,6 +107,21 @@ function paragraphNote(s: string, cs: number, ce: number) {
   return { cs: at, ce: body.ce }
 }
 
+/** A boxed research question or conclusion is still body text. Only
+ * unwrap a whole paragraph with a static width, not a framed graphic,
+ * example prompt, instruction, label or table. Preserve printed keys. */
+export function boxedParagraph(s: string, cs: number, ce: number) {
+  if (ce - cs > 6144) return
+  const box = paragraphNote(s, cs, ce)
+  if (!box) return
+  const body = s.slice(box.cs, box.ce)
+  const prefix = /^(?:Q|A|RQ\d{1,2})\.(?:\\ |~|\s)+/.exec(body)?.[0] ?? ''
+  const text = body.slice(prefix.length).trimEnd()
+  if (!/[.!?]$/.test(text) || promptExample.test(text) || /\n\s*\n|\b(?:prompt|instruction|assistant|chatbot)\b/i.test(text) ||
+      (text.endsWith('?') && !/\b(?:we|our)\b/i.test(text)) || !isExplanatoryCell(text.replace(/\?$/, '.'))) return
+  return { cs: box.cs + prefix.length, ce: box.ce }
+}
+
 /** Offsets within a caption, relative to the start of the exposed prose. */
 export type PanelLiteral = { start: number; end: number; display: string }
 

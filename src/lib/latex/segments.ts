@@ -3,6 +3,7 @@ import { preserveIdentifiers, restorePayload, toReadable } from './restore'
 import { inputExists, paperNames } from './document'
 import { standaloneLabel, translateTableLabel } from './table-label'
 import { codeLabel } from './identifiers'
+import { shortProse } from '../translation-selection'
 import type { PaperMeta, Segment } from '../types'
 
 /** Isolated product names and API signatures are meant to stay verbatim.
@@ -87,14 +88,17 @@ function cachedFieldTokens(raw: RawSegment, previous: Segment | null | undefined
 }
 
 // An inserted comment can move every paragraph by the same number of bytes.
-// Use only an exact, unique match in the same file. Repeated captions and
-// labels are ambiguous, so they still require a matching source position.
+// A final paragraph before \end{document} can include the trailing newline.
+// A subsequent paragraph turns that newline into a separator. Ignore just
+// this trailing whitespace in the lookup, never in the actual output range.
+// Repeated originals remain ambiguous unless their exact position matches.
 function uniqueOriginals(cached: Segment[]) {
   const byFile = new Map<string, Map<string, Segment | null>>()
   for (const row of cached) {
     if (!row.origLatex) continue
     const index = byFile.get(row.file) ?? new Map<string, Segment | null>()
-    index.set(row.origLatex, index.has(row.origLatex) ? null : row)
+    const key = row.origLatex.trimEnd()
+    index.set(key, index.has(key) ? null : row)
     byFile.set(row.file, index)
   }
   return byFile
@@ -127,7 +131,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     const candidates = movable.get(file)
     const counts = new Map<string, number>()
     if (candidates) for (const raw of scan.segments) {
-      const original = source.slice(raw.start, raw.end)
+      const original = source.slice(raw.start, raw.end).trimEnd()
       counts.set(original, (counts.get(original) ?? 0) + 1)
     }
     if (file === main) {
@@ -138,8 +142,9 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     const rows = scan.segments.map(raw => {
       const origLatex = source.slice(raw.start, raw.end)
       const direct = previous.get(file + ':' + raw.start)
-      const old = direct?.origLatex === origLatex ? direct :
-        counts.get(origLatex) === 1 ? candidates?.get(origLatex) : undefined
+      const key = origLatex.trimEnd()
+      const old = direct?.origLatex?.trimEnd() === key ? direct :
+        counts.get(key) === 1 ? candidates?.get(key) : undefined
       raw = cachedFieldTokens(raw, old)
       for (const t of raw.tokens) {
         const name = /^\\([A-Za-z]+)(?:\{\})?$/.exec(t.raw)?.[1]
@@ -158,9 +163,10 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
         if (restored.ok) return { ...row, zhPayload: label, zhLatex: restored.latex,
           zhText: toReadable(label, raw.tokens, 'zh'), status: 'done' as const }
       }
-      // Earlier scans classified several captions as prose. This is
+      // Earlier scans classified several captions and cells as prose. This is
       // unambiguous at the original position, but never infer it after a move.
-      if (!old || (old.kind !== raw.kind && !(old === direct && old.kind === 'para' && raw.kind === 'caption')) ||
+      if (!old || (old.kind !== raw.kind && !(old === direct && old.origLatex === origLatex && old.kind === 'para' &&
+        (raw.kind === 'caption' || raw.kind === 'cell'))) ||
         raw.payload !== old.payload || old.tokens.length !== raw.tokens.length ||
         raw.tokens.some((t, i) => t.raw !== old.tokens[i]?.raw)) return row
       if (old.zhPayload) {
@@ -169,7 +175,10 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
         if (restored.ok) Object.assign(row, { status: 'done', attempts: old.attempts, reviewed: old.reviewed || undefined,
           zhPayload, zhLatex: restored.latex, zhText: toReadable(zhPayload, raw.tokens, 'zh') })
       } else if (old.status === 'done' && !old.zhPayload && old.zhText === old.enText) {
-        Object.assign(row, { status: 'done', zhLatex: origLatex, zhText: row.enText })
+        // A formerly skipped sentence must first surface in the free scan.
+        // checkResume won't charge for a row the user last saw as complete.
+        if (!old.reviewed && shortProse(row)) row.error = '旧版将这句正文保留为原文'
+        else Object.assign(row, { status: 'done', zhLatex: origLatex, zhText: row.enText })
       } else if (old.status === 'fallback' && old.error) {
         row.error = old.error
       }

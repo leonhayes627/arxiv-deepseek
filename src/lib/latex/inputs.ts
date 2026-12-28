@@ -1,7 +1,7 @@
 import { argumentStart, readBraceGroup, readOptional, visibleSource } from './lex'
 
 type Range = { start: number; end: number }
-export type FileExists = (target: string) => boolean | undefined
+export type FileExists = ((target: string) => boolean | undefined) & { toggles?: ReadonlyMap<string, boolean> }
 export interface FileInput extends Range {
   name: string
   target: string
@@ -153,7 +153,29 @@ function ranges(text: string, exists?: FileExists) {
     const def = definition(text, name, end, groupAt)
     commands.lastIndex = def?.end ?? skipLiteral(text, name, end)
     if (commands.lastIndex !== end) continue
-    if (/^if/.test(name) && !/^(?:ifthenelse|ifboolexpr|ifstrequal|ifblank|ifstrempty)$/.test(name)) {
+    if (name === 'iftoggle' && exists?.toggles?.size) {
+      const flag = groupAt(argumentStart(text, end))
+      if (!flag) continue
+      const value = exists.toggles.get(text.slice(flag.cs, flag.ce))
+      if (value === undefined) continue
+      const yes = groupAt(argumentStart(text, flag.end))
+      const no = yes && groupAt(argumentStart(text, yes.end))
+      if (!yes || !no) continue
+      // With no hidden content, leave the word boundaries of already
+      // translated paragraphs alone. A template may select the exact
+      // same float opener in both branches to share its placement.
+      if (flag.cs === end + 1 && yes.cs === flag.end + 1) {
+        if (!value && yes.ce === yes.cs) continue
+        if (yes.ce - yes.cs < 128 && no.ce - no.cs < 128) {
+          const body = text.slice(yes.cs, yes.ce).trim()
+          if (/^\\begin\s*\{[\w*]+\}(?:\[[!htbpH ]+\])?$/.test(body) && body === text.slice(no.cs, no.ce).trim()) continue
+        }
+      }
+      const chosen = value ? yes : no
+      hidden.push({ start, end: chosen.cs }, { start: chosen.ce, end: no.end })
+      commands.lastIndex = chosen.cs
+      skippedBranches.push({ start: chosen.ce, end: no.end })
+    } else if (/^if/.test(name) && !/^(?:ifthenelse|ifboolexpr|ifstrequal|ifblank|ifstrempty)$/.test(name)) {
       const yes = name === 'iftrue' ? true : name === 'iffalse' ? false : undefined
       if (yes === undefined && stack.length) stack[stack.length - 1].uncertain = true
       stack.push({ start, end, yes })
@@ -201,13 +223,15 @@ function ranges(text: string, exists?: FileExists) {
 }
 
 export function inactiveRanges(source: string, exists?: FileExists) {
-  if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(source)) return []
+  if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(source) &&
+      !(exists?.toggles?.size && source.includes('\\iftoggle'))) return []
   return ranges(visibleSource(source), exists)
 }
 
 export function activeSource(source: string, exists?: FileExists) {
   const text = visibleSource(source)
-  if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(text)) return text
+  if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(text) &&
+      !(exists?.toggles?.size && text.includes('\\iftoggle'))) return text
   let pos = 0, result = ''
   for (const r of ranges(text, exists)) {
     result += text.slice(pos, r.start) + text.slice(r.start, r.end).replace(/[^\r\n]/g, ' ')

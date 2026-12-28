@@ -8,6 +8,39 @@ export const texExtension = /\.(?:tex|ltx|latex)$/i
 
 export { mathNotation } from './reader-math'
 
+// A common arXiv switch is declared once, before the first conditional,
+// then consulted in input files. Only trust a literal top-level pair in
+// the main file. Any later assignment (including inside a macro), dynamic
+// name or redefinition makes that resolution unsafe.
+function fixedToggles(sources: Map<string, string>, main: string) {
+  const root = sources.get(main)
+  if (!root?.includes('\\newtoggle') || sources.size > 256) return
+  const header = visibleSource(root.slice(0, 16384))
+  const prefix = /^\s*\\documentclass\s*(?:\[[^\]]{0,512}\]\s*)?\{[\w.-]+\}\s*(?:\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]{0,512}\]\s*)?\{[\w.,\s-]+\}\s*)+/.exec(header)
+  if (!prefix || !/\{(?:[\w.-]+\s*,\s*)*etoolbox\s*[,}]/.test(prefix[0])) return
+  const entries = new Map<string, boolean>()
+  const pair = /\\newtoggle\s*\{([\w.-]{1,64})\}\s*\\toggle(true|false)\s*\{\1\}\s*/y
+  pair.lastIndex = prefix[0].length
+  for (let m; (m = pair.exec(header));) entries.set(m[1], m[2] === 'true')
+  if (!entries.size) return
+  let budget = 4 * 1024 * 1024
+  const used = new Set<string>()
+  for (const raw of sources.values()) {
+    if ((budget -= raw.length) < 0) return
+    if (!raw.includes('toggle') ||
+        !/\\(?:newtoggle|providetoggle|settoggle|toggletrue|togglefalse|[gex]?def|let|(?:re)?newcommand|providecommand|csname)\b/.test(raw)) continue
+    const visible = visibleSource(raw)
+    if (/\\(?:[gex]?def|let|(?:re)?newcommand|providecommand)\s*\{?\s*\\iftoggle\b|\\csname\s*(?:if|set)?toggle/.test(visible)) return
+    for (const m of visible.matchAll(/\\(newtoggle|providetoggle|settoggle|toggletrue|togglefalse)\b\s*(?:\{([\w.-]{1,64})\})?/g)) {
+      if (!m[2]) return
+      const key = m[1] === 'newtoggle' ? 'new:' + m[2] : 'set:' + m[2]
+      if (used.has(key)) entries.delete(m[2])
+      used.add(key)
+    }
+  }
+  return entries
+}
+
 // XeLaTeX runs with the main file's directory as its working directory.
 // Only an active import changes search priority for nested input commands.
 function resolveFile(sources: Map<string, string>, target: string, bases: string[]) {
@@ -23,12 +56,14 @@ function resolveFile(sources: Map<string, string>, target: string, bases: string
  * source files. Leave both branches intact for types outside that map. */
 export function inputExists(sources: Map<string, string>, main: string, file: string): FileExists {
   const bases = [path.posix.dirname(main), path.posix.dirname(file)]
-  return target => {
+  const exists: FileExists = target => {
     if (!target || /^(?:\/|[A-Za-z]:)|[\\#{}\0]/.test(target)) return
     if (!texExtension.test(target) && path.posix.extname(target)) return
     if (resolveFile(sources, target, bases)) return true
     if (texExtension.test(target) && !path.posix.join(bases[0], target).startsWith('../')) return false
   }
+  if (sources.get(file)?.includes('\\iftoggle')) exists.toggles = fixedToggles(sources, main)
+  return exists
 }
 
 export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(

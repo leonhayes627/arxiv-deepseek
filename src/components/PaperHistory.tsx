@@ -2,14 +2,15 @@
 
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
-import { badgeClass, isRunning, needsReview, paperStatus } from '@/lib/labels'
+import { badgeClass, needsReview, paperStatus } from '@/lib/labels'
 import type { PaperState } from '@/lib/types'
 import { paperId, paperUrl } from '@/lib/paper-id'
 import { modelLabel } from '@/lib/models'
 import Icon from './Icon'
+import { latestRequest, paperActivity } from './paper-session'
 
 function group(p: PaperState) {
-  if (isRunning(p.stage)) return 'running'
+  if (paperActivity(p) !== 'idle') return 'running'
   if (p.stage === 'failed' || p.stage === 'paused' || needsReview(p)) return 'unfinished'
   return p.preview ? 'preview' : p.stage
 }
@@ -18,23 +19,37 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
   const [papers, setPapers] = useState(initial)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
-  const active = papers.some(p => isRunning(p.stage))
+  const active = papers.some(p => paperActivity(p) !== 'idle')
   useEffect(() => {
-    const controller = new AbortController()
+    const requests = latestRequest()
+    let timer: ReturnType<typeof setTimeout> | undefined
     async function refresh() {
+      clearTimeout(timer)
       if (document.hidden) return
+      const signal = requests.begin()
+      // If a stalled connection never settles, replace it with a fresh
+      // read. Otherwise leave four seconds between completed polls.
+      if (active) timer = setTimeout(refresh, 15000)
       try {
-        const r = await fetch('/api/papers', { signal: controller.signal, cache: 'no-store' })
-        if (r.ok) setPapers((await r.json()).papers)
+        const r = await fetch('/api/papers', { signal, cache: 'no-store' })
+        const data = r.ok && await r.json()
+        if (!signal.aborted && Array.isArray(data?.papers)) setPapers(data.papers)
       } catch { /* 网络恢复后刷新 */ }
+      finally {
+        if (active && !signal.aborted) {
+          clearTimeout(timer)
+          timer = setTimeout(refresh, 4000)
+        }
+      }
     }
     void refresh()
     window.addEventListener('focus', refresh)
-    const timer = active ? setInterval(refresh, 4000) : undefined
+    document.addEventListener('visibilitychange', refresh)
     return () => {
-      controller.abort()
+      requests.cancel()
       window.removeEventListener('focus', refresh)
-      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+      clearTimeout(timer)
     }
   }, [active])
   const needle = query.trim().toLowerCase()
@@ -86,7 +101,7 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
                 </div>
                 <time dateTime={p.updatedAt} className="row-date">{p.updatedAt.slice(0, 10)}</time>
                 <span className={needsReview(p) ? 'badge warn' : badgeClass(p.stage)}>
-                  {paperStatus(p)}
+                  {paperActivity(p) === 'external' ? '其他窗口处理中' : paperStatus(p)}
                 </span>
                 <Icon name="chevron" size={16} />
               </Link>

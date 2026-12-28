@@ -23,12 +23,14 @@ import { codeLabel, strayCodeText } from './latex/identifiers'
 import { sameSource, matchLocalScan } from './latex/cache-match'
 import { fillLayoutSample, markLayoutSample } from './latex/sample'
 import { documentOrder } from './latex/document'
+import { joinSplitMain } from './latex/split-main'
 import { validateDocument } from './latex/validate'
 import { translateOne, translateSegments } from './translate'
 import { correctedRows, editInfo, matchDraft } from './corrections'
 import { checkKey, deepSeekCompletion, TranslationError } from './deepseek'
 import { isRunning, STAGE_LABEL } from './labels'
 import { getSettings, getDeepSeekKey, parseSettings } from './settings'
+import { acquireWriter, writingElsewhere } from './library-writer'
 import { paperId, parseRecordId, recordId } from './paper-id'
 import { copyDir, copyFileAtomic, ensureDir, listFiles, readJson, renameWithRetry, rmrf, writeJson } from './fsx'
 import {
@@ -51,10 +53,12 @@ type ResumeCheck = { rows: number; digest: string; fill?: number; interrupted: b
 type ReviewPlan = { digest: string; sources?: string; changes: Segment[] }
 // Each reset checkpoint links to its predecessor using only an opaque local
 // identifier. Ordinary recompile and review backups retain the old format.
-type SavedState = PaperState & { resetBackup?: string }
+type SavedState = PaperState & { resetBackup?: string; restoringTarget?: true }
 type Job = {
   state: SavedState; controller: AbortController; resume?: ResumeCheck; review?: ReviewPlan
   keyDigest?: string; glossary?: string; checkPdfDuplicate: boolean
+  release?: () => Promise<void>
+  finishing?: boolean; finished?: Promise<void>; terminal?: PaperState
 }
 type TaskQueue = {
   jobs: Map<string, Job>
@@ -96,15 +100,42 @@ function emit(state: PaperState) {
   }
 }
 
-async function saveState(state: PaperState) {
-  state.updatedAt = new Date().toISOString()
+// updatedAt also identifies a particular set of PDF bytes, text and
+// confirmed actions. A quick save, a restore, or a clock change must never
+// give different versions the same ID or cause the UI to reject a new one.
+function nextRevision(previous: string, floor = previous) {
+  return new Date(Math.max(Date.now(), Date.parse(previous) + 1, Date.parse(floor) + 1)).toISOString()
+}
+
+async function saveState(state: PaperState, floor?: string) {
+  state.updatedAt = nextRevision(state.updatedAt, floor)
+  const job = !isRunning(state.stage) ? queue.jobs.get(state.id) : undefined
+  if (job) job.finishing = true
   await writeJson(statePath(state.id), state)
-  emit(state)
+  // A completion event is also permission to immediately resume, edit, or
+  // restore. Don't send it while we're still retiring the previous files.
+  if (job) job.terminal = state
+  else emit(state)
 }
 
 // 进程退出后内存队列已丢失。只有用户主动恢复时才继续产生模型费用。
-function liveState(state: PaperState): PaperState {
+async function liveState(record: SavedState & { pendingScan?: string }): Promise<PaperState> {
+  const { pendingScan, ...state } = record
   if (!isRunning(state.stage) || queue.jobs.has(state.id)) return state
+  if (await writingElsewhere(state.id).catch(() => true)) {
+    return { ...state, stage: 'paused', error: { code: 'ACTIVE_ELSEWHERE',
+      message: '另一个应用实例正在处理这篇论文，请在原窗口查看进度，完成后刷新此页。' } }
+  }
+  // A crash can leave the newly scanned rows on disk with the previous
+  // counters. Reconcile only an exact match to this offline scan. A partial
+  // or unrelated file still fails the normal cache checks on resume.
+  if (pendingScan && state.compileOnly && !state.preview && state.stage === 'segmenting') {
+    const rows = await readSavedSegments(state.id).catch(() => null)
+    if (rows?.length && segmentDigest(state.id, rows) === pendingScan) {
+      state.segmentTotal = state.segmentDone = rows.length
+      state.fallbackCount = rows.filter(row => row.status === 'fallback' || row.status === 'failed').length
+    }
+  }
   return { ...state, stage: 'paused', error: { code: 'INTERRUPTED', message: '上次运行中断，可从已保存的进度继续。' } }
 }
 
@@ -128,6 +159,8 @@ function validRecord(s: SavedState | null): s is SavedState {
     record.preview === !!s.preview && record.preservePages === !!s.preservePages &&
     (s.preview === undefined || typeof s.preview === 'boolean') &&
     (s.preservePages === undefined || typeof s.preservePages === 'boolean') &&
+    (s.restoringTarget === undefined || (s.restoringTarget === true && s.previousAvailable === true &&
+      s.stage === 'failed' && s.error?.code === 'RESTORE_INTERRUPTED')) &&
     (s.resetBackup === undefined || (s.previousAvailable === true &&
       typeof s.resetBackup === 'string' && /^[a-f0-9]{32}$/.test(s.resetBackup))) &&
     typeof s.stage === 'string' && Object.hasOwn(STAGE_LABEL, s.stage) && strings(s.warnings) &&
@@ -218,12 +251,34 @@ function newState(id: string): PaperState {
 function submit<T>(id: string, fn: () => Promise<T>) {
   const run = async () => {
     queue.submittingId = id
-    try { return await fn() }
+    try {
+      const prior = queue.jobs.get(id)
+      if (prior?.finishing) await prior.finished
+      return await fn()
+    }
     finally { delete queue.submittingId }
   }
   const next = queue.submitting.then(run, run)
   queue.submitting = next.catch(() => {})
   return next
+}
+
+// All mutations enter through submit(). Between reading the state and
+// acquiring the per-record writer another process may have committed a job.
+// Recheck before touching a backup, clearing a draft or using a credential.
+async function modify<T>(state: PaperState, run: () => Promise<T>) {
+  const release = await acquireWriter(state.id)
+  try {
+    const current = await getState(state.id)
+    const changed = state.stage === 'queued' ? !!current :
+      current?.updatedAt !== state.updatedAt || current.stage !== state.stage
+    if (changed) throw new Error('论文状态已更新，请刷新后再操作。')
+    return await run()
+  } finally {
+    const job = queue.jobs.get(state.id)
+    if (job) job.release = release
+    else await release()
+  }
 }
 
 // A restore can replace rows and then roll them back without changing the
@@ -289,15 +344,17 @@ function segmentDigest(id: string, rows: Segment[]) {
   return createHash('sha256').update(id).update(JSON.stringify(rows)).digest('hex')
 }
 
+class InvalidPdf extends Error {}
+
 async function pdfDigest(file: string) {
   const hash = createHash('sha256')
   let first = true
   for await (const block of createReadStream(file)) {
-    if (first && block.subarray(0, 5).toString() !== '%PDF-') throw new Error('旧版 PDF 格式异常。')
+    if (first && block.subarray(0, 5).toString() !== '%PDF-') throw new InvalidPdf('旧版 PDF 格式异常。')
     hash.update(block)
     first = false
   }
-  if (first) throw new Error('旧版 PDF 为空。')
+  if (first) throw new InvalidPdf('旧版 PDF 为空。')
   return hash.digest('hex')
 }
 
@@ -380,10 +437,19 @@ async function writeSnapshot(state: SavedState, rows: Segment[], key?: string, r
       return null
     })) {
       await copyFileAtomic(pdfPathOf(id), pdfFile)
-      pdf = await pdfDigest(pdfFile)
-    } else {
+      try {
+        pdf = await pdfDigest(pdfFile)
+      } catch (error) {
+        // A damaged output can be rebuilt from the translations. Never
+        // ignore a real I/O error or accept a corrupt backup for restoration.
+        if (!(error instanceof InvalidPdf)) throw error
+        snapshot.warnings = [...snapshot.warnings, '旧 PDF 已损坏，仅保存译文。请免费重新编译。']
+      }
+    }
+    if (!pdf) {
       if (snapshot.stage === 'done') snapshot.stage = 'degraded'
       snapshot.pdfPath = undefined
+      snapshot.layout = undefined
       await fs.rm(pdfFile, { force: true })
     }
     snapshot.integrity = { segments: segmentDigest(id, rows), pdf }
@@ -434,6 +500,7 @@ async function restoreSnapshot(current: SavedState) {
   const dir = await fs.mkdtemp(path.join(paperDirOf(id), 'restore-'))
   const undo: Array<() => Promise<void>> = []
   let undoKey: string | undefined
+  let revision = current.updatedAt
   let clean = true
   async function replace(file: string, publish: () => Promise<void>) {
     const copy = path.join(dir, path.basename(file))
@@ -448,11 +515,13 @@ async function restoreSnapshot(current: SavedState) {
     undo.push(() => existed ? renameWithRetry(copy, file) : fs.rm(file, { force: true }))
   }
   try {
-    if (resetBackup && current.error?.code === 'RESTORE_INTERRUPTED') {
-      // The interrupted transaction has not consumed its target yet.
-      // Older undo records always targeted the ordinary previous.json.
-      previous.resetBackup = restoreUndo?.target
-      previous.previousAvailable = true
+    if (current.error?.code === 'RESTORE_INTERRUPTED') {
+      // An undo marker points to the edits that must be recovered first.
+      // A plain marker already points directly at the requested snapshot.
+      if (resetBackup && !current.restoringTarget) {
+        previous.resetBackup = restoreUndo?.target
+        previous.previousAvailable = true
+      }
     } else {
       const active = await readSavedSegments(id)
       const prior = new Map(rows.map(row => [row.file + ':' + row.start, row]))
@@ -473,20 +542,22 @@ async function restoreSnapshot(current: SavedState) {
         }, active, { target: resetBackup, replaced: segmentDigest(id, rows) })
         previous.resetBackup = undoKey
         previous.previousAvailable = true
-        // An abrupt exit between replacing the rows and publishing the
-        // final state must leave both the corrections and the old backup
-        // reachable. Hide a potentially mixed pair until recovery.
-        await replace(statePath(id), () => writeJson(statePath(id), {
-          ...current, resetBackup: undoKey, stage: 'failed', compileOnly: true,
-          segmentDone: 0, segmentTotal: 0, pdfPath: undefined, layout: undefined,
-          updatedAt: new Date().toISOString(), error: { code: 'RESTORE_INTERRUPTED',
-            message: '上次恢复中断。请先点击“恢复上次译本”找回译文和校对内容，之后仍可恢复更早的备份。' },
-        }))
       }
+      // Even a restore with no new edits can be interrupted between two
+      // renames. Publish the recovery pointer before either file changes.
+      revision = nextRevision(revision)
+      await replace(statePath(id), () => writeJson(statePath(id), {
+        ...current, resetBackup: undoKey ?? resetBackup, restoringTarget: !undoKey || undefined,
+        stage: 'failed', compileOnly: true, segmentDone: 0, segmentTotal: 0,
+        pdfPath: undefined, layout: undefined, updatedAt: revision,
+        error: { code: 'RESTORE_INTERRUPTED', message: undoKey
+          ? '上次恢复中断。请先点击“恢复上次译本”找回译文和校对内容，之后仍可恢复更早的备份。'
+          : '上次恢复中断。请点击“恢复上次译本”继续恢复，不会调用翻译接口。' },
+      }))
     }
     await replace(segmentsPath(id), () => writeJson(segmentsPath(id), rows))
     if (previous.pdfPath) await replace(pdfPathOf(id), () => copyFileAtomic(pdf, pdfPathOf(id)))
-    await saveState(previous)
+    await saveState(previous, revision)
   } catch {
     // Roll back the state last. If a file cannot be restored, keep the
     // interruption marker pointing at the still-intact corrections.
@@ -534,7 +605,7 @@ export async function paperAction(id: string, action: PaperAction, expectedUpdat
       if (!state.previousAvailable) throw new Error('没有可恢复的旧译本。')
       queue.restoringId = id
       for (const read of queue.reads ?? []) if (read.id === id) read.stale = true
-      try { return await restoreSnapshot(state) }
+      try { return await modify(state, () => restoreSnapshot(state)) }
       finally { delete queue.restoringId }
     }
     if (state.error?.code === 'RESTORE_INTERRUPTED') throw new Error('请先恢复上次译本，再执行其他操作。')
@@ -553,6 +624,8 @@ async function readSources(dir: string) {
 
 async function reviewData(id: string, updatedAt: unknown) {
   const state = await getState(id)
+  const job = queue.jobs.get(id)
+  if (job?.finishing) await job.finished
   if (!state || state.id !== id || !parseRecordId(id) || state.preview ||
       (state.stage !== 'done' && state.stage !== 'degraded') || queue.jobs.has(id)) {
     throw new Error('只能校对已完成的正式译本。')
@@ -596,7 +669,8 @@ export async function retryPlan(id: string, updatedAt: unknown): Promise<RetryPl
     if (row.zhPayload && !prior?.zhPayload) localized++
   }
   const refresh = !!(preserved || localized || delta.added || delta.removed ||
-    remaining !== (state.fallbackCount ?? 0) || rows.some((r, i) => !sameSource(r, scanned[i])))
+    remaining !== (state.fallbackCount ?? 0) || rows.some((r, i) => !sameSource(r, scanned[i]) ||
+      (r.status === 'done' && scanned[i].status === 'pending')))
   const latest = await getState(id)
   if (latest?.updatedAt !== state.updatedAt || latest.stage !== state.stage ||
       queue.restoringId === id || queue.jobs.has(id)) {
@@ -656,6 +730,10 @@ function applyReview(id: string, review: ReviewPlan, cached: Segment[], scanned:
 }
 
 async function schedule(state: SavedState, action: 'reset' | 'resume' | 'recompile', review?: ReviewPlan, settingsRevision?: string) {
+  return modify(state, () => scheduleLocked(state, action, review, settingsRevision))
+}
+
+async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'recompile', review?: ReviewPlan, settingsRevision?: string) {
   const id = state.id
   if (!validRecord(state)) throw new Error('论文任务或版本与缓存不一致，已停止。')
   const compileOnly = action === 'recompile'
@@ -748,7 +826,7 @@ async function schedule(state: SavedState, action: 'reset' | 'resume' | 'recompi
     error: undefined, pdfPath: undefined, layout: undefined, warnings: [], notes: [], fallbackCount: resume?.fill ?? 0, pdfFallbackCount: 0,
   })
   const checkPdfDuplicate = !state.preview && !compileOnly && !state.previousAvailable && !hasProgress
-  const job = { state, controller: new AbortController(), resume, review, keyDigest, glossary: activeSettings?.glossary, checkPdfDuplicate }
+  const job: Job = { state, controller: new AbortController(), resume, review, keyDigest, glossary: activeSettings?.glossary, checkPdfDuplicate }
   queue.jobs.set(id, job)
   let committed = false
   try {
@@ -792,12 +870,14 @@ async function schedule(state: SavedState, action: 'reset' | 'resume' | 'recompi
       // 只有连失败状态都无法写盘时才会到达这里，仍需放行下一个任务。
       state.stage = 'failed'
       state.error = { code: 'STORAGE', message: '写入任务状态失败，请检查缓存目录与可用空间。' }
-      emit(state)
+      job.terminal = state
     } finally {
+      await job.release?.()
       queue.jobs.delete(id)
+      if (job.terminal) emit(job.terminal)
     }
   }
-  queue.tail = queue.tail.then(start, start)
+  job.finished = queue.tail = queue.tail.then(start, start)
   return { ...state }
 }
 
@@ -899,15 +979,13 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     if (key !== undefined && (!keyDigest || createHash('sha256').update(key).digest('hex') !== keyDigest)) {
       throw new TranslationError('PAUSED', '排队期间 DeepSeek 密钥已更换或移除。任务已暂停，请确认当前账户后手动继续。')
     }
-    state.segmentTotal = all.length
-    state.segmentDone = all.filter(s => s.status === 'done').length
     if (!all.length) throw new Error('这篇论文里没有找到可翻译的正文段落。')
 
     // 重新编译严格离线。只有通过校验的旧译文才会写入新源码。
     if (state.preview) {
       // Do not use a model, even if the same ID already has a translation or a key is configured.
       fillLayoutSample(all, 'normal')
-      state.segmentDone = all.length
+      state.segmentDone = state.segmentTotal = all.length
     } else if (state.compileOnly) {
       if (!all.some(s => s.zhPayload && s.kind !== 'cell')) throw new Error('没有匹配当前源码的译文，请重新翻译。')
       for (const seg of all) {
@@ -917,7 +995,6 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         seg.zhText = seg.enText
         seg.error ??= '无可用的缓存译文'
       }
-      state.segmentDone = all.length
     } else {
       // 先写入段落，再更新进度。暂停时等待所有并发请求退出，并同步保存最后一个断点。
       const settings = state.translation!
@@ -929,6 +1006,10 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       })
       const context = { title: state.meta.title, abstract: state.meta.abstract, glossary }
       await writeJson(segmentsPath(id), all)
+      // The counters in a failed job must describe the last durable rows.
+      // In particular a failed first scan leaves the empty checkpoint valid.
+      state.segmentTotal = all.length
+      state.segmentDone = all.filter(s => s.status === 'done').length
       await update({ stage: 'translating' })
       let lastPersist = Date.now()
       try {
@@ -964,14 +1045,24 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       signal.throwIfAborted()
     }
 
-    state.fallbackCount = all.filter(s => s.status === 'fallback' || s.status === 'failed').length
-    if (state.fallbackCount) state.warnings.push(`${state.fallbackCount} 段未通过翻译校验或缺少译文，已保留英文原文。`)
+    const fallbackCount = all.filter(s => s.status === 'fallback' || s.status === 'failed').length
+    if (!state.compileOnly) state.fallbackCount = fallbackCount
     const body = all.filter(s => s.kind === 'para' || s.kind === 'abstract')
     if (!state.preview && (!all.some(s => s.zhPayload && s.kind !== 'cell') ||
         (body.some(s => s.status === 'fallback') && !body.some(s => s.zhPayload)))) {
       throw new TranslationError('NO_TRANSLATION', '未能生成有效的中文正文，请检查翻译服务后重试。')
     }
-    if (state.compileOnly) await writeJson(segmentsPath(id), all)
+    if (state.compileOnly) {
+      if (!state.preview && all.length !== state.segmentTotal) {
+        // Keep the previous counters valid until the atomic row swap succeeds.
+        // The following state update removes the on-disk receipt.
+        await writeJson(statePath(id), { ...state, pendingScan: segmentDigest(id, all) })
+      }
+      await writeJson(segmentsPath(id), all)
+      state.segmentDone = state.segmentTotal = all.length
+      state.fallbackCount = fallbackCount
+    }
+    if (fallbackCount) state.warnings.push(`${fallbackCount} 段未通过翻译校验或缺少译文，已保留英文原文。`)
     if (!state.preview) state.scanRevision = SCAN_REVISION
 
     // ---- 5. 组装 + 注入 ctex ----
@@ -999,19 +1090,23 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       if (localized !== original) await fs.writeFile(target, localized, 'utf8')
     }
 
-    const root = sources.get(main.rel) ?? ''
+    const root = joinSplitMain(main.rel, sources.get(main.rel) ?? '', name => sources.get(name))
     const amsInMain = usesAmsMath(root)
     const resolveGraphics = graphicResolver(files, main.rel, root)
     const buildMacros = collectMacroSpecs(sources.values())
     let unsupported: string | undefined
     let omitUnusedMatrix = false
+    const assemble = (rel: string) => {
+      const source = sources.get(rel)
+      if (source !== undefined) return assembleWithMap(source, byFile.get(rel) ?? []).text
+    }
     const writeBuild = async () => {
       let recovered = 0
       // 遍历所有 tex 文件（不只是有段落的）：纯 preamble 的子文件也含
       // \usepackage 和 \pdfminorversion，不清洗就会编译失败
-      for (const [rel, source] of sources) {
-        const segs = byFile.get(rel) ?? []
-        const assembled = assembleWithMap(source, segs).text
+      for (const rel of sources.keys()) {
+        const entry = assemble(rel)!
+        const assembled = rel === main.rel ? joinSplitMain(rel, entry, assemble) : entry
         const { text, count } = resolveGraphics(useLocalFonts(explicitDisplays(assembled, buildMacros)))
         recovered += count
         let finalText = text
@@ -1146,7 +1241,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         else if (delta.added) state.warnings.push('新识别出 ' + delta.added + ' 段标题或表格文字，已保留旧译本。可在逐段对照中核对。')
       }
       const keepPrevious = !!state.previousAvailable && (!!state.resetBackup || !previous || state.layout.status !== 'pass' ||
-        !!changedSource || !!changedReview || artifacts.length > 0 || rolled > 0 || state.fallbackCount > (previous.fallbackCount ?? 0))
+        !!changedSource || !!changedReview || artifacts.length > 0 || rolled > 0 || fallbackCount > (previous.fallbackCount ?? 0))
       await copyFileAtomic(result.pdfPath, pdfPathOf(id))
       await writeJson(segmentsPath(id), all)
       // A failed commit must leave the in-memory recovery flag intact

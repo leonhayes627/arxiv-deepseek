@@ -1,4 +1,5 @@
 import { readBraceGroup, visibleSource } from './lex'
+import { tiedPanelEdits } from './panel-row'
 import { activeSource, declarationReader } from './inputs'
 
 type Edit = { start: number; end: number; text: string }
@@ -49,6 +50,13 @@ function fitCenteredGraphics(masked: string, source: string, edits: Edit[]) {
   const shift = /^\\hspace\*?\s*\{\s*(-\s*(?:\d{1,4}(?:\.\d{0,6})?|\.\d{1,6})\s*(?:bp|pt|mm|cm|in|em|ex|\\(?:line|column|text)width))\s*\}/
   for (const m of masked.matchAll(centered)) {
     const start = m.index + m[0].length
+    if (m[1] === 'figure') {
+      const parts = tiedPanelEdits(source.slice(start, start + 16384))
+      if (parts) {
+        for (const part of parts) edits.push({ start: start + part.start, end: start + part.end, text: part.text })
+        continue
+      }
+    }
     const row = masked.slice(start, start + 2048)
     if (row.startsWith('\\includegraphics')) alignImageRow(row, start, source, edits, m[1] === 'figure')
     if (!row.includes('\\hspace')) continue

@@ -4,31 +4,46 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { DEFAULT_CONCURRENCY, DEEPSEEK_MODELS, modelLabel } from '@/lib/models'
 import type { PublicSettings } from '@/lib/types'
 import Icon from './Icon'
+import { latestRequest } from './paper-session'
 
 const Context = createContext<{ settings: PublicSettings; openSettings: () => void } | null>(null)
 export const useSettings = () => useContext(Context)!
 
 export function settingsHeaders(settings: PublicSettings): Record<string, string> {
-  return { 'X-Arxiv-Settings-Revision': settings.revision ?? '0' }
+  // Missing credentials or a missing revision allow cache hits only.
+  // Never invent a revision that could authorize another session's key.
+  return { 'X-Arxiv-Settings-Revision': settings.keySource ? settings.revision ?? '' : '' }
 }
 
 export function SettingsProvider({ initial, children }: { initial: PublicSettings; children: ReactNode }) {
   const [settings, setSettings] = useState(initial)
   const [open, setOpen] = useState(false)
+  const [requests] = useState(latestRequest)
   useEffect(() => {
     const refresh = async () => {
+      if (document.hidden) return
+      const signal = requests.begin()
       try {
-        const result = await fetch('/api/settings', { cache: 'no-store' })
-        if (result.ok) setSettings(await result.json())
+        const result = await fetch('/api/settings', { cache: 'no-store', signal })
+        const current = result.ok && await result.json()
+        if (!signal.aborted && current) setSettings(current)
       } catch { /* 断线时保留上次设置 */ }
     }
     window.addEventListener('focus', refresh)
-    return () => window.removeEventListener('focus', refresh)
-  }, [])
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      requests.cancel()
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [requests])
   return (
     <Context.Provider value={{ settings, openSettings: () => setOpen(true) }}>
       {children}
-      {open && <SettingsDialog current={settings} onChange={setSettings} onClose={() => setOpen(false)} />}
+      {open && <SettingsDialog current={settings} onChange={next => {
+        requests.cancel()
+        setSettings(next)
+      }} onClose={() => setOpen(false)} />}
     </Context.Provider>
   )
 }
@@ -64,6 +79,7 @@ function SettingsDialog({ current, onChange, onClose }: {
   const [concurrency, setConcurrency] = useState(current.concurrency)
   const [remember, setRemember] = useState(current.canRemember && current.keySource !== 'memory')
   const [pending, setPending] = useState('')
+  const submitting = useRef(false)
   const [message, setMessage] = useState<{ error?: boolean; text: string }>()
   const fromEnv = current.keySource === 'environment'
   useEffect(() => {
@@ -73,10 +89,11 @@ function SettingsDialog({ current, onChange, onClose }: {
   }, [])
 
   async function submit(action: 'test' | 'save' | 'forget' | 'glossary') {
-    if (pending) return
+    if (pending || submitting.current) return
     if (action === 'forget' && !window.confirm('确定移除本机保存的 DeepSeek 密钥？已生成的译本会保留。')) return
     if (action === 'save' && original.keySource === 'windows' && !remember && !fromEnv &&
       !window.confirm('改为临时使用后，本机原有的加密密钥将被移除。重启软件需重新填写。确定继续？')) return
+    submitting.current = true
     setPending(action)
     setMessage(undefined)
     try {
@@ -104,6 +121,7 @@ function SettingsDialog({ current, onChange, onClose }: {
     } catch (e) {
       setMessage({ error: true, text: e instanceof Error ? e.message : '无法连接本机服务。' })
     } finally {
+      submitting.current = false
       setPending('')
     }
   }

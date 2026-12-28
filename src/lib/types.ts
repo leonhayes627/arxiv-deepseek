@@ -1,6 +1,6 @@
 // Increment when new readable content can be found in a previously
 // completed scan. Never infer scanner capabilities from wall-clock time.
-export const SCAN_REVISION = 1
+export const SCAN_REVISION = 2
 
 /** 论文处理阶段。degraded 表示"只出双语对照，未出中文 PDF"。 */
 export type Stage =

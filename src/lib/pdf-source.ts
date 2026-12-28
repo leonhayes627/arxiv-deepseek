@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { compilerEnv, resolveBin } from './latex/compile'
 import { PageStream } from './latex/pdf-audit'
 import { joinCompounds, typesetCompounds } from './pdf-compounds'
+import { briefExplanation } from './translation-selection'
 
 const maxPages = 500
 const maxParagraph = 1600
@@ -18,6 +19,7 @@ interface Line {
   text: string
   textHeight?: number
   columns?: [Line, Line]
+  raised?: { sign: string; right: number; digits: Line }
 }
 interface Page { width: number; height: number; blocks: Line[][] }
 interface Paragraph extends Line { heading: boolean }
@@ -56,7 +58,7 @@ function textHeight(line: Line) {
   return line.textHeight ?? line.bottom - line.y
 }
 
-const scriptUnit = /^(?:[kMG]?pc|[kcmμn]?m|[kMGT]?Hz|[mμn]?s)$/
+const scriptUnit = /^(?:[kMG]?(?:pc|yr)|[kcmμn]?m|[kMGT]?Hz|[mμn]?s)$/
 const scriptNumber = /^[+−-]?\d{1,3}(?:\.\d{1,2})?$/
 const powerOfTen = /(?:^|[×(\[∼–]\s*)10$/
 
@@ -86,16 +88,6 @@ function numberScript(base: string, box: string, mark: Line) {
 }
 
 function attachNumericScripts(lines: Line[], fields: RegExpMatchArray[], content: string[]) {
-  // Poppler may emit the exponent of a unit as a separate line immediately
-  // before the value. Only consume it if its exact horizontal slot is free.
-  const detached = lines.at(-1)
-  if (detached && /^[+−-]\d{1,3}$/.test(detached.text) && /^\d/.test(content[0]) && scriptUnit.test(content[1])) {
-    const script = numberScript(content[1], fields[1][1], detached)
-    if (script && (!fields[2] || detached.right <= coordinate(fields[2][1], 'xMin') + 0.2)) {
-      content[1] += script
-      lines.pop()
-    }
-  }
   for (let i = 1; i < content.length; i++) {
     if (!scriptNumber.test(content[i])) continue
     const base = content[i - 1]
@@ -109,6 +101,37 @@ function attachNumericScripts(lines: Line[], fields: RegExpMatchArray[], content
       content[i - 1] += script
       content[i] = ''
     }
+  }
+  // A stacked comparison (e.g. > over ~) may split a single baseline
+  // into two Poppler lines and leave the exponent on a third line before
+  // them. A unit may also have a detached signed exponent. Restrict both
+  // to the same block, with a unique raised digit in the exact open slot.
+  if (!lines.length || !lines.slice(-4).some(l => l.raised || scriptNumber.test(l.text))) return
+  for (let i = 0; i < content.length; i++) {
+    const base = content[i]
+    const ten = base === '10' && /[=<>≤≥×≈∼]$/.test(i ? content[i - 1] : lines.at(-1)?.text ?? '')
+    if (!ten && !(i && /^\d/.test(content[i - 1]) && scriptUnit.test(base))) continue
+    const candidates = lines.slice(-4).filter(l => {
+      // Poppler can put the *top* of the comparison in the exponent's
+      // line. Both sign halves must occupy exactly the same horizontal box.
+      if (l.raised) {
+        if (!ten || !i || !/^[∼=]$/.test(content[i - 1])) return false
+        const lower = fields[i - 1][1]
+        if (Math.abs(l.x - coordinate(lower, 'xMin')) > .25 ||
+            Math.abs(l.raised.right - coordinate(lower, 'xMax')) > .25 || l.y >= coordinate(lower, 'yMin')) return false
+      }
+      const digits = l.raised?.digits ?? l
+      return (ten ? scriptNumber.test(digits.text) : /^[+−-]\d{1,3}$/.test(digits.text)) &&
+        (!fields[i + 1] || digits.right <= coordinate(fields[i + 1][1], 'xMin') + .2) &&
+        numberScript(base, fields[i][1], digits)
+    })
+    if (candidates.length !== 1) continue
+    const mark = candidates[0]
+    const pos = lines.lastIndexOf(mark)
+    if (lines.slice(pos + 1).some(l => l.x < mark.right && l.right > mark.x)) continue
+    if (mark.raised) content[i - 1] = mark.raised.sign + ' ' + content[i - 1]
+    content[i] += numberScript(base, fields[i][1], mark.raised?.digits ?? mark)
+    lines.splice(pos, 1)
   }
 }
 
@@ -356,6 +379,12 @@ async function extract(file: string) {
         const text = lineText(content)
         if (!text || /^arXiv:\s*\S+\/?\d+/i.test(text)) continue
         const row: Line = { x, y, right, bottom, text }
+        if (content.length === 2 && /^[<>]$/.test(content[0]) && scriptNumber.test(content[1])) {
+          const box = fields[1][1]
+          row.raised = { sign: content[0], right: coordinate(fields[0][1], 'xMax'),
+            digits: { text: content[1], x: coordinate(box, 'xMin'), y: coordinate(box, 'yMin'),
+              right: coordinate(box, 'xMax'), bottom: coordinate(box, 'yMax') } }
+        }
         if (prose(text)) {
           const heights: number[] = []
           for (let i = 0; i < content.length; i++) {
@@ -449,7 +478,11 @@ function dataLine(text: string, inParagraph = false) {
     !/[¼½].*[ðÞþ]/.test(text) && connectsWords.test(text) &&
     terms.filter(t => /^[a-z]{3}/.test(t) && !/^(?:sin|cos|tan|log|exp|min|max|sqrt)$/.test(t)).length >= 2
   const measurement = inParagraph && measured.test(text) && !/[\p{Co}\uFFFD]/u.test(text)
-  return numeric && !narrative && !measurement ||
+  // A complete parameter statement may have only a few alphabetic words.
+  // Only recognize an explicit reporting verb and an attached power of ten.
+  const reported = /^We (?:use|adopt|set|choose|assume|measure|obtain|find) [a-zA-Zα-ω]+\s*[=≈]\s*[+\d−-]/.test(text) &&
+    /×\s*10[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+/.test(text) && /[,;.]$/.test(text)
+  return numeric && !narrative && !measurement && !reported ||
     /^(?:https?:\/\/|www\.|doi:|©)/i.test(text) ||
     /^(?:\d+\s+)?(?:print\(|def\s+\w+\(|(?:\w+\.)+\w+\(|\w+\s*=\s*[\w.]+\()/.test(text) ||
     /[\uE000-\uF8FF\uFFFD]{2,}/.test(text)
@@ -554,6 +587,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
   }))
   const sectionNumbers = all.filter(l => /^(?:\d+|[A-Z])(?:\.\d+)*\.?$/.test(l.text) &&
     (l.bottom - l.y > bodyHeight * 1.04 || /^[A-Z]$/.test(l.text) || alignedSubsections.has(l)) && l.y > page.height * 0.06)
+  const detachedLabels = all.filter(l => l.text.match(caption)?.[0] === l.text)
   for (const raw of page.blocks) {
     const block = withoutPseudocode(raw)
     if (!block.length) continue
@@ -571,17 +605,32 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
     const hasContact = block.some(l => contact.test(l.text))
     const hasAbstract = block.some(l => abstract.test(l.text))
     if (hasContact && !hasAbstract) continue
+    // A small numeric superscript touching a dense block at the bottom of
+    // the page identifies a footnote. Its first and last lines can be much
+    // smaller than the body type on equation-heavy pages.
+    const note = block[0]
+    const footnote = note.y > page.height * .70 && block.length >= 2 &&
+      block.filter(l => prose(l.text)).length >= 2 && all.some(n =>
+        /^\d{1,3}$/.test(n.text) && n.right <= note.x && note.x - n.right < bodyHeight * .40 &&
+        n.y < note.y && note.y - n.y < bodyHeight * .45 && textHeight(n) < textHeight(note) * .85)
     // A list of measured parameters can wrap in the middle of a paragraph.
     // Detached error bars do not have a reliable linear reading order.
     const measurements = block.some(l => measured.test(l.text)) &&
       block.filter(l => prose(l.text)).length >= 2 && !block.some(l => /^\+\d+\.\d+$/.test(l.text))
     let part: Line | undefined
     let size = 0
+    let firstX = 0
     let baseline = 0
     let omittedMath = false
     function flush() {
       if (!part) return
       let t = part.text.replace(/\u00ad/g, '').trim()
+      if (detachedLabels.length && /^[A-Z]/.test(t) && !caption.test(t) && words(t).length >= 2) {
+        const label = detachedLabels.find(l => l.right <= firstX && firstX - l.right < size * 2 &&
+          !(l.x < page.width * .46 && firstX > page.width * .52) &&
+          Math.abs(l.bottom - part!.y - size) < size * .25 && textHeight(l) >= size * .75)
+        if (label) t = label.text + ' ' + t
+      }
       // ACM appendices can use separate, small-cap A/B/C labels and titles.
       // Pair only tightly aligned blocks with the same text height.
       const uppercase = /^[A-Z][A-Z \d/-]{3,90}$/.test(t) && words(t).length >= 2
@@ -608,7 +657,8 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
         (connectsWords.test(t) || /\b(?:if|when|by)\b/i.test(t))
       const panel = widePage && prose(t) && (caption.test(t) ? part.right - part.x > measure * .12 :
         part.right - part.x > measure * .18 && words(t).length >= 8 && connectsWords.test(t))
-      if (heading || panel || (part.right - part.x > page.width * 0.18 && (prose(t) || shortClause))) {
+      const short = part.right - part.x > measure * .10 && briefExplanation(t)
+      if (heading || panel || short || (part.right - part.x > page.width * 0.18 && (prose(t) || shortClause))) {
         parts.push({ ...part, text: t, heading })
       }
       part = undefined
@@ -629,11 +679,15 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       const height = line.bottom - line.y
       // Superscripts can increase the median line box on equation-heavy
       // pages. Keep normal prose near that threshold, but not tiny labels.
-      const minHeight = widePage && caption.test(line.text) && prose(line.text) ? .45 :
+      const minHeight = caption.test(line.text) && (prose(line.text) || briefExplanation(line.text)) ? (widePage ? .45 : .55) :
+        footnote && prose(line.text) ? .50 :
         connectsWords.test(line.text) && prose(line.text) && line.right - line.x > page.width * 0.25 ? 0.63 : 0.70
       const expected = /[A-Za-z]{3,}/.test(line.text) ? bodyHeight : boxHeight
+      const continuedWord = part && /[a-z]{2}[-‐]$/.test(part.text) && /^[a-z]{3}/.test(line.text) &&
+        prose(line.text) && line.y > baseline && line.y - baseline < lineStep * 1.5 &&
+        Math.abs(line.x - part.x) < bodyHeight * 2 && !/[\p{Co}\uFFFD]/u.test(line.text)
       if ((!hasAbstract && repeated.has(marginKey(page, line))) || height < expected * minHeight ||
-          (!identifierContinues(part?.text ?? '', line.text) && (dataLine(line.text, measurements) || /^[\d .–-]+$/.test(line.text)) &&
+          (!continuedWord && !identifierContinues(part?.text ?? '', line.text) && (dataLine(line.text, measurements) || /^[\d .–-]+$/.test(line.text)) &&
             !(part && continuesMeasurement(part, line, bodyHeight, lineStep)))) {
         // A stacked fraction or display can be detached from the clause
         // it completes. Mark a gap only where the punctuation confirms it.
@@ -649,6 +703,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       baseline = line.y
       if (!part) {
         part = { ...line }
+        firstX = line.x
         if (omittedMath && /^[.,]\s/.test(line.text)) {
           const previous = parts.at(-1)
           if (previous?.text.endsWith(omittedExpression)) {
@@ -672,7 +727,21 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
     }
     flush()
   }
-  return readingOrder(parts, page.width)
+  // A bold first line of a caption can be a separate PDF block. It may
+  // even end mid-word. Rejoin only after ordering columns, and only at
+  // the next baseline with the same left edge and an unfinished phrase.
+  const ordered: Paragraph[] = []
+  for (const item of readingOrder(parts, page.width)) {
+    const prev = ordered.at(-1)
+    if (prev && !item.heading && caption.test(prev.text) && /[a-zA-Z\-‐]$/.test(prev.text) &&
+        /^[a-z]/.test(item.text) && Math.abs(prev.x - item.x) < bodyHeight * .5 &&
+        item.y > prev.y && item.y - prev.bottom > -bodyHeight * .25 && item.y - prev.bottom < bodyHeight * .85) {
+      prev.text = joined(prev.text, item.text)
+      prev.bottom = item.bottom
+      prev.right = Math.max(prev.right, item.right)
+    } else ordered.push(item)
+  }
+  return ordered
 }
 
 // Full-width titles and captions are boundaries. Within each band, finish
@@ -842,7 +911,7 @@ function document(pages: Page[]) {
       else if (references && (appendix.test(p.text) || p.heading && (letterHeading.test(p.text) || acknowledgments.test(p.text)))) references = false
       return !references || plates || caption.test(p.text)
     })
-    const hasBody = content.some(p => (!p.heading || caption.test(p.text)) && prose(p.text))
+    const hasBody = content.some(p => (!p.heading || caption.test(p.text)) && (prose(p.text) || briefExplanation(p.text)))
     const wide = landscape(page)
     const label = (kind: string, command = 'markright') =>
       `\\${command}{\\normalfont\\color{readerBlue}\\bfseries 原文第 ${n} 页\\quad ${kind}}`

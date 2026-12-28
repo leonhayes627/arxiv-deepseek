@@ -7,6 +7,7 @@ import { draftSizeLimit, readDraft, reviewRequestLimit, writeDraft, type DraftCh
 import type { PaperState } from '@/lib/types'
 import MathText from './MathText'
 import Icon from './Icon'
+import { latestRequest } from './paper-session'
 
 interface ReviewRow { id: number; en: string; zh: string | null; problem?: string }
 
@@ -41,6 +42,7 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
   const originals = useRef(new Map<number, EditInfo>())
   const [info, setInfo] = useState<EditInfo>()
   const [busy, setBusy] = useState(false)
+  const [submission] = useState(latestRequest)
   const [error, setError] = useState('')
   const [checked, setChecked] = useState('')
   const [retry, setRetry] = useState(0)
@@ -78,6 +80,7 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
     dialog.showModal()
     return () => { dialog.close() }
   }, [])
+  useEffect(() => submission.cancel, [submission])
 
   useEffect(() => {
     if (!drafts.size) return
@@ -163,7 +166,8 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
   }
 
   async function save(check: boolean, file?: File) {
-    if (busy || locked || (file ? drafts.size > 0 : !drafts.size)) return
+    if (busy || submission.active || locked || (file ? drafts.size > 0 : !drafts.size)) return
+    const signal = submission.begin()
     setBusy(true)
     setError('')
     setChecked('')
@@ -172,6 +176,7 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
       if (file) {
         if (file.size > draftSizeLimit) throw new Error('草稿文件超过 4 MB，请分批导入。')
         imported = readDraft(paper, await file.text())
+        if (signal.aborted) return
       }
       const edits: TextCorrection[] = imported ?? [...drafts].map(([id, text]) => ({ id, text, sourceTag:
         originals.current.get(id)?.sourceTag ?? importedTags.current.get(id) }))
@@ -184,6 +189,7 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
         body,
       })
       const data = await response.json()
+      if (signal.aborted) return
       if (!response.ok) {
         if (response.status === 409 && data.code === 'STALE_REVIEW') {
           setExpired(true)
@@ -199,7 +205,9 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
       if (imported) {
         const available = new Set(rows.map(item => item.id))
         const mapped = imported.map((item, i) => ({ ...item, id: data.checked?.[i]?.id as number }))
-        if (mapped.some(item => !available.has(item.id))) throw new Error('草稿包含未能显示的段落，请核对译本。')
+        if (mapped.some(item => !available.has(item.id)) || new Set(mapped.map(item => item.id)).size !== mapped.length) {
+          throw new Error('草稿包含未能匹配的段落，请核对译本。')
+        }
         importedTags.current = new Map(mapped.map(item => [item.id, item.sourceTag]))
         setDrafts(new Map(mapped.map(item => [item.id, item.text])))
         if (row.id !== mapped[0].id) {
@@ -210,8 +218,13 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
       } else if (check) setChecked(`${data.checked.length} 处校对通过格式与数值检查，尚未写入。`)
       else onSaved(data.state)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '服务暂时无法连接，请重试。')
-    } finally { setBusy(false) }
+      if (!signal.aborted) setError(e instanceof Error ? e.message : '服务暂时无法连接，请重试。')
+    } finally {
+      if (!signal.aborted) {
+        submission.cancel()
+        setBusy(false)
+      }
+    }
   }
 
   return (
@@ -260,14 +273,14 @@ export default function CorrectionDialog({ api, session, stale, restoreAvailable
         </p>}
         <div className="correction-original" key={row.id} lang="en" tabIndex={0} aria-label="英文原文"><MathText text={row.en} /></div>
         {!info && !error && !locked && <p role="status">正在读取段落…</p>}
-        {info && <>
+        {(info || drafts.has(row.id)) && <>
           <div className="field-line">
-            <label htmlFor="correct-text">{locked && drafts.has(row.id) ? '校对草稿（只读）' : '中文译文'}</label>
-            {!locked && drafts.has(row.id) && <button className="text-btn" onClick={() => edit(info.translation)}>撤销本段修改</button>}
+            <label htmlFor="correct-text">{(locked || !info) && drafts.has(row.id) ? '校对草稿（只读）' : '中文译文'}</label>
+            {info && !locked && drafts.has(row.id) && <button className="text-btn" onClick={() => edit(info.translation)}>撤销本段修改</button>}
           </div>
-          <textarea ref={input} id="correct-text" rows={6} readOnly={locked} value={text} onChange={event => edit(event.target.value)}
+          <textarea ref={input} id="correct-text" rows={6} readOnly={locked || !info} value={text} onChange={event => edit(event.target.value)}
             spellCheck={false} placeholder="在这里输入该段中文译文" />
-          {!!info.tokens.length && <details key={row.id}>
+          {!!info?.tokens.length && <details key={row.id}>
             <summary>查看原文中的 {info.tokens.length} 个标记与含义</summary>
             <p className="marked-original" lang="en">{info.original}</p>
             <div className="correction-tokens">

@@ -254,7 +254,10 @@ test('补译预检和 PDF 分段下载只读取指定的译本', async t => {
     })
     let temporary = ''
     t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
-      if (args[1] === paths.statePath(id)) {
+      // Only fail the final commit, after the new recovery marker and both
+      // target files are present. An undo publishes the original state.
+      if (args[1] === paths.statePath(id) && String(args[0]).endsWith('.tmp') &&
+          JSON.parse(await readFile(String(args[0]), 'utf8')).stage === 'done') {
         temporary = await readFile(paths.segmentsPath(id), 'utf8')
         assert.equal(temporary, JSON.stringify(previous))
         assert.deepEqual(await readFile(paths.pdfPath(id)), first)

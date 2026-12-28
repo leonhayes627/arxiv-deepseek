@@ -3,6 +3,7 @@ import { extract } from 'tar'
 import { paperId, parseArxivId } from './paper-id'
 import { texExtension } from './latex/document'
 import { activeSource, collectFileInputs } from './latex/inputs'
+import { joinSplitMain, splitMainInput } from './latex/split-main'
 export { parseArxivId } from './paper-id'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -415,8 +416,21 @@ export async function findMainTex(dir: string): Promise<{ rel: string; docClass:
     const st = await fs.stat(abs)
     if (st.size > 8_000_000) continue
     const source = decodeTex(await fs.readFile(abs))
-    if (!source.includes('\\documentclass')) continue
-    const text = activeSource(source).split(/\\end\s*\{document\}/, 1)[0]
+    let root = source
+    if (source.includes('\\input')) {
+      const ref = splitMainInput(rel, source)
+      if (ref && knownFiles.has(ref.part)) {
+        // Use the already enumerated entry, never a path supplied directly
+        // by the document. A manuscript may share a class-only preamble.
+        const child = path.join(dir, ref.part)
+        if ((await fs.stat(child)).size <= 8_000_000) {
+          const part = decodeTex(await fs.readFile(child))
+          root = joinSplitMain(rel, source, () => part)
+        }
+      }
+    }
+    if (!root.includes('\\documentclass')) continue
+    const text = activeSource(root).split(/\\end\s*\{document\}/, 1)[0]
     const m = /(?<!\\)\\documentclass\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}/.exec(text)
     if (!m) continue
     const docClass = m[1].trim()

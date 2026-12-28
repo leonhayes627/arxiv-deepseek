@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { normalizeGlossary } from './glossary'
 import { CACHE_ROOT } from './paths'
@@ -15,6 +15,7 @@ const store = globalThis as typeof globalThis & {
   __arxivSessionKey?: string
   __arxivSettingsRevision?: number
   __arxivSettingsWriting?: boolean
+  __arxivSessionRevision?: { fingerprint: string; id: string }
 }
 
 function environmentKey() {
@@ -77,10 +78,29 @@ async function readStored(forWrite = false): Promise<StoredSettings> {
   return { provider: 'deepseek', model: stored.model!, concurrency, protectedKey, glossary, revision }
 }
 
-export async function getSettings(): Promise<PublicSettings> {
-  const { provider, model, concurrency, protectedKey, glossary, revision } = await readStored()
+// Environment overrides and temporary accounts are not identified by the
+// file revision. Never let an old tab authorize a different account after
+// a restart. The UI sees an opaque random ID, not a credential fingerprint.
+function publicSettings(stored: StoredSettings): PublicSettings {
+  const { provider, model, concurrency, protectedKey, glossary } = stored
   const keySource = environmentKey() ? 'environment' : store.__arxivSessionKey ? 'memory' : protectedKey ? 'windows' : null
-  return { provider, model, concurrency, keySource, canRemember, revision: revision ?? '0', ...(glossary && { glossary }) }
+  let revision = stored.revision ?? '0'
+  if (keySource) {
+    const credential = environmentKey() || store.__arxivSessionKey || protectedKey
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([keySource, credential, revision, model, concurrency, glossary])).digest('hex')
+    if (store.__arxivSessionRevision?.fingerprint !== fingerprint) {
+      store.__arxivSessionRevision = { fingerprint, id: randomUUID() }
+    }
+    revision = store.__arxivSessionRevision.id
+  } else {
+    delete store.__arxivSessionRevision
+  }
+  return { provider, model, concurrency, keySource, canRemember, revision, ...(glossary && { glossary }) }
+}
+
+export async function getSettings(): Promise<PublicSettings> {
+  return publicSettings(await readStored())
 }
 
 export async function getDeepSeekKey() {
@@ -117,7 +137,8 @@ export async function changeSettings(body: Record<string, unknown>, signal: Abor
   checkCachePath()
   const revision = store.__arxivSettingsRevision ?? 0
   const current = await readStored(true)
-  if (body.revision !== undefined && body.revision !== (current.revision ?? '0')) throw new SettingsChanged()
+  const session = publicSettings(current).revision
+  if (body.revision !== undefined && body.revision !== session) throw new SettingsChanged()
 
   async function commit(next: StoredSettings, memoryKey?: string) {
     // An earlier, slow model-list check must not put a deleted key back
@@ -125,7 +146,9 @@ export async function changeSettings(body: Record<string, unknown>, signal: Abor
     if (store.__arxivSettingsWriting || revision !== (store.__arxivSettingsRevision ?? 0)) throw new SettingsChanged()
     store.__arxivSettingsWriting = true
     try {
-      if (JSON.stringify(await readStored(true)) !== JSON.stringify(current)) throw new SettingsChanged()
+      const latest = await readStored(true)
+      if (JSON.stringify(latest) !== JSON.stringify(current) ||
+          publicSettings(latest).revision !== session) throw new SettingsChanged()
       signal.throwIfAborted()
       checkCachePath()
       await writeJson(file, { ...next, revision: randomUUID() })

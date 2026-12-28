@@ -83,7 +83,12 @@ export function referenceOrder(source: string, target: string, tokens: Protected
  * formula, citation, or natural phrase is never inferred from a gap. */
 export function recoverLiterals(text: string, sentence: string, aliases: ReadonlyMap<string, string>) {
   if (!aliases.size) return text
-  for (const mark of sentence.match(/⟦\d+⟧/g) ?? []) {
+  // Resolve complete known aliases before their substrings. Otherwise the
+  // "5%" in "15%" makes an independent "5%" look like a repeated literal.
+  // Do not reorder the output or infer a value if the longer alias is absent.
+  const keys = (sentence.match(/⟦\d+⟧/g) ?? []).filter(mark => aliases.has(mark))
+  keys.sort((a, b) => aliases.get(b)!.length - aliases.get(a)!.length)
+  for (const mark of keys) {
     const name = aliases.get(mark)
     if (!name || text.includes(mark)) continue
     const at = text.indexOf(name)

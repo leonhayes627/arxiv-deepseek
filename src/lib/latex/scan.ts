@@ -1,7 +1,9 @@
 import { mathBoundary } from './math-delimiters'
+import { equationIntertext } from './equation-prose'
 import { aliasDisplays, collectMathEdges, type MathAliases, type MathEdge } from './math-alias'
 import { codedColumn } from './table-label'
-import { isExplanatoryCell, readScaledTable, readSpanningCell, type PanelLiteral } from './table-content'
+import { boxedParagraph, isExplanatoryCell, readScaledTable, readSpanningCell, type PanelLiteral } from './table-content'
+import { extendedTables, readTableArguments, tableDirectiveEnd } from './table-arguments'
 import { argumentStart, readBraceGroup, readCode, readOptional, skipSpaces } from './lex'
 import { activeSource, collectFileInputs, inactiveRanges, readInput, type FileExists } from './inputs'
 import { texExtension } from './document'
@@ -44,7 +46,9 @@ const MATH_ENVS = new Set([
   'equation', 'equation*', 'align', 'align*', 'alignat', 'alignat*', 'flalign', 'flalign*', 'gather', 'gather*',
   'multline', 'multline*', 'eqnarray', 'eqnarray*', 'displaymath', 'math', 'split',
   'aligned', 'alignedat', 'gathered', 'cases', 'array', 'matrix', 'pmatrix', 'bmatrix',
-  'Bmatrix', 'vmatrix', 'Vmatrix', 'smallmatrix', 'subequations', 'dmath', 'dgroup',
+  // subequations groups counters, not math mode. Prose between its
+  // individual displays must follow the normal text scanner.
+  'Bmatrix', 'vmatrix', 'Vmatrix', 'smallmatrix', 'dmath', 'dgroup',
 ])
 
 /** 逐字环境：内部整块跳过 */
@@ -830,6 +834,15 @@ export function scanLatex(src: string, titleField = false,
         }
       }
 
+      if (tableDepth && name.startsWith('Set')) {
+        const stop = tableDirectiveEnd(src, name, end)
+        if (stop !== undefined) {
+          flushSpan(i)
+          i = stop
+          continue
+        }
+      }
+
       // \begin{...} / \end{...}
       if (name === 'begin' || name === 'end') {
         const g = readBraceGroup(src, argumentStart(src, end))
@@ -872,6 +885,17 @@ export function scanLatex(src: string, titleField = false,
           }
           const cmdEnd = argEnd
           flushSpan(i)
+          if (extendedTables.has(env)) {
+            tableDepth = Math.max(0, tableDepth + (name === 'begin' ? 1 : -1))
+            if (name === 'begin') {
+              const args = readTableArguments(src, env, g.end)
+              if (args) {
+                if (inDoc && args.caption) appendCaption(args.caption.cs, args.caption.ce, true)
+                i = args.end
+                continue
+              }
+            }
+          }
           // The optional argument of a theorem is its printed name. Keep
           // package key-value lists, citation-only labels and placement
           // options out of the text stream. Preserve square brackets in
@@ -913,7 +937,27 @@ export function scanLatex(src: string, titleField = false,
             const math = MATH_ENVS.has(env)
             if (literal || math || SKIP_ENVS.has(env)) {
               const block = blockEnd(literal ? src : visible, env, cmdEnd, literal)
-              if (math && inDoc && block.close >= 0 && onDisplay) onDisplay(i, block.end, env, src.slice(cmdEnd, block.close))
+              if (math && inDoc && block.close >= 0) {
+                const split = equationIntertext(visible, env, cmdEnd, block.close)
+                let first = i, from = cmdEnd, prefix = ''
+                if (split) for (const note of split.ranges) {
+                  // Separate reader formulas around each paragraph. The
+                  // source alignment and all its labels remain untouched.
+                  if (onDisplay) {
+                    const before = visible.slice(from, note.start)
+                    const last = /\\\\\*?(?:\s*\[[^\]\r\n]{0,64}\])?\s*$/.exec(before)
+                    onDisplay(first, note.start, env, prefix + src.slice(from, last ? from + last.index : note.start))
+                  }
+                  const sub = scanLatex(src.slice(note.cs, note.ce), false, undefined, macros, depth + 1, exists)
+                  for (const row of sub.segments) {
+                    const start = note.cs + row.start
+                    segments.push({ ...row, start, end: note.cs + row.end, line: lineOf(lineStarts, start) })
+                  }
+                  first = from = note.end
+                  prefix = split.prefix
+                }
+                if (onDisplay) onDisplay(first, block.end, env, prefix + src.slice(from, block.close))
+              }
               i = block.end
               if (env === 'tikzpicture') warnings.push('图内文字未翻译（TikZ 图形）')
               continue
@@ -1283,6 +1327,13 @@ export function scanLatex(src: string, titleField = false,
         }
         const body = readBraceGroup(src, at)
         if (body && src[body.ce] === '}' && (name === 'framebox' || name === 'fbox')) {
+          if (!active && !tableDepth && at === argumentStart(src, end)) {
+            const note = boxedParagraph(src, body.cs, body.ce)
+            if (note) {
+              i = note.cs
+              continue
+            }
+          }
           const content = visible.slice(body.cs, body.ce).trim()
           // A framed minipage is still a document fragment. Let the usual
           // environment logic protect its dimensions, code, tabs and math.

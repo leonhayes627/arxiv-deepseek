@@ -1,10 +1,10 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PaperAction } from '@/lib/pipeline'
 import type { PaperState, RetryPlan, Segment } from '@/lib/types'
-import { authorNames, badgeClass, isRunning, needsReview, paperStatus, progressPercent, shouldInspectScan, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
+import { authorNames, badgeClass, needsReview, paperStatus, progressPercent, shouldInspectScan, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
 import { modelLabel } from '@/lib/models'
 import { paperId, paperUrl, recordId } from '@/lib/paper-id'
 import { settingsHeaders, useSettings } from './TranslationSettings'
@@ -12,6 +12,7 @@ import LayoutCheck from './LayoutCheck'
 import Icon from './Icon'
 import MathText from './MathText'
 import { fitReaderMath } from './reader-print'
+import { acceptPaper, followPaper, latestRequest, paperActivity, readPaper, requestPaper } from './paper-session'
 import CorrectionDialog, { type ReviewSession } from './CorrectionDialog'
 
 interface SlimSegment {
@@ -36,6 +37,9 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const [loaded, setLoaded] = useState<{ revision: string; rows: SlimSegment[] }>()
   const [mode, setMode] = useState<'pdf' | 'parallel' | 'zh'>('pdf')
   const [busy, setBusy] = useState('')
+  const [actionRequest] = useState(latestRequest)
+  const [offline, setOffline] = useState(false)
+  const progress = useRef<ReturnType<typeof followPaper> | null>(null)
   const [error, setError] = useState('')
   const [segmentError, setSegmentError] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -43,12 +47,14 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const [fallbackOnly, setFallbackOnly] = useState(false)
   const [review, setReview] = useState<ReviewSession>()
   const [preflight, setPreflight] = useState<{ revision: string; plan?: RetryPlan; error?: string }>()
-  const running = isRunning(stage)
+  const activity = paperActivity(state)
+  const running = activity === 'running'
+  const elsewhere = activity === 'external'
   const hasPdf = stage === 'done' && !!state.pdfPath
   const showPdf = mode === 'pdf' && hasPdf
   const interrupted = stage === 'failed' || stage === 'paused'
   const duplicatePdf = interrupted && state.error?.code === 'PDF_ALREADY_TRANSLATED'
-  const showSegments = !state.preview && !showPdf && !!state.segmentTotal
+  const showSegments = !elsewhere && !state.preview && !showPdf && !!state.segmentTotal
   const savedRevision = running ? '' : state.updatedAt
   const inspectScan = shouldInspectScan(state)
   const checkRetry = !!state.fallbackCount && inspectScan
@@ -57,7 +63,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const newlyFound = !checkRetry && plan?.remaining && plan.refresh ? plan.remaining : 0
   // Never attach a fresh revision to an old list of segment IDs, including
   // during the render before the effect for a new revision starts.
-  const segments = loaded?.revision === savedRevision ? loaded.rows : []
+  const segments = !elsewhere && loaded?.revision === savedRevision ? loaded.rows : []
   const arxiv = paperId(meta.id, meta.version)
   const translatedTitle = meta.titleZh || segments.find(s => s.kind === 'title' && s.zh && s.zh !== s.en)?.zh
 
@@ -69,8 +75,16 @@ export default function PaperView({ initial }: { initial: PaperState }) {
 
   // A slow focus refresh can finish after a newer progress event or action.
   const accept = useCallback((next: PaperState) => {
-    setState(current => next.id === current.id && next.updatedAt >= current.updatedAt ? next : current)
+    setState(current => acceptPaper(current, next))
   }, [])
+
+  useEffect(() => actionRequest.cancel, [actionRequest])
+
+  const reconcile = useCallback(async (signal: AbortSignal) => {
+    const latest = await readPaper(id, signal)
+    if (latest && !signal.aborted) accept(latest)
+    return latest
+  }, [id, accept])
 
   useEffect(() => {
     if (!inspectScan || !savedRevision) return
@@ -83,6 +97,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         if (controller.signal.aborted) return
         if (!result.ok || data.plan?.updatedAt !== savedRevision) {
           setPreflight({ revision: savedRevision, error: data.error || '请刷新后重新检查待补译段落。' })
+          if (result.status === 409) void reconcile(controller.signal)
           return
         }
         setPreflight({ revision: savedRevision, plan: data.plan })
@@ -92,48 +107,28 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     }
     void check()
     return () => controller.abort()
-  }, [api, inspectScan, savedRevision, retry])
+  }, [api, inspectScan, savedRevision, retry, reconcile])
 
   useEffect(() => {
     if (new URLSearchParams(location.search).get('static') === '1') return
-    const controller = new AbortController()
-    let stream: EventSource | undefined
-    let lastEvent = Date.now()
-    let poll: ReturnType<typeof setInterval> | undefined
-    async function refresh() {
-      try {
-        const response = await fetch(running ? api : api + '?checkLayout=1', { cache: 'no-store', signal: controller.signal })
-        if (response.ok) {
-          const current = await response.json()
-          if (!controller.signal.aborted) accept(current.state)
-        }
-      } catch { /* 下次轮询继续 */ }
-    }
-    if (running) {
-      stream = new EventSource(api + '/events')
-      stream.onmessage = event => {
-        const next: PaperState = JSON.parse(event.data)
-        lastEvent = Date.now()
-        if (!controller.signal.aborted) accept(next)
-        if (!isRunning(next.stage)) stream?.close()
-      }
-      poll = setInterval(() => {
-        if (Date.now() - lastEvent > 12000) void refresh()
-      }, 6000)
-    } else {
-      void refresh()
-    }
-    window.addEventListener('focus', refresh)
+    const monitor = progress.current = followPaper(id, activity, accept, setOffline)
+    const visible = () => { if (!document.hidden) void monitor.refresh() }
+    window.addEventListener('focus', visible)
+    document.addEventListener('visibilitychange', visible)
     return () => {
-      window.removeEventListener('focus', refresh)
-      controller.abort()
-      stream?.close()
-      clearInterval(poll)
+      window.removeEventListener('focus', visible)
+      document.removeEventListener('visibilitychange', visible)
+      progress.current = null
+      monitor.close()
     }
-  }, [api, running, accept])
+  }, [id, activity, accept])
 
   useEffect(() => {
-    if (!showSegments || (running && !['translating', 'assembling', 'compiling', 'checking'].includes(stage))) return
+    if (!showSegments || (running && !['translating', 'assembling', 'compiling', 'checking'].includes(stage))) {
+      setLoading(false)
+      setSegmentError(false)
+      return
+    }
     const controller = new AbortController()
     let timeout: ReturnType<typeof setTimeout>
     async function load() {
@@ -143,7 +138,8 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         const res = await fetch(api + '/segments' + revision, { cache: 'no-store', signal: controller.signal })
         const data = await res.json()
         if (controller.signal.aborted) return
-        if (res.status === 409 && data.code === 'STALE_REVIEW' && data.state?.updatedAt > savedRevision) {
+        if (res.status === 409 && data.code === 'STALE_REVIEW' && data.state?.id === id &&
+            Date.parse(data.state.updatedAt) > Date.parse(savedRevision)) {
           setLoaded(undefined)
           accept(data.state)
           return
@@ -162,10 +158,10 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     }
     void load()
     return () => { clearTimeout(timeout); controller.abort() }
-  }, [api, showSegments, stage, running, retry, savedRevision, accept])
+  }, [id, api, showSegments, stage, running, retry, savedRevision, accept])
 
   async function act(action: PaperAction) {
-    if (busy) return
+    if (busy || elsewhere || actionRequest.active) return
     if (state.preview && action !== 'recompile') return
     if (['resume', 'reset'].includes(action) && settings.provider === 'deepseek' && !settings.keySource) {
       openSettings()
@@ -183,18 +179,20 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     }
     setBusy(action)
     setError('')
+    const signal = actionRequest.begin()
     try {
       const query = new URLSearchParams({ action, updatedAt: state.updatedAt })
       const res = await fetch(api + '?' + query, {
         method: 'POST', headers: action === 'reset' || action === 'resume' ? settingsHeaders(settings) : undefined,
       })
       const data = await res.json()
-      if (res.status === 409) {
-        // Refresh a stale tab without replaying an action that could cost money.
-        const latest = await fetch(api, { cache: 'no-store' }).catch(() => null)
-        if (latest?.ok) accept((await latest.json()).state)
+      if (signal.aborted) return
+      if (!res.ok) {
+        if (res.status === 409) await reconcile(signal)
+        if (!signal.aborted) setError(data.error || '操作失败。')
+        return
       }
-      if (!res.ok) throw new Error(data.error ?? '操作失败')
+      if (data.state?.id !== id) throw new Error()
       if (action !== 'pause') {
         accept(data.state)
         setFallbackOnly(false)
@@ -202,15 +200,21 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         setLoaded(undefined)
         setRetry(n => n + 1)
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '操作失败，请重试。')
+    } catch {
+      const latest = await reconcile(signal)
+      if (!signal.aborted && (!latest || (latest.updatedAt === state.updatedAt && latest.stage === stage))) {
+        setError('未能确认操作结果。请先核对论文进度，程序没有自动重试。')
+      }
     } finally {
-      setBusy('')
+      if (!signal.aborted) {
+        actionRequest.cancel()
+        setBusy('')
+      }
     }
   }
 
   async function startEdition(preview: boolean) {
-    if (busy || (!preview && !state.preview)) return
+    if (busy || elsewhere || actionRequest.active || (!preview && !state.preview)) return
     if (!preview && !settings.keySource) { openSettings(); return }
     if (!preview) {
       const issue = stage === 'failed' || stage === 'degraded' ? '上次试排未能生成 PDF。'
@@ -221,16 +225,16 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     }
     setBusy(preview ? 'preview' : 'translate')
     setError('')
+    const signal = actionRequest.begin()
     try {
-      const response = await fetch('/api/papers', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...(!preview && settingsHeaders(settings)) },
-        body: JSON.stringify({ input: arxiv, preview, preservePages: preview || !!state.preservePages }),
-      })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error ?? '提交失败')
-      window.location.assign(paperUrl(data.id))
+      const target = await requestPaper({ input: arxiv, preview, preservePages: preview || !!state.preservePages },
+        signal, settingsHeaders(settings))
+      if (signal.aborted) return
+      window.location.assign(paperUrl(target))
     } catch (e) {
+      if (signal.aborted) return
       setError(e instanceof Error ? e.message : '提交失败。')
+      actionRequest.cancel()
       setBusy('')
     }
   }
@@ -238,7 +242,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const idx = STAGE_ORDER.indexOf(stage)
   const fallback = segments.filter(s => s.status === 'fallback' || s.status === 'failed')
   const rows = fallbackOnly && fallback.length ? fallback : segments
-  const canResume = interrupted && !state.compileOnly && !duplicatePdf
+  const canResume = interrupted && !elsewhere && !state.compileOnly && !duplicatePdf
   const onlyZh = mode === 'zh'
   const canReview = !state.preview && !running && !interrupted && !busy && !segmentError && loaded?.revision === state.updatedAt
   const concerns = segments.filter(s => s.review)
@@ -270,17 +274,18 @@ export default function PaperView({ initial }: { initial: PaperState }) {
             模型已回复 {usage.requests} 次 · {(usage.promptTokens + usage.completionTokens).toLocaleString('zh-CN')} tokens
           </span>}
           <span className={needsReview(state) || newlyFound ? 'badge warn' : badgeClass(stage)}>
-            {newlyFound ? '新发现 ' + newlyFound + ' 段待核对' : paperStatus(state)}
+            {elsewhere ? '其他窗口处理中' : newlyFound ? '新发现 ' + newlyFound + ' 段待核对' : paperStatus(state)}
           </span>
         </div>
 
         <div className="actions">
           {hasPdf && <a className="btn" href={api + '/pdf?download=1&v=' + encodeURIComponent(state.updatedAt)} download><Icon name="download" size={16} />{state.preview ? '下载试排样张' : '下载中文 PDF'}</a>}
-          {state.preview && !running && <>
+          {elsewhere && <button className="btn btn-ghost" onClick={() => void progress.current?.refresh()}>刷新状态</button>}
+          {state.preview && activity === 'idle' && <>
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('recompile')}>重新试排</button>
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void startEdition(false)}>正式翻译</button>
           </>}
-          {!running && !state.pdfSource && !state.preservePages &&
+          {activity === 'idle' && !state.pdfSource && !state.preservePages &&
             (state.preview || interrupted || stage === 'degraded' || state.layout?.status === 'review') &&
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void startEdition(true)}
               title="保留每一页原稿，使用占位文字免费试排对照页">免费试排原页对照</button>}
@@ -296,7 +301,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('resume')}
               title="仅在已有译本被移除后重新翻译，可能产生 API 费用">重新检查并继续</button>
           </>}
-          {!state.preview && !running && !duplicatePdf && <>
+          {!state.preview && activity === 'idle' && !duplicatePdf && <>
             {interrupted && <button className="btn btn-ghost" onClick={openSettings}>翻译设置</button>}
             {checkRetry && !plan?.refresh && !checked?.error && <button className="btn btn-ghost" disabled={!!busy || !plan}
               onClick={() => void act('resume')}>{plan ? '补译 ' + state.fallbackCount + ' 段' : '正在检查待补译段落'}</button>}
@@ -312,6 +317,10 @@ export default function PaperView({ initial }: { initial: PaperState }) {
           {busy && <span className="spin" aria-label="处理中" />}
         </div>
         {error && <div role="alert" className="notice err">{error}</div>}
+        {offline && <div role="status" className="notice">
+          暂时无法读取论文状态。{activity !== 'idle' && '正在重新连接，本页不会重复提交翻译。'}{' '}
+          {!elsewhere && <button className="text-btn" onClick={() => void progress.current?.refresh()}>重新连接</button>}
+        </div>}
         {state.preview && <div className="notice" role="status">免费试排使用中文占位文字，仅供检查图表、公式和分页。未调用 DeepSeek，样张和正式译本分开保存。</div>}
         {state.pdfSource && <div className="notice">
           原稿共 {state.pdfSource.pages} 页，其中 {state.pdfSource.textPages} 页可提取正文。对照版保留完整原页，公式、图表和未识别的内容请查看原页。
@@ -392,11 +401,11 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         </nav>
       )}
       {showPdf ? (
-        <object className="paper-preview" data={api + '/pdf?v=' + encodeURIComponent(state.updatedAt) + '#view=FitH'}
+        <object key={state.updatedAt} className="paper-preview" data={api + '/pdf?v=' + encodeURIComponent(state.updatedAt) + '#view=FitH'}
           type="application/pdf" aria-label={state.preview ? '试排样张' : '中文论文 PDF'}>
           <a href={api + '/pdf?v=' + encodeURIComponent(state.updatedAt)}>打开中文 PDF</a>
         </object>
-      ) : state.preview ? null : <>
+      ) : state.preview || elsewhere ? null : <>
         {segmentError && <p className="notice err">加载对照数据失败。<button className="text-btn" onClick={() => setRetry(n => n + 1)}>重试</button></p>}
         {!rows.length && (loading || running) && <div aria-label="加载段落">
           {['70%', '92%', '85%', '60%'].map(width => <div className="skeleton" key={width} style={{ width }} />)}
@@ -432,7 +441,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
           })}
         </div>}
       </>}
-      {review && <CorrectionDialog api={api} session={review} stale={review.updatedAt !== state.updatedAt} onRevision={accept}
+      {review && <CorrectionDialog api={api} session={review} stale={elsewhere || review.updatedAt !== state.updatedAt} onRevision={accept}
         restoreAvailable={!!state.previousAvailable} onClose={() => setReview(undefined)}
         onSaved={next => {
           setReview(undefined)
