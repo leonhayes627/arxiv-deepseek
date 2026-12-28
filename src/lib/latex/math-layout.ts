@@ -19,9 +19,18 @@ export const displayLayout = String.raw`\makeatletter
   \let\calc@shift@gather\az@fittedshift}
 \def\az@fitalign{\let\measure@\az@measuredalign}
 \def\az@fitequation{\az@fitgather\let\equation\gather\let\endequation\endgather}
-\def\az@fitstar{\az@fitgather
-  \expandafter\let\csname equation*\expandafter\endcsname\csname gather*\endcsname
-  \expandafter\let\csname endequation*\expandafter\endcsname\csname endgather*\endcsname}
+% A displaymath or author-defined environment can hide the closing
+% bracket in its end macro. Do not collect the source up to a literal
+% \]. Box the measured row inside the native equation* instead, so the
+% same start/end pair handles brackets, aliases and explicit tags.
+\newbox\az@starbox
+\def\az@fitstar{%
+  \expandafter\let\expandafter\az@staropen\csname equation*\endcsname
+  \expandafter\let\expandafter\az@starclose\csname endequation*\endcsname
+  \expandafter\def\csname equation*\endcsname{\az@staropen
+    \setbox\az@starbox\hbox\bgroup$\m@th\displaystyle}%
+  \expandafter\def\csname endequation*\endcsname{$\egroup
+    \az@fitbox\az@starbox\box\az@starbox\az@starclose}}
 % An eqnarray has two pairs of arraycolsep around the relation. Start
 % with its natural spacing. Only compact an actual overfull alignment.
 \def\az@compactrelation{\ifdim\arraycolsep>1pt\arraycolsep=1pt\relax\typeout{arxiv-zh-fit: relation line \the\inputlineno}\fi}
@@ -40,16 +49,18 @@ export const displayLayout = String.raw`\makeatletter
 \def\az@fitflalign{\iftagsleft@\@fleqnfalse\fi\az@fitalign}
 \az@eqhooks{flalign}{\az@fitflalign}
 \az@eqhooks{flalign*}{\az@fitalign}
-% The AMS body collector needs an explicit end marker. Adapt \[...\]
-% only when the next display has actually exceeded its available width.
-\ifdefined\az@mathpending
-\let\az@bracket\[
-\protected\def\[{%
-  \ifcsname azm:\number\numexpr\az@eqserial+1\relax\endcsname
-    \expandafter\az@display
-  \else\expandafter\az@bracket\fi}
-\long\def\az@display#1\]{\begin{equation*}#1\end{equation*}}
-\fi
+% fleqn silently widens an overlong equation to the full column in
+% these two AMS fallback paths. A live wrap still owns that space.
+\if@fleqn\ifdefined\WF@fudgeparshape
+  \def\az@wrapfallback{%
+    \ifx\parshape\WF@fudgeparshape\ifnum\c@WF@wrappedlines>\@ne
+      \ifdim\displaywidth<\columnwidth\typeout{AZWRAPMATH}\fi
+    \fi\fi}
+  \ifdefined\emdf@Ua\let\az@emdfUa\emdf@Ua
+    \def\emdf@Ua{\az@wrapfallback\az@emdfUa}\fi
+  \ifdefined\emdf@Ra\let\az@emdfRa\emdf@Ra
+    \def\emdf@Ra{\az@wrapfallback\az@emdfRa}\fi
+\fi\fi
 \newdimen\az@mathwidth
 \let\az@mathscale\scalebox
 \let\az@mathresize\resizebox
@@ -70,14 +81,14 @@ export const displayLayout = String.raw`\makeatletter
     \iftagsleft@\let\gdisplaywidth@\displaywidth\fi
   \fi}
 \let\az@gshift\calc@shift@gather
-\def\az@fittedshift{%
-  \az@mathlimit
-  \ifdim\az@mathwidth>1pt\ifdim\wd\z@>\az@mathwidth
-    \@tempdima=\wd\z@
+\def\az@fitbox#1{\az@mathlimit\az@mathfitwidth#1}
+\def\az@mathfitwidth#1{%
+  \ifdim\az@mathwidth>1pt\ifdim\wd#1>\az@mathwidth
+    \@tempdima=\wd#1%
     \az@mathnote{\@tempdima}%
-    \setbox\z@\hbox{\az@mathresize{\az@mathwidth}{!}{\box\z@}}%
-  \fi\fi
-  \az@gshift}
+    \setbox#1\hbox{\az@mathresize{\az@mathwidth}{!}{\box#1}}%
+  \fi\fi}
+\def\az@fittedshift{\az@fitbox\z@\az@gshift}
 \let\az@measure\measure@
 \let\az@field\set@field
 \let\az@savefield\savefieldlength@
@@ -114,24 +125,60 @@ export const displayLayout = String.raw`\makeatletter
 % multline has a single tag for the entire display. Let AMS measure
 % the original tokens and place the tag. Only box the individual rows
 % that actually need fitting. Keep explicit line breaks and row skips.
-% Do not split nested alignments or manually positioned rows.
+% Do not split nested alignments or third-party positioning commands.
 \newbox\az@multibox
-\def\az@multifield#1{%
-  \ifmeasuring@#1\else
-  \begingroup
-  \setbox\az@multibox\hbox{$\m@th\displaystyle{}#1$}%
+\def\az@multiboxed#1#2{%
+  \setbox\az@multibox\hbox{$\m@th\displaystyle{}#2$}%
   \az@mathlimit
-  \advance\az@mathwidth-\multlinegap
-  \ifdim\az@mathwidth>1pt
-    \ifdim\wd\az@multibox>\az@mathwidth
-      \@tempdima=\wd\az@multibox
-      \az@mathnote{\@tempdima}%
-      \setbox\az@multibox\hbox{\az@mathresize{\az@mathwidth}{!}{\box\az@multibox}}%
-    \fi
+  \advance\az@mathwidth-#1%
+  \az@mathfitwidth\az@multibox}
+\def\az@multifield#1{\ifmeasuring@#1\else
+  \begingroup\az@multiboxed{\multlinegap}{#1}\box\az@multibox\endgroup\fi}
+% AMS shoves add glue for the gap or the number. Measure just that
+% empty space. The first and last rows also have an outer margin.
+% Keep the author's shove in the alignment, outside the scaled box.
+\def\az@multishove#1#2{\begingroup
+  \setbox\@tempboxa\hbox{$\m@th\displaystyle#1{}$}%
+  \@tempdimb=\wd\@tempboxa
+  \ifdefined\az@edgegap
+    \advance\@tempdimb by \ifdim\@tempdimb<\multlinegap\multlinegap\else\@tempdimb\fi
   \fi
-  \box\az@multibox
-  \endgroup
-  \fi}
+  \az@multiboxed{\@tempdimb}{#2}#1{\copy\az@multibox}\endgroup}
+\def\az@edge#1{\begingroup\let\az@edgegap\@empty\az@positioned{#1}\endgroup}
+\def\az@positioned#1{\ifmeasuring@#1\else
+  \begingroup
+  \let\az@left\shoveleft\let\az@right\shoveright
+  \def\shoveleft{\az@multishove\az@left}%
+  \def\shoveright{\az@multishove\az@right}%
+  #1\endgroup\fi}
+\def\az@shovesplit#1\\{%
+  \@ifnextchar\az@multiend{\az@mathrow{#1}\@ne\@gobble}{\az@mathrow{#1}\z@\az@multibreak}}
+\def\az@mathrow#1#2{%
+  \in@{\shoveleft}{#1}\ifin@\else\in@{\shoveright}{#1}\fi
+  \ifin@
+    \ifnum#2=\@ne\let\az@innerrow\relax\fi
+    \ifx\az@innerrow\@empty
+      \toks@\expandafter{\the\toks@\az@positioned{#1}}%
+    \else
+      \toks@\expandafter{\the\toks@\az@edge{#1}}%
+    \fi
+  \else\toks@\expandafter{\the\toks@\az@multifield{#1}}\fi
+  \let\az@innerrow\@empty}
+% mathtools supports optional displacements. Only use the plain
+% one-argument AMS commands with their standard positioning glue.
+\def\az@checkshove{%
+  \ifdefined\ifpatchable
+    \@ifpackageloaded{mathtools}{}{%
+      \ifpatchable{\shoveright}{\hfilneg}{%
+        \if@fleqn
+          \def\az@identity##1{##1}%
+          \ifx\shoveleft\az@identity\let\az@multisplit\az@shovesplit\fi
+        \else
+          \ifpatchable{\shoveleft}{\hfilneg}{\let\az@multisplit\az@shovesplit}{}%
+        \fi
+      }{}}
+  \fi
+  \ifx\az@multisplit\az@shovesplit\in@false\else\in@true\fi}
 \protected\def\az@multiend{}
 \def\az@multisplit#1\\{%
   \toks@\expandafter{\the\toks@\az@multifield{#1}}%
@@ -145,8 +192,10 @@ export const displayLayout = String.raw`\makeatletter
 \def\az@multiline#1{%
   \begingroup
   \in@{\begin}{#1}%
-  \ifin@\else\in@{\shoveleft}{#1}\fi
-  \ifin@\else\in@{\shoveright}{#1}\fi
+  \ifin@\else
+    \in@{\shoveleft}{#1}\ifin@\else\in@{\shoveright}{#1}\fi
+    \ifin@\az@checkshove\fi
+  \fi
   \ifin@\else\in@{\displaybreak}{#1}\fi
   \ifin@\else\in@{\cr}{#1}\fi
   \ifin@\else\in@{\intertext}{#1}\fi
@@ -165,7 +214,8 @@ export function measureDisplays(log: string, previous: ReadonlySet<number> = new
   for (const line of log.split(/\r?\n/)) {
     if (line.startsWith('AZEQ')) {
       id = Number(/^AZEQ:([1-9]\d{0,4})$/.exec(line)?.[1]) || undefined
-    } else if (id && /^Overfull \\hbox \([\d.]+pt too wide\) (?:detected at line|in alignment at lines?) \d+/.test(line)) {
+    } else if (id && (line === 'AZWRAPMATH' ||
+      /^Overfull \\hbox \([\d.]+pt too wide\) (?:detected at line|in alignment at lines?) \d+/.test(line))) {
       displays.add(id)
       if (displays.size >= 256) break
     }

@@ -1,4 +1,5 @@
 import katex from 'katex'
+import 'katex/contrib/mhchem'
 
 /** The CLI and the reader should agree on which formulas can be displayed. */
 export function renderFormula(tex: string, display = false) {

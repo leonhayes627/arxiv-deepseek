@@ -141,6 +141,20 @@ export const responsiveLayout = String.raw`\makeatletter
   \ifdefined\az@active\else\let\az@resize\resizebox\fi
   \edef\az@outerwidth{\the\linewidth}%
   \az@capture{#1}#2\az@finish\endgroup}
+% Only a skip that consumes the separator and at least half a line of
+% adjacent text needs correction. Keep the graphic and its scale intact.
+\newcommand{\ArxivZhFloatGap}[2]{%
+  \begingroup
+  \@tempdima=#1\relax
+  \@tempdimb=#2\relax
+  \ifdim\@tempdimb>\baselineskip
+    \ifdim\@tempdimb>\dimexpr\@tempdima+.5\baselineskip\relax
+      \@tempdimb=\dimexpr\@tempdima-2pt\relax
+      \ifdim\@tempdimb<\z@\@tempdimb=\z@\fi
+      \typeout{AZIMAGEGAP:\the\inputlineno}%
+    \fi
+  \fi
+  \edef\az@next{\endgroup\noexpand\vspace{-\the\@tempdimb}}\az@next}
 % Centering distributes unused space evenly. After fitting the image,
 % a negative skip may shift it across the gutter even though TeX sees a
 % perfectly valid paragraph. Limit the offset, never crop the artwork.
@@ -162,11 +176,31 @@ export const responsiveLayout = String.raw`\makeatletter
   \box\az@object
   \ifdim\@tempdimb>\z@\hspace*{-\@tempdimb}\fi
   \endgroup}
-\newcommand{\ArxivZhLongTable}[2]{%
-  \@tempdima=\dimexpr\linewidth-#1\linewidth-1pt\relax
-  \divide\@tempdima by #2\relax
-  \ifdim\@tempdima<\tabcolsep
-    \ifdim\@tempdima>1pt \tabcolsep=\@tempdima\fi
+% Reserve the actual padding and vertical rules before dividing the
+% available space. A longtable is never boxed, scaled or made unbreakable.
+\newdimen\ArxivZhLongLine
+\newdimen\ArxivZhLongText
+\newdimen\ArxivZhLongColumn
+\newcommand{\ArxivZhLongTable}[5]{%
+  \ArxivZhLongLine=\linewidth
+  \ArxivZhLongText=\textwidth
+  \ArxivZhLongColumn=\columnwidth
+  \@tempdima=\dimexpr\linewidth-#3\arrayrulewidth-.5pt\relax
+  \@tempdimb=\dimexpr#1\linewidth+#4\textwidth+#5\columnwidth\relax
+  \ifdim\dimexpr\@tempdimb+#2\tabcolsep\relax>\@tempdima
+    \dimen@=\dimexpr\@tempdima-\@tempdimb\relax
+    \divide\dimen@ by #2\relax
+    \ifdim\dimen@<3pt \dimen@=3pt\fi
+    \ifdim\dimen@<\tabcolsep \tabcolsep=\dimen@\fi
+    \advance\@tempdima-#2\tabcolsep
+    \ifdim\@tempdima>1pt
+      \ifdim\@tempdimb>\@tempdima
+        \Gscale@div\az@longscale\@tempdima\@tempdimb
+        \ArxivZhLongLine=\az@longscale\linewidth
+        \ArxivZhLongText=\az@longscale\textwidth
+        \ArxivZhLongColumn=\az@longscale\columnwidth
+      \fi
+    \fi
   \fi}
 \makeatother`
 

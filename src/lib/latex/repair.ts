@@ -2,6 +2,8 @@ import type { CompileResult, Segment } from '../types'
 
 /** Find individual failing translations by probing prefixes. Always retry the full suffix. */
 export async function repairTranslations(rows: Segment[], compile: (probeOnly: boolean) => Promise<CompileResult>) {
+  const unavailable = (result: CompileResult) =>
+    !result.ok && (result.errors[0]?.kind === 'font-map' || result.errors[0]?.kind === 'disk-full')
   const candidates = rows.filter(s => s.status === 'done' && s.zhPayload && s.zhLatex !== s.origLatex)
   const backups = new Map(candidates.map(s => [s, s.zhLatex]))
   const excluded = new Set<Segment>()
@@ -27,7 +29,9 @@ export async function repairTranslations(rows: Segment[], compile: (probeOnly: b
       while (bad - good > 1) {
         const mid = Math.floor((good + bad) / 2)
         select(active, mid)
-        if ((await compile(true)).ok) good = mid
+        const probe = await compile(true)
+        if (unavailable(probe)) return probe
+        if (probe.ok) good = mid
         else bad = mid
       }
       select(active, active.length)
@@ -35,6 +39,7 @@ export async function repairTranslations(rows: Segment[], compile: (probeOnly: b
       // has never been tested. A missing font may now be available.
       if (bad === active.length) {
         result = await compile(false)
+        if (unavailable(result)) return result
         if (result.ok) return finish(result)
       }
       const broken = active[bad - 1]
@@ -42,6 +47,7 @@ export async function repairTranslations(rows: Segment[], compile: (probeOnly: b
       broken.zhLatex = broken.origLatex
       if (excluded.size === candidates.length) break
       result = await compile(false)
+      if (unavailable(result)) return result
       if (result.ok) return finish(result)
     }
     return { ...result, ok: false, pdfPath: undefined }

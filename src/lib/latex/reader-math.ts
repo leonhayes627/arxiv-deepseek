@@ -1,6 +1,6 @@
 import { readBraceGroup, skipSpaces, visibleSource } from './lex'
 
-type Definition = { args: number; value: string; paired?: boolean; numericArray?: boolean }
+type Definition = { args: number; value: string; paired?: boolean; numericArray?: boolean; coordinate?: boolean }
 
 // These are only used in the text reader. They never change a translation,
 // a cached token or a LaTeX build. Treat source as data, never execute TeX.
@@ -80,6 +80,10 @@ function mathAliases(sources: Iterable<string>) {
       pattern.lastIndex = g.end
       let value = expression(text.slice(g.cs, g.ce))
       let args = Number(m[4] ?? (m[5]?.length ?? 0) / 2)
+      if (args === 1 && /^(?:timeform|TF)$/.test(name) && value === '\\@timeform\\' + name + '{#1}') {
+        defs.set(name, { args, value: '#1', coordinate: true })
+        continue
+      }
       const array = layerArray(value, args)
       if (array) {
         defs.set(name, { args, value: array, numericArray: true })
@@ -151,6 +155,23 @@ function mathAliases(sources: Iterable<string>) {
   return defs
 }
 
+// PASJ's explicit \@timeform wrapper prints hours or angles with raised
+// units. Keep all digits, signs and leading zeroes. Mixed units, prose and
+// arbitrary control sequences must stay available as literal source.
+function coordinateNotation(raw: string) {
+  const value = raw.trim()
+  if (value.length > 64 || !/^[+-]?(?:\d{1,10}(?:\.\d{1,10})?(?:[Dhmsd]|''?|"|°)){1,4}$/.test(value)) return
+  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)([Dhmsd]|''?|"|°)/g)]
+  const units = parts.map(m => m[2].replace('°', 'D').replace("''", '"')).join('')
+  if (!('dhms'.includes(units) || 'D\'"'.includes(units))) return
+  return value.slice(0, parts[0].index) + parts.map(([, digits], i) => {
+    const unit = units[i]
+    const symbol = unit === 'D' ? '\\circ' : unit === '"' ? '\\prime\\prime'
+      : unit === "'" ? '\\prime' : '\\mathrm{' + unit + '}'
+    return digits + '^{' + symbol + '}'
+  }).join('')
+}
+
 /** Strip layout directives that have no mathematical meaning in an HTML formula. */
 function forKatex(tex: string) {
   return tex
@@ -168,6 +189,8 @@ function forKatex(tex: string) {
     .replace(/\\pmb\s*\{\s*\$([^$\r\n]+)\$\s*\}/g, '\\boldsymbol{$1}')
     .replace(/\\hdots\b/g, '\\cdots')
     .replace(/\\vmathbb(?=\s*\{\s*1\s*\})/g, '\\mathbb')
+    .replace(/(?<!\\)\\text(super|sub)script\s*\{([A-Za-z0-9.+ -]{1,40})\}/g,
+      (_, mode, label) => (mode === 'super' ? '{}^' : '{}_') + '{\\text{' + label + '}}')
     .replace(/\\textsc\b/g, '\\text')
     .replace(/\\(?:mathbbm|mathds)\b/g, '\\mathbb')
     .replace(/\\(?:mbox|hbox)\b/g, '\\text')
@@ -215,10 +238,12 @@ export function mathNotation(sources: Iterable<string>) {
         }
         if (args.length !== def.args) continue
         if (def.numericArray && args.some(arg => !/^\s*\d{1,8}\s*$/.test(arg) || arg.length > 16)) continue
+        const body = def.coordinate ? coordinateNotation(args[0]) :
+          def.value.replace(/#([123])/g, (_, n) => args[Number(n) - 1])
+        if (body === undefined) continue
         remaining--
-        room -= def.value.length + 2
+        room -= (def.coordinate ? body.length : def.value.length) + 2
         if (room < 0) break
-        const body = def.value.replace(/#([123])/g, (_, n) => args[Number(n) - 1])
         result += input.slice(index, m.index)
         // \newcommand{\ol}{\overline} consumes the next atom. A group around
         // the accent alone would leave it with a missing argument.

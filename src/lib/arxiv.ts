@@ -1,7 +1,8 @@
 import { decodeTex } from './latex/source'
-import { extract } from 'tar'
+import { extract, list } from 'tar'
+import { createHash } from 'node:crypto'
 import { paperId, parseArxivId } from './paper-id'
-import { texExtension } from './latex/document'
+import { literalInput, sourceResolver, texExtension } from './latex/document'
 import { activeSource, collectFileInputs } from './latex/inputs'
 import { joinSplitMain, splitMainInput } from './latex/split-main'
 export { parseArxivId } from './paper-id'
@@ -124,7 +125,8 @@ async function importPdf(buffer: Buffer, destDir: string) {
   if (buffer.length < 64 || !buffer.subarray(-65536).includes('%%EOF')) throw new UnusableSource('原始 PDF 不完整，未开始翻译。')
   const { createPdfSource } = await import('./pdf-source')
   const stats = await createPdfSource(buffer, destDir)
-  await fs.writeFile(path.join(destDir, 'pdf-source.json'), JSON.stringify(stats), { flag: 'wx' })
+  const pdfSha256 = createHash('sha256').update(buffer).digest('hex')
+  await fs.writeFile(path.join(destDir, 'pdf-source.json'), JSON.stringify({ ...stats, pdfSha256 }), { flag: 'wx' })
   return { kind: 'pdf' as const }
 }
 
@@ -329,6 +331,72 @@ export async function downloadSource(
   return stage(pdf)
 }
 
+// arXiv can hold both plot.pdf and Plot.pdf. A case-insensitive file
+// system silently replaces the former, so the PDF can pass all geometry
+// checks while showing the wrong figure or repeating a whole chapter.
+// Check the archive before writing. Hash only potential collisions so
+// redundant copies of an identical resource need no PDF fallback.
+async function checkArchiveNames(raw: Buffer, dest: string) {
+  const paths = new Map<string, string>()
+  const aliases = new Set<string>()
+  const normalized = (s: string) => process.platform === 'darwin' ? s.normalize('NFC') : s
+  const key = (s: string) => normalized(path.posix.normalize(s)).toUpperCase()
+  let count = 0
+  await list({
+    input: raw, strict: true,
+    onEntry(entry) {
+      if (++count > 15_000) throw new Error('源码包内文件过多。')
+      const name = entry.path
+      if (!['File', 'OldFile', 'Directory'].includes(entry.type)) return
+      checkArchivePath(name)
+      if (entry.type === 'Directory') return
+      const k = key(name)
+      const previous = paths.get(k)
+      const current = path.posix.normalize(name)
+      if (previous !== undefined && previous !== current) aliases.add(k)
+      paths.set(k, current)
+    },
+  })
+  if (!aliases.size) return
+
+  // Test this actual target volume (also supports case-sensitive NTFS).
+  // Never use a source-controlled name for the probe.
+  const probe = await fs.mkdtemp(path.join(dest, '.arxiv-case-'))
+  try {
+    const other = path.join(dest, path.basename(probe).replace('case', 'CASE'))
+    try { await fs.stat(other) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+  } finally {
+    await fs.rmdir(probe)
+  }
+
+  const digests = new Map<string, string>()
+  await list({
+    input: raw, strict: true,
+    async onEntry(entry) {
+      if (entry.type !== 'File' && entry.type !== 'OldFile') return
+      const k = key(entry.path)
+      if (!aliases.has(k)) return
+      const hash = createHash('sha256')
+      await entry.body.pipeTo(new WritableStream<Uint8Array>({ write(chunk) { hash.update(chunk) } }))
+      const value = hash.digest('hex')
+      if (digests.has(k) && digests.get(k) !== value) {
+        throw new MissingTexMain('源码中有内容不同的同名文件，当前磁盘不区分大小写，已停止解包以免覆盖。')
+      }
+      digests.set(k, value)
+    },
+  })
+}
+
+function checkArchivePath(name: string) {
+  if (/^[\\/]|[:\\\0]/.test(name) || name.split('/').includes('..')) {
+    throw new Error('源码包包含不安全的文件路径。')
+  }
+}
+
 export async function unpackSource(buf: Buffer, destDir: string) {
   const gzip = buf[0] === 0x1f && buf[1] === 0x8b
   const raw = gzip ? await gunzip(buf, { maxOutputLength: MAX_UNPACKED }) : buf
@@ -344,23 +412,32 @@ export async function unpackSource(buf: Buffer, destDir: string) {
     const markup = /^<(?:!doctype|html|head|body|\?xml|error(?:response)?|feed)\b/i
     const json = /^(?:\[\s*)?\{\s*"[^"\r\n]{1,80}"\s*:/
     const failure = /^(?:(?:HTTP\/\d(?:\.\d)?\s+)?[45]\d\d[\s:-]+)?(?:service (?:temporarily )?unavailable|bad gateway|gateway time-?out|internal server error|access denied|forbidden|not found|proxy error|upstream connect error)\b/i
-    if (!raw.length || markup.test(header) || json.test(header) || failure.test(header)) {
+    let first = header
+    if (raw.includes(0)) {
+      // A single file (including a gzip member) may have the same UTF-16
+      // encoding as a TeX file in a tarball. Keep the source bytes intact.
+      const bom = raw.length >= 4 && raw.length <= 8_000_000 && raw.length % 2 === 0 ? raw.readUInt16BE() : 0
+      const text = bom === 0xfeff || bom === 0xfffe ? decodeTex(raw) : ''
+      if (!text.startsWith('\ufeff') || text.includes('\0') || !/\\documentclass\b/.test(activeSource(text))) {
+        throw new UnusableSource('不支持的源码包格式。')
+      }
+      first = text.trimStart().slice(0, 512)
+    }
+    if (!raw.length || markup.test(first) || json.test(first) || failure.test(first)) {
       throw new UnusableSource('arXiv 没有返回有效的源码，请稍后重试。')
     }
-    if (raw.includes(0)) throw new UnusableSource('不支持的源码包格式。')
     await fs.writeFile(path.join(destDir, 'main.tex'), raw, { flag: 'wx' })
     return { kind: gzip ? 'gzip' as const : 'single-tex' as const }
   }
 
+  await checkArchiveNames(raw, destDir)
   let count = 0
   await extract({
     input: raw, cwd: destDir, strict: true, maxDepth: 32, preserveOwner: false,
     filter(name, entry) {
       if (++count > 15_000) throw new Error('源码包内文件过多。')
       if (!['File', 'OldFile', 'Directory'].includes(entry.type)) return false
-      if (/^[\\/]|[:\\\0]/.test(name) || name.split('/').includes('..')) {
-        throw new Error('源码包包含不安全的文件路径。')
-      }
+      checkArchivePath(name)
       return true
     },
   })
@@ -406,7 +483,8 @@ export async function findCachedMain(dir: string) {
 export async function findMainTex(dir: string): Promise<{ rel: string; docClass: string }> {
   const all = await listFiles(dir)
   const files = all.filter(shouldTranslateFile)
-  const knownFiles = new Set(files)
+  const knownFiles = new Map(files.map(rel => [rel, '']))
+  const resolve = sourceResolver(knownFiles)
   const { order, ignored } = await readSubmissionOrder(dir, all)
   const included = new Set<string>()
   const candidates: Array<{ rel: string; docClass: string; size: number; score: number }> = []
@@ -450,11 +528,12 @@ export async function findMainTex(dir: string): Promise<{ rel: string; docClass:
     if (hasAbstract) score += 15
     if (ignored.has(rel)) score -= 500
     const dependencies = new Set<string>()
-    for (const ref of collectFileInputs(source)) {
+    for (const event of collectFileInputs(source)) {
+      const ref = literalInput(source, event)
       if (ref.dynamic) continue
       const name = path.posix.join(ref.directory ?? '', ref.target)
-      const target = path.posix.join(path.posix.dirname(rel), texExtension.test(name) ? name : name + '.tex')
-      if (target !== rel && knownFiles.has(target)) {
+      const target = resolve(name, [path.posix.dirname(rel)])?.file
+      if (target && target !== rel) {
         included.add(target)
         dependencies.add(target)
       }

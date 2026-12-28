@@ -10,6 +10,7 @@ export interface SegmentRange {
 export function assembleWithMap(
   source: string,
   segments: Segment[],
+  highlight = false,
 ): { text: string; ranges: SegmentRange[] } {
   const usable = segments
     .filter((s) => (s.status === 'done' || s.status === 'fallback') && typeof s.zhLatex === 'string')
@@ -35,8 +36,12 @@ export function assembleWithMap(
       : (original.match(/^\s*/)?.[0] ?? '') + typesetEntry(s, s.zhLatex!.trim(), prefix) + (original.match(/\s*$/)?.[0] ?? '')
     // A literal closing bracket from Chinese prose must not terminate the
     // optional argument or turn the remaining text into a figure body.
-    const insert = s.optionalCaption && translated !== original && /[[\]]/.test(translated)
+    let insert = s.optionalCaption && translated !== original && /[[\]]/.test(translated)
       ? '{' + translated + '}' : normalizeInsert(out, translated)
+    if (highlight && translated !== original && s.tokens.some(t => t.raw === '\\hl{')) {
+      insert = insert.replace(/\\hl\{((?:[^{}\\%]|\\[&%_#$])+)\}/gu, (raw, text: string) =>
+        /\p{Script=Han}/u.test(text) ? '\\ArxivZhHighlight{' + text + '}' : raw)
+    }
     const segStartLine = line
     out += insert
     line += countNewlines(insert)

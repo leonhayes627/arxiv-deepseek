@@ -5,7 +5,9 @@ import { promisify } from 'node:util'
 import { compilerEnv, resolveBin } from './latex/compile'
 import { PageStream } from './latex/pdf-audit'
 import { joinCompounds, typesetCompounds } from './pdf-compounds'
+import { indexMark, joinOffsetOperators, joinStackedComparisons, joinUncertainties, joinVariableIndices, legacyMath, scriptDigits } from './pdf-source-scripts'
 import { briefExplanation } from './translation-selection'
+import { breakSpelling, printedWords, restoreWrappedWords } from './pdf-words'
 
 const maxPages = 500
 const maxParagraph = 1600
@@ -18,10 +20,12 @@ interface Line {
   bottom: number
   text: string
   textHeight?: number
+  noteMark?: string
+  smallNote?: boolean
   columns?: [Line, Line]
-  raised?: { sign: string; right: number; digits: Line }
+  raised?: { sign: string; right: number; digits: Line; unit?: string }
 }
-interface Page { width: number; height: number; blocks: Line[][] }
+interface Page { width: number; height: number; blocks: Line[][]; legacy?: boolean }
 interface Paragraph extends Line { heading: boolean }
 
 // Poppler emits a fixed XHTML vocabulary. Decode only text in its word
@@ -35,7 +39,7 @@ function plainWord(text: string) {
     .replace(/[ﬀ-ﬆ]/g, ch => ligatures[ch.charCodeAt(0) - 0xfb00])
     .replace(/\uf0a0/g, ' ').replace(/ʼ/g, '’')
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, '')
-    .replace(/⟦/g, '〔').replace(/⟧/g, '〕').replace(/\s+/g, ' ').normalize('NFC').trim()
+    .replaceAll(indexMark, '\ufffd').replace(/⟦/g, '〔').replace(/⟧/g, '〕').replace(/\s+/g, ' ').normalize('NFC').trim()
 }
 
 function coordinate(attributes: string, key: string) {
@@ -58,45 +62,61 @@ function textHeight(line: Line) {
   return line.textHeight ?? line.bottom - line.y
 }
 
-const scriptUnit = /^(?:[kMG]?(?:pc|yr)|[kcmμn]?m|[kMGT]?Hz|[mμn]?s)$/
+const scriptUnit = /^(?:\d+(?:\.\d+)?)?(?:[kMG]?(?:pc|yr)|[kcmμn]?m|[kMGT]?Hz|[mμn]?s|mol|deg)$/
+const scriptVariable = /^[α-ωΑ-ΩA-Za-z]$/
 const scriptNumber = /^[+−-]?\d{1,3}(?:\.\d{1,2})?$/
-const powerOfTen = /(?:^|[×(\[∼–]\s*)10$/
+const powerOfTen = /(?:^[-−]?|[×·(\[∼–]\s*)10$/
 
 // Only attach short numeric indices with both a touching right edge and
 // vertical displacement. An ordinary "10 - 2" or a baseline "β 1" is not
 // sufficient evidence of a power or subscript.
-function numberScript(base: string, box: string, mark: Line) {
+function numberScript(base: string, box: string, mark: Line, before = '') {
   if (!scriptNumber.test(mark.text)) return ''
-  const variable = /^[α-ωΑ-Ω]$/.test(base)
+  const variable = scriptVariable.test(base)
   const ten = powerOfTen.test(base)
-  if (!ten && (mark.text.includes('.') || !variable && !scriptUnit.test(base))) return ''
+  if (!ten && !variable && (mark.text.includes('.') || !scriptUnit.test(base))) return ''
   const y = coordinate(box, 'yMin')
   const bottom = coordinate(box, 'yMax')
   const h = bottom - y
   const gap = mark.x - coordinate(box, 'xMax')
   const height = mark.bottom - mark.y
-  if (!(h > 0 && gap > -0.10 * h && gap < 0.16 * h && height > 0.45 * h && height < 1.03 * h)) return ''
+  if (!(h > 0 && gap > -0.10 * h && gap < 0.16 * h && height > 0.45 * h)) return ''
+  // The mathematical minus in some Computer Modern PDFs has an unusually
+  // deep box. Require a multiplication/comparison, raised top, exact join
+  // and script-sized advances, so ordinary subtraction is left alone.
+  if (height >= 1.03 * h) {
+    const advance = (mark.right - mark.x) / (mark.text.length + .5)
+    return ten && /^−\d{1,3}$/.test(mark.text) && /[×·=≈<>≤≥]$/.test(base === '10' ? before : base.slice(0, -2)) &&
+      Math.abs(gap) < h * .02 && height > h * 1.07 && height < h * 1.45 &&
+      mark.y < y - h * .12 && mark.y > y - h * .30 && mark.bottom < bottom + h * .15 &&
+      advance > h * .33 && advance < h * .45 ? scriptDigits(mark.text, false) : ''
+  }
   const small = height < 0.83 * h
-  const sub = small && variable && mark.y > y + h * 0.23 && mark.y < y + h * 0.70 && mark.bottom > bottom + h * 0.07
-  const sup = mark.y < y + h * (ten ? 0.08 : -0.06) && mark.bottom > y + h * 0.20 && mark.bottom < bottom - h * 0.27 &&
-    (small || /^[+−-]/.test(mark.text) && mark.y < y - h * 0.25)
+  const touching = Math.abs(gap) < h * .05
+  const sub = small && variable && mark.y > y + h * 0.23 && mark.y < y + h * 0.74 &&
+    (mark.bottom > bottom + h * 0.07 || touching && mark.y > y + h * .33 && mark.bottom > bottom - h * .06)
+  const squareOrCube = /^[23]$/.test(mark.text) && Math.abs(gap) < h * .02 &&
+    mark.y < y - h * .03 && mark.bottom < bottom - h * .25 && (small || base === 'deg')
+  const sup = mark.bottom > y + h * 0.20 && (squareOrCube ||
+    mark.y < y + h * (ten ? 0.08 : -0.06) && mark.bottom < bottom - h * .27 &&
+      (small || /^[+−-]/.test(mark.text) && mark.y < y - h * 0.25) ||
+    touching && small && mark.text !== '0' && mark.y < y + h * .11 && mark.bottom < bottom - h * .33)
   if (!sub && !sup) return ''
   // A narrow raised "0" in a legacy symbol font may actually be a prime.
   if (sup && mark.text === '0' && mark.right - mark.x < height * 0.40) return '\ufffd'
-  const digits = sub ? '₀₁₂₃₄₅₆₇₈₉₊₋' : '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻․'
-  return Array.from(mark.text, c => digits['0123456789+-.'.indexOf(c === '−' ? '-' : c)]).join('')
+  return scriptDigits(mark.text, sub)
 }
 
 function attachNumericScripts(lines: Line[], fields: RegExpMatchArray[], content: string[]) {
   for (let i = 1; i < content.length; i++) {
     if (!scriptNumber.test(content[i])) continue
     const base = content[i - 1]
-    if (!/^[α-ωΑ-Ω]$/.test(base) && !powerOfTen.test(base) && !scriptUnit.test(base)) continue
+    if (!scriptVariable.test(base) && !powerOfTen.test(base) && !scriptUnit.test(base)) continue
     const box = fields[i][1]
     const script = numberScript(base, fields[i - 1][1], {
       text: content[i], x: coordinate(box, 'xMin'), y: coordinate(box, 'yMin'),
       right: coordinate(box, 'xMax'), bottom: coordinate(box, 'yMax'),
-    })
+    }, content[i - 2])
     if (script) {
       content[i - 1] += script
       content[i] = ''
@@ -109,19 +129,25 @@ function attachNumericScripts(lines: Line[], fields: RegExpMatchArray[], content
   if (!lines.length || !lines.slice(-4).some(l => l.raised || scriptNumber.test(l.text))) return
   for (let i = 0; i < content.length; i++) {
     const base = content[i]
-    const ten = base === '10' && /[=<>≤≥×≈∼]$/.test(i ? content[i - 1] : lines.at(-1)?.text ?? '')
-    if (!ten && !(i && /^\d/.test(content[i - 1]) && scriptUnit.test(base))) continue
+    const ten = base === '10' && /[=<>≤≥×·≈∼]$/.test(i ? content[i - 1] : lines.at(-1)?.text ?? '')
+    const variable = scriptVariable.test(base)
+    const unit = i && /^\d/.test(content[i - 1]) && scriptUnit.test(base)
+    if (!ten && !unit && !variable) continue
     const candidates = lines.slice(-4).filter(l => {
       // Poppler can put the *top* of the comparison in the exponent's
       // line. Both sign halves must occupy exactly the same horizontal box.
-      if (l.raised) {
+      if (l.raised?.unit) {
+        if (!ten || i !== content.length - 1) return false
+      } else if (l.raised) {
         if (!ten || !i || !/^[∼=]$/.test(content[i - 1])) return false
         const lower = fields[i - 1][1]
         if (Math.abs(l.x - coordinate(lower, 'xMin')) > .25 ||
             Math.abs(l.raised.right - coordinate(lower, 'xMax')) > .25 || l.y >= coordinate(lower, 'yMin')) return false
       }
       const digits = l.raised?.digits ?? l
-      return (ten ? scriptNumber.test(digits.text) : /^[+−-]\d{1,3}$/.test(digits.text)) &&
+      return (ten ? scriptNumber.test(digits.text) : unit && /^[+−-]\d{1,3}$/.test(digits.text) ||
+        (variable || base === 'deg') && /^[23]$/.test(digits.text) &&
+          Math.abs(digits.x - coordinate(fields[i][1], 'xMax')) < .25) &&
         (!fields[i + 1] || digits.right <= coordinate(fields[i + 1][1], 'xMin') + .2) &&
         numberScript(base, fields[i][1], digits)
     })
@@ -129,10 +155,46 @@ function attachNumericScripts(lines: Line[], fields: RegExpMatchArray[], content
     const mark = candidates[0]
     const pos = lines.lastIndexOf(mark)
     if (lines.slice(pos + 1).some(l => l.x < mark.right && l.right > mark.x)) continue
-    if (mark.raised) content[i - 1] = mark.raised.sign + ' ' + content[i - 1]
+    if (mark.raised?.sign) content[i - 1] = mark.raised.sign + ' ' + content[i - 1]
     content[i] += numberScript(base, fields[i][1], mark.raised?.digits ?? mark)
+    if (mark.raised?.unit) content[i] += ' ' + mark.raised.unit
     lines.splice(pos, 1)
   }
+}
+
+// A narrow inset beside a paragraph need not share the midpoint of the
+// page. Require a caption label, repeated gutter and readable text on
+// both sides before pulling it out of the surrounding paragraph.
+function insetCaptions(lines: Line[], candidates: Map<Line, [Line, Line]>) {
+  const result: Line[][] = []
+  if (candidates.size < 2) return result
+  for (let i = 0; i < lines.length; i++) {
+    const first = candidates.get(lines[i])
+    if (!first) continue
+    const side = caption.test(first[0].text) ? 0 : 1
+    const body = 1 - side
+    const title = first[side]
+    const h = textHeight(title)
+    if (!caption.test(title.text) || caption.test(first[body].text) ||
+        title.right - title.x > (first[body].right - first[body].x) * .8 ||
+        (Math.abs(first[0].y - first[1].y) < h * .12 && !/^[^:]{1,20}:/.test(title.text))) continue
+    const run = [first]
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = candidates.get(lines[j])
+      if (!next || Math.abs(next[1].x - first[1].x) > h * .35 ||
+          Math.abs(next[0].x - first[0].x) > h * .5 || caption.test(next[side].text)) break
+      const dy = next[side].y - run.at(-1)![side].y
+      if (dy < h * .65 || dy > h * 1.8) break
+      run.push(next)
+    }
+    if (run.length < 2 || !prose(run.map(r => r[body].text).join(' '))) continue
+    const label = run.map(r => r[side].text).reduce((s, t) => joined(s, t))
+    if (!(prose(label) || briefExplanation(label))) continue
+    result.push(run.map(r => r[side]))
+    for (const pair of run) lines[i++] = pair[body]
+    i--
+  }
+  return result
 }
 
 // In tightly spaced two-column journals Poppler sometimes combines both
@@ -142,6 +204,9 @@ function columnBlocks(lines: Line[], width: number) {
   const starts = new Map<number, number>()
   let leftCount = 0
   for (const line of lines) {
+    // A left-column continuation can start close to the gutter.
+    // It may use an established edge, but must never define that edge.
+    if (line.columns && line.x >= width * .28) continue
     const right = line.columns?.[1] ?? line
     if (right.x > width * 0.46 && right.x < width * 0.58 && right.right > width * 0.73) {
       const x = Math.round(right.x)
@@ -160,7 +225,8 @@ function columnBlocks(lines: Line[], width: number) {
     left = []; right = []
   }
   for (const line of lines) {
-    if (line.columns && Math.abs(line.columns[1].x - edge) < width * 0.04) {
+    const tolerance = line.x < width * .28 ? width * .04 : 1
+    if (line.columns && Math.abs(line.columns[1].x - edge) < tolerance) {
       left.push(line.columns[0])
       right.push(line.columns[1])
     } else if (line.x >= edge - width * 0.012) right.push(line)
@@ -312,6 +378,34 @@ function landscape(page: Page) {
   return page.width > page.height * 1.15
 }
 
+function wordBox(field: RegExpMatchArray) {
+  return { x: coordinate(field[1], 'xMin'), y: coordinate(field[1], 'yMin'),
+    right: coordinate(field[1], 'xMax'), bottom: coordinate(field[1], 'yMax') }
+}
+
+function* wordRows(block: string, width: number, height: number) {
+  for (const line of block.matchAll(/<line\b([^>]*)>([\s\S]*?)<\/line>/g)) {
+    const { x, y, right, bottom } = wordBox(line)
+    if (!(x < right && y < bottom) || x < -1 || right > width + 1 || y < -1 || bottom > height + 1) continue
+    if (bottom - y > height / 10) continue // e.g. the rotated arXiv identifier
+    const fields = [...line[2].matchAll(/<word\b([^>]*)>([^<]*)<\/word>/g)]
+    const content = fields.map(m => plainWord(m[2]))
+    // A standalone control glyph can be an operator between measurements
+    // or the symbol before a name in a caption. Mark the unknown glyph.
+    const label = caption.test(content.slice(0, 4).join(' '))
+    for (const [i, word] of fields.entries()) {
+      if (content[i] || !/^[\x01-\x08\x0b\x0c\x0e-\x1f]$/.test(word[2])) continue
+      const before = content[i - 1] ?? '', after = content[i + 1] ?? ''
+      if (/\d$/.test(before) && (!fields[i + 1] || /^\d/.test(after)) ||
+          label && /,$/.test(before) && /^[A-Z][a-z]{1,5},$/.test(after)) {
+        const glyph = wordBox(word)
+        if (glyph.right - glyph.x > (glyph.bottom - glyph.y) * .2) content[i] = '\ufffd'
+      }
+    }
+    yield { x, y, right, bottom, fields, content }
+  }
+}
+
 async function extract(file: string) {
   const binary = resolveBin('pdftotext')
   if (!binary) throw new Error('没有找到 pdftotext。请安装包含此工具的 Poppler 或 MiKTeX。')
@@ -341,22 +435,29 @@ async function extract(file: string) {
     return { width, height, blocks: [] }
   })
   const orientation = await orientPages(file, pages)
+  let legacy = false
   for (const [index, page] of raw.entries()) {
     const { width, height, blocks } = pages[index]
     for (const block of page[2].matchAll(/<block\b[^>]*>([\s\S]*?)<\/block>/g)) {
       const lines: Line[] = []
-      for (const line of block[1].matchAll(/<line\b([^>]*)>([\s\S]*?)<\/line>/g)) {
-        const [x, y, right, bottom] = ['xMin', 'yMin', 'xMax', 'yMax'].map(key => coordinate(line[1], key))
-        if (!(x < right && y < bottom) || x < -1 || right > width + 1 || y < -1 || bottom > height + 1) continue
-        if (bottom - y > height / 10) continue // e.g. the rotated arXiv identifier
-        const fields = [...line[2].matchAll(/<word\b([^>]*)>([^<]*)<\/word>/g)]
-        const content = fields.map(m => plainWord(m[2]))
-        joinCompounds(content, i => {
-          const box = fields[i][1]
-          return { x: coordinate(box, 'xMin'), right: coordinate(box, 'xMax'),
-            y: coordinate(box, 'yMin'), bottom: coordinate(box, 'yMax') }
-        })
+      const insets = />(?:fig(?:ure)?\.?|table)<\//i.test(block[1]) ? new Map<Line, [Line, Line]>() : undefined
+      const words = wordRows(block[1], width, height)
+      const stacked = block[1].includes('>∼<')
+      const operators = />[PJ]<\//.test(block[1])
+      const errors = />[+þ]\d/.test(block[1]) && />[−-]\d/.test(block[1])
+      const rows = block[1].length < 500_000 && (operators || errors || stacked) ? [...words] : words
+      if (Array.isArray(rows) && stacked) joinStackedComparisons(rows, wordBox)
+      if (Array.isArray(rows) && operators) joinOffsetOperators(rows, wordBox)
+      if (Array.isArray(rows) && errors && rows.some(row => {
+        const text = row.content.join(' ')
+        return connectsWords.test(text) && prose(text)
+      })) {
+        if (joinUncertainties(rows, wordBox)) legacy = true
+      }
+      for (const { x, y, right, bottom, fields, content } of rows) {
+        joinCompounds(content, i => wordBox(fields[i]))
         attachNumericScripts(lines, fields, content)
+        joinVariableIndices(content, i => wordBox(fields[i]))
         // Legacy TeX math fonts sometimes expose the overprinted negation
         // slash as a zero-width “6”. Never replace a normally spaced digit.
         for (let i = 1; i < content.length; i++) {
@@ -379,16 +480,31 @@ async function extract(file: string) {
         const text = lineText(content)
         if (!text || /^arXiv:\s*\S+\/?\d+/i.test(text)) continue
         const row: Line = { x, y, right, bottom, text }
-        if (content.length === 2 && /^[<>]$/.test(content[0]) && scriptNumber.test(content[1])) {
-          const box = fields[1][1]
-          row.raised = { sign: content[0], right: coordinate(fields[0][1], 'xMax'),
-            digits: { text: content[1], x: coordinate(box, 'xMin'), y: coordinate(box, 'yMin'),
-              right: coordinate(box, 'xMax'), bottom: coordinate(box, 'yMax') } }
+        if (y > height * .70 && /^[1-9]\d{0,2}$/.test(content[0]) && /^[A-Z][a-z]/.test(content[1] ?? '') && prose(text)) {
+          const mark = wordBox(fields[0]), next = wordBox(fields[1])
+          const h = next.bottom - next.y
+          if (mark.bottom - mark.y < h * .85 && mark.y < next.y && mark.bottom < next.bottom - h * .2 &&
+              next.x >= mark.right && next.x - mark.right < h * .3) row.noteMark = scriptDigits(content[0], false)
         }
-        if (prose(text)) {
+        if (content.length === 2 && /^[<>]$/.test(content[0]) && scriptNumber.test(content[1])) {
+          row.raised = { sign: content[0], right: coordinate(fields[0][1], 'xMax'),
+            digits: { text: content[1], ...wordBox(fields[1]) } }
+        } else if (content.length === 2 && scriptNumber.test(content[0]) &&
+            /^[a-zA-Zμ]{1,4}(?:[=/][a-zA-Zμ]{1,3})?[.,;:]?$/.test(content[1])) {
+          // Poppler may group an exponent with the unit to its right and
+          // emit both before the line containing the power of ten.
+          const digit = wordBox(fields[0]), unit = wordBox(fields[1])
+          if (unit.x >= digit.right && unit.x - digit.right < unit.bottom - unit.y &&
+              digit.bottom < unit.bottom - (unit.bottom - unit.y) * .23) {
+            row.raised = { sign: '', right, digits: { text: content[0], ...digit }, unit: content[1] }
+          }
+        }
+        // An indexed symbol can make a short subsection's line box much
+        // taller than its number. Measure the surrounding words independently.
+        if (prose(text) || text.includes(indexMark)) {
           const heights: number[] = []
           for (let i = 0; i < content.length; i++) {
-            if (!/[A-Za-z]{2,}/.test(content[i])) continue
+            if (!/[A-Za-z]{2,}/.test(content[i]) || content[i].includes(indexMark)) continue
             const h = coordinate(fields[i][1], 'yMax') - coordinate(fields[i][1], 'yMin')
             if (h > 0 && h <= bottom - y + 0.01) heights.push(h)
           }
@@ -397,11 +513,24 @@ async function extract(file: string) {
             row.textHeight = heights[Math.floor(heights.length / 2)]
           }
         }
-        if (x < width * 0.28 && right > width * 0.73) {
+        const spansPage = x < width * .43 && right > width * .73
+        if (spansPage || insets && x < width * .33 && right > width * .67) {
+          let best = 0
           for (let i = 1; i < fields.length; i++) {
             const start = coordinate(fields[i][1], 'xMin')
-            if (start < width * 0.46 || start > width * 0.58) continue
+            if (start < width * (insets ? .24 : .46) || start > width * (insets ? .78 : .58)) continue
             const end = coordinate(fields[i - 1][1], 'xMax')
+            if (insets && start - end > Math.max(best, width * .012) &&
+                Math.min(end - x, right - start) > width * .10) {
+              const a = wordBox(fields[i - 1]), b = wordBox(fields[i])
+              const ah = a.bottom - a.y, bh = b.bottom - b.y
+              if (ah > 0 && bh > 0 && start - end > Math.min(ah, bh) * .8) {
+                insets.set(row, [{ x, right: end, y: a.y, bottom: a.bottom, text: lineText(content.slice(0, i)) },
+                  { x: start, right, y: b.y, bottom: b.bottom, text: lineText(content.slice(i)) }])
+                best = start - end
+              }
+            }
+            if (!spansPage || start < width * .46 || start > width * .58) continue
             if (!(start - end > width * 0.013 && end > width * 0.31)) continue
             row.columns = [{ ...row, right: end, text: lineText(content.slice(0, i)) },
               { ...row, x: start, text: lineText(content.slice(i)) }]
@@ -411,8 +540,12 @@ async function extract(file: string) {
         lines.push(row)
       }
       const retained = withoutLists(lines)
-      if (retained.length) blocks.push(...columnBlocks(retained, width))
+      const captions = insets ? insetCaptions(retained, insets) : []
+      if (retained.length) blocks.push(...columnBlocks(retained, width), ...captions)
     }
+  }
+  if (legacy && /ð[A-Za-zα-ωΑ-Ω0-9]{1,5}Þ/.test(xml)) {
+    for (const page of pages) page.legacy = true
   }
   return { pages, orientation }
 }
@@ -454,18 +587,99 @@ const connectsWords = /\b(?:we|our|the|this|these|that|and|for|from|with|which|i
 const measured = /[=≈]\s*\(?\d+(?:\.\d+)?\s*±\s*\d/
 const omittedExpression = '\ufffc'
 
-function continuesMeasurement(part: Line, next: Line, height: number, step: number) {
-  if (!/[=≈]$/.test(part.text) || !prose(part.text) || Math.abs(next.x - part.x) > 2.2 * height ||
+const scalar = /[+−-]?\d{1,8}(?:\.\d{1,7})?/.source
+const pair = '\\(' + scalar + ',' + scalar + '\\)'
+const list = new RegExp('^\\{(?:' + scalar + '(?:,' + scalar + '){1,24}|' + pair + '(?:,' + pair + '){1,16})\\}$')
+function numericSet(value: string) {
+  if (value.length > 180) return ''
+  const raw = value.replace(/ *([{}(),]) */g, '$1')
+  if (!list.test(raw)) return ''
+  // Allow a line break between members but keep each pair intact.
+  const body = raw.slice(1, -1).replaceAll('−', '-')
+  return '\\{' + body.replace(body.startsWith('(') ? /,(?=\()/g : /,/g, ',\\allowbreak{}') + '\\}'
+}
+
+const openRange = /\(\s*[A-Za-zℓ\x60]\s*=\s*\d{1,6}–$/
+const endRange = /^\d{1,6}\)\s*[,;.]/
+const pairRange = /\b(\d{1,5})\s*×\s*(\d{1,5})\s*\(\s*([A-Za-zℓ\x60])\s*=\s*(\d{1,6})–(\d{1,6})\)/g
+
+// Reported task scores may wrap just before the upper endpoint. Require
+// the open parenthesis in prose and at least two more complete named
+// ranges on the next line. A loose grid of numbers cannot trigger this.
+const taskName = '[A-Za-z][A-Za-z0-9_-]{2,70}'
+const score = scalar + '(?: of ' + scalar + ')?\\)'
+const scoredTask = taskName + ' \\(' + scalar + ' to ' + score
+const openScore = new RegExp('\\b' + taskName + ' \\(' + scalar + ' to$')
+const scoreRow = new RegExp('^' + score + '(?:, (?:and )?' + scoredTask + '){2,12}[,.]?$')
+
+// Some parameter lists wrap both the range and the label before it.
+// Keep such a run only in an existing prose paragraph on the same grid.
+function continuesRange(before: string, after: string) {
+  if (openRange.test(before) && endRange.test(after)) return true
+  if (before.endsWith(' to') && openScore.test(before) && scoreRow.test(after)) return true
+  if (!after.includes('×') && !/\d\s*×\s*\d{1,5}$/.test(before)) return false
+  if (!/\(\s*[A-Za-zℓ\x60]\s*=\s*\d{1,6}–\d{1,6}\)/.test(after)) return false
+  return /^\(\s*[A-Za-zℓ\x60]\s*=/.test(after) && /\d\s*×\s*\d{1,5}$/.test(before) ||
+    /:\s*\d{1,5}\s*×\s*\d{1,5}\s*\(/.test(after) && words(after).length >= 3 && /(?:[,;]|\b(?:and|or))$/i.test(before)
+}
+
+// A single value can be a separate line element in the middle of an
+// inline comparison. Verify the comparator and unit on the same baseline
+// before bypassing the usual table-cell filter for naked numbers.
+function inlineQuantity(before: Line | undefined, value: Line, after: Line | undefined) {
+  if (!before || !after || !/[<>=≤≥≳≲≈]$/.test(before.text) ||
+      !/^[+−-]?\d{1,7}(?:\.\d{1,7})?$/.test(value.text) ||
+      !/^(?:[kMGT]?eV|[kMGT]?Hz|[mkμ]?s|[nμmc]?m|[kMG]?pc|[mk]?g|[mk]?W|K|%)(?:[,:;.]?)(?:$|\s)/.test(after.text)) return false
+  const h = value.bottom - value.y
+  return h > 0 && value.x >= before.right && value.x - before.right < .7 * h &&
+    after.x >= value.right && after.x - value.right < .65 * h &&
+    Math.abs(value.bottom - before.bottom) < .24 * h && Math.abs(value.bottom - after.bottom) < .19 * h
+}
+
+function continuesMeasurement(part: Line, next: Line, height: number, step: number, following?: Line) {
+  const assignment = /[=≈±]$/.test(part.text)
+  if ((!assignment && !continuesRange(part.text, next.text)) || !prose(part.text) || Math.abs(next.x - part.x) > 2.2 * height ||
       next.y <= part.y || next.y - part.bottom > step || /[\p{Co}\ufffd]|[α-ωΑ-Ω]\s+\d/u.test(next.text)) return false
+  if (!assignment) return true
+  if (part.text.endsWith('±')) {
+    return /\d\s*\(stat\.?\)\s*±$/i.test(part.text) &&
+      /^\d+(?:\.\d+)?\s*\(sys[.,]?\s*\)\]?\s*[A-Za-z]+\b/i.test(next.text) && prose(next.text)
+  }
+  if (next.text.startsWith('{')) {
+    let text = next.text
+    if (!text.includes('}') && text.endsWith(',') && following && Math.abs(next.x - following.x) < height &&
+        following.y > next.y && following.y - next.bottom < step) text += ' ' + following.text
+    return !!numericSet(text.slice(0, text.indexOf('}') + 1))
+  }
+  if (/^\d+(?:\.\d+)?\s*±\s*\d+(?:\.\d+)?[A-Za-z]?\s+and\s+[A-Za-zα-ωΑ-Ω]\s*[∗*]?\s*=\s*\d/.test(next.text) &&
+      /⁺[⁰¹²³⁴⁵⁶⁷⁸⁹․]+₋[₀-₉․]+/.test(next.text)) return true
   // A wrapped parameter list or value with a unit can be nearly all
   // numbers. Require explicit syntax, not just a digit at the start.
   return /^[+−-]?(?:\d+(?:\.\d+)?|\.\d+)[,;]\s*[α-ωΑ-ΩA-Za-z][₀-₉]*\s*[=≈]\s*[+−-]?(?:\d|\.\d)/.test(next.text) ||
     /^[+−-]?\d+(?:\.\d+)?(?:\s*×\s*10[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?\s*(?:radians?|[kMG]?pc|[kcmμn]?m|[kMGT]?Hz|[mμn]?s)\b/.test(next.text)
 }
 
+// The bounding box of a display is often taller than the body type.
+// Avoid promoting stray numerators, alignment glyphs or detached error
+// bars to a title. They remain visible on the unmodified original page.
+function equationFragment(text: string) {
+  if (/^[\p{Co}\uFFFD]\s+\d{1,3}\s*%|^[⎛-⎭⎰-⎱]/u.test(text)) return true
+  if (!/[\ufdd0α-ωΑ-Ω−∗⊗]/u.test(text)) return false
+  const bare = text.replace(/\ufdd0[A-Za-z0-9:+-]{1,8}\ufdd0/g, '')
+  const terms = words(bare).filter(t => !/^(?:sinh?|cosh?|tanh?|log|exp|lim|prod|sum|frac|sqrt|sim|min|max|det|mod|and|or)$/.test(t))
+  if (!terms.length || terms.every(t => /^d[xyzt]$/.test(t)) && /[+−∗]/.test(bare)) return true
+  if (terms.length >= 2 || /^\d+(?:\.\d+)*\.?\s+[A-Z]/.test(bare)) return false
+  const operators = (bare.match(/[+−|∗⊗<>α-ωΑ-Ω]/gu) ?? []).length
+  return operators >= 3 && /[()\[\]]/.test(bare)
+}
+
 function dataLine(text: string, inParagraph = false) {
   const operators = (text.match(/[=∑∫∏√∂∇±×÷≈≤≥∞∈∝∥⊂⊃⊕≡∧∨→∗^|]/g) ?? []).length
-  const numbers = (text.match(/\d+(?:[.,]\d+)?/g) ?? []).length
+  // Attaching an index to a variable must not turn an expression or a
+  // row of pseudocode into prose by lowering its apparent number density.
+  // A verified range such as L_{1:T-1} is a single indexed variable.
+  const numericText = text.replace(/\ufdd0[0-9:]+[A-Za-z][+-]\d{1,2}\ufdd0/g, '₀')
+  const numbers = (numericText.match(/\d+(?:[.,]\d+)?|(?<![a-zA-Z])[a-zA-Z][⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]+/g) ?? []).length
   const terms = words(text)
   const numeric = operators >= 2 && terms.length < operators * 3 || numbers >= 3 && numbers >= terms.length
   // Quantitative prose often contains more numbers than words, e.g.
@@ -488,11 +702,13 @@ function dataLine(text: string, inParagraph = false) {
     /[\uE000-\uF8FF\uFFFD]{2,}/.test(text)
 }
 
-function joined(before: string, next: string) {
+function joined(before: string, next: string, spellings?: ReadonlySet<string>) {
   if (!before) return next
   if (before.endsWith('\u00ad')) return before.slice(0, -1) + next
-  if (identifierContinues(before, next)) return before + next
+  if (identifierContinues(before, next) || openRange.test(before) && endRange.test(next)) return before + next
   if (/[a-zA-Z]{2}[-‐]$/.test(before) && /^[a-z]/.test(next)) {
+    const term = spellings && breakSpelling(before, next, spellings)
+    if (term) return before.slice(0, -1) + (term.compound ? '-' : '') + next
     const compound = /\b(?:self|cross|real|well|non|high|low|fine|open|state|end|zero|few|large|small|long|short|one|two|three|part|full)-$/i
     const suffix = /^(?:[a-z]+-|(?:based|level|wise|related|free|driven|specific|trained|training|modal|scale|task|class|stage|view|label|resolution)\b)/
     return (compound.test(before) || suffix.test(next) ? before : before.slice(0, -1)) + next
@@ -517,27 +733,55 @@ const acknowledgments = /^(?:(?:[A-Z]|\d{1,2})(?:\.\d+)*\.?\s+)?acknowledg(?:e)?
 const contact = /@\s*(?:[a-z\d_-]+\.)+[a-z]{2,}\b|orcid\.org\/|e-?mail:|correspondence to:|authors?[’']?\s+addresses:|ACM Reference Format:/i
 const author = /[∗†‡¶]|,\s*\d{1,2}\b.{0,50},\s*\d{1,2}\b|\b(?:university|department of|institute (?:of|for)|laborator(?:ies|y)|school of|affiliations|collaboration)\b/i
 const abstract = /^a\s*bstract\b/i
-const imprint = /^(?:draft version|published (?:as|in)|journal of|printed |submitted |arxiv:|mon\. not\.|preprint|IEEE transactions|astronomy & astrophysics|the date of receipt)/i
+const imprint = /^(?:selected for (?:a |an )?viewpoint\b|\(received \d{1,2} [a-z]+ \d{4}\b.*(?:published|revised|accepted)\b|draft version|published (?:as|in)|journal of|printed |submitted |arxiv:|mon\. not\.|preprint|IEEE transactions|astronomy & astrophysics|the date of receipt)/i
 
-// Consider only a prominent line spanning the centre of page one. Do not
-// use the abstract as a title, or combine lines from separate text blocks.
+// A detached star is a footnote on some titles. Do not strip a symbol in
+// a name such as A* or use an author line to complete an unfinished title.
+function titleText(text: string) {
+  return text.replace(/([a-zA-Z]{4,})\s+[∗†‡¶]$/, '$1')
+}
+
+const unfinishedTitle = /(?:[-‐:]|\b(?:of|for|in|with|and|by|from|to|under|on|using|the|an?|(?:and|or) (?:one|two|three|\d+)))$/i
+
+// Most titles occupy one block. A few templates put each title line in a
+// separate block with wide leading. Require a prominent face, matching
+// geometry, a syntactic continuation and a real abstract below it.
 function titleLines(page: Page, height: number, abstractY: number) {
-  for (const block of page.blocks) {
+  const blocks = [...page.blocks].sort((a, b) => a[0].y - b[0].y)
+  for (const [index, block] of blocks.entries()) {
     const top = block[0]
-    const size = top.bottom - top.y
+    const size = textHeight(top)
     if (top.y >= Math.min(abstractY, page.height * 0.30) || top.x > page.width * 0.45 ||
         top.right < page.width * 0.55 || top.right - top.x < page.width * 0.30 ||
         size < height * (Number.isFinite(abstractY) ? 0.95 : 1.15) ||
         words(top.text).length < 3 || contact.test(top.text) || author.test(top.text) ||
         imprint.test(top.text) || /^(?:fig(?:ure)?\.?|table|we|this|our)\s/i.test(top.text)) continue
     const result = [top]
+    const centered = (line: Line) => Math.abs(line.x + line.right - top.x - top.right) <= size * 1.5
+    const metadata = (text: string) => contact.test(text) || author.test(text) || abstract.test(text) ||
+      imprint.test(text) || /^(?:we|this|our)\s/i.test(text)
     for (const line of block.slice(1, 4)) {
+      const text = titleText(line.text)
+      const starred = text !== line.text && unfinishedTitle.test(result.at(-1)!.text) && words(text).length >= 2
       if (line.y >= abstractY || line.y - result.at(-1)!.y > size * 2 ||
-          Math.abs(line.bottom - line.y - size) > size * 0.14 ||
-          (Math.abs(line.x - top.x) > size * 2 && Math.abs(line.x + line.right - page.width) > page.width * 0.15) ||
-          contact.test(line.text) || author.test(line.text) || abstract.test(line.text) ||
-          /^(?:we|this|our)\s/i.test(line.text)) break
+          Math.abs(textHeight(line) - size) > size * (starred ? 0.35 : 0.14) ||
+          (Math.abs(line.x - top.x) > size * 2 && !centered(line) &&
+           Math.abs(line.x + line.right - page.width) > page.width * 0.15) ||
+          metadata(starred ? text : line.text)) break
       result.push(line)
+    }
+    if (result.length === block.length && size >= height * 1.2 && Number.isFinite(abstractY)) {
+      for (const next of blocks.slice(index + 1, index + 5 - result.length)) {
+        const line = next[0], previous = result.at(-1)!
+        if (next.length !== 1 || !unfinishedTitle.test(previous.text) ||
+            line.y >= Math.min(abstractY, page.height * 0.38) ||
+            line.y - previous.y < size * 0.80 || line.y - previous.y > size * 2.4 ||
+            Math.abs(textHeight(line) - size) > size * 0.08 ||
+            (Math.abs(line.x - top.x) > size * 0.4 && !centered(line)) ||
+            metadata(line.text) || !words(line.text).length ||
+            /[,;@★]|(?:^|\s)[A-Z]\.|(?:\d[*,†‡])/u.test(line.text)) break
+        result.push(line)
+      }
     }
     return new Set(result)
   }
@@ -553,7 +797,130 @@ function diagramCommand(text: string) {
     /^(?:\{?\s*\[same layer\]\s*)?(?:\(?[a-z]\w{0,12}\)?\s*(?:\[[^\]]{1,128}\]\s*)?)?--\s*\[[^\]]{0,110}\b(?:fermion|photon|boson|gluon|scalar|edge label|momentum)\b/i.test(text)
 }
 
-function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
+// A centered display may be broken into numerator, equation number,
+// left-hand side and denominator, in that order. Do not report just the
+// denominator as the answer. Require a matching number and stacked boxes.
+function fragmentedFractions(block: Line[], h: number) {
+  const fragments = new Set<Line>()
+  for (const [i, tag] of block.entries()) {
+    if (!/^\(\d{1,3}[a-z]?\)$/.test(tag.text)) continue
+    const near = block.slice(Math.max(0, i - 5), i + 6)
+    const left = near.filter(l => /=$/.test(l.text) && l.text.length > 1 && !prose(l.text) &&
+      Math.abs(l.y - tag.y) < h * .4 && l.right < tag.x - h * 2)
+    if (left.length !== 1) continue
+    const lhs = left[0]
+    const values = near.filter(l => l.x > lhs.right - h * .15 && l.right < tag.x - h &&
+      Math.abs(l.y - lhs.y) < h * 1.4 && l !== lhs && !prose(l.text))
+    const top = values.filter(l => l.y < lhs.y - h * .2)
+    const bottom = values.filter(l => l.y > lhs.y + h * .2)
+    if (!top.length || bottom.length !== 1 || Math.abs(Math.min(...top.map(l => l.x)) - bottom[0].x) > h * .5 ||
+        Math.abs(Math.max(...top.map(l => l.right)) - bottom[0].right) > h * .5) continue
+    const display = near.filter(l => l === lhs || l === tag || values.includes(l))
+    if (near.indexOf(display.at(-1)!) - near.indexOf(display[0]) + 1 !== display.length) continue
+    for (const l of display) fragments.add(l)
+  }
+  return fragments
+}
+
+// Double-spaced submissions can encode a full paragraph as one PDF block
+// per baseline. Require a run of matching single-column lines. A line with
+// mostly capitalized names may be legitimate between two prose lines even
+// if it would look like a label when examined on its own.
+function manuscriptBlocks(page: Page, blocks: Line[][], body: number, front: number) {
+  const output: Line[][] = []
+  const regular = (l: Line) => l.y >= front && Math.abs(textHeight(l) - body) < body * .13 &&
+    !caption.test(l.text) && !contact.test(l.text) && !headingText.test(l.text) &&
+    !bibliography.test(l.text) && !dataLine(l.text) && !citationTail.test(l.text) &&
+    !/^(?:\[\d+\]|\d+\.\d+\s+[A-Z]|[\u2022*])/u.test(l.text) && words(l.text).length >= 3
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i], first = block[0]
+    if (block.length !== 1 || first.x > page.width * .28 || first.right - first.x < page.width * .58 ||
+        !regular(first) || !prose(first.text)) {
+      output.push(block)
+      continue
+    }
+    const run = [first]
+    for (let j = i + 1; j < blocks.length; j++) {
+      const next = blocks[j][0], prev = run.at(-1)!
+      const step = next.y - prev.y
+      if (blocks[j].length !== 1 || !regular(next) ||
+          step < body * 1.48 || step > body * 2.04 ||
+          next.x - prev.x > body * .45 || prev.x - next.x > body * (run.length === 1 ? 4 : .45) ||
+          first.right - prev.right > 2.7 * body || next.right > first.right + 2.7 * body ||
+          (run.length > 1 && Math.abs(first.y + run.length * (run[1].y - first.y) - next.y) > body * .45)) break
+      run.push(next)
+    }
+    if (run.length < 3 || run.filter(l => prose(l.text)).length < 2) output.push(block)
+    else {
+      output.push(run)
+      i += run.length - 1
+    }
+  }
+  return output
+}
+
+// A missing unit glyph can leave a wide gap before each separator. Poppler
+// may split the same caption line into a list, a conjunction and the rest
+// of the sentence. Recover only a consistent series, without guessing the
+// missing symbol or joining adjacent chart labels.
+function captionMeasurements(blocks: Line[][], start: number, h: number) {
+  const [first, last, tail] = blocks.slice(start, start + 3)
+  if (!tail || first.length !== 1 || last.length !== 1 || tail.length !== 1) return
+  const a = first[0], b = last[0], c = tail[0]
+  const unit = /^(?:of|at|with|for) \d+(?:\.\d+)?([A-Za-z]) , \d+(?:\.\d+)?\1$/.exec(a.text)?.[1]
+  if (!unit || /^(?:and|or) \d+(?:\.\d+)?([A-Za-z])$/.exec(b.text)?.[1] !== unit ||
+      !/^[a-z]/.test(c.text) || !prose(c.text) || dataLine(c.text) || contact.test(c.text)) return
+  const gap = b.x - a.right
+  if (gap < .65 * h || gap > 1.65 * h || Math.abs(c.x - b.right - gap) > h * .22 ||
+      [b, c].some(l => Math.abs(l.y - a.y) > h * .12 || Math.abs(textHeight(l) - h) > h * .12)) return
+  return { ...a, right: c.right, text: a.text.replace(' ,', '\ufffd,') + '\ufffd ' + b.text + '\ufffd ' + c.text }
+}
+
+// Compact captions and raised-marker notes can be separate blocks, too small to
+// qualify as body text. Follow only matching lines across the same column.
+// Stop at a short final line, chart, new caption or change of typography.
+function compactBlocks(page: Page, body: number, spellings: ReadonlySet<string>) {
+  const tableY = page.blocks.reduce((y, [l]) => /^table\b/i.test(l.text) && caption.test(l.text) ? Math.min(y, l.y) : y, Infinity)
+  const groups: Line[][] = []
+  const blocks = page.blocks
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i], first = block[0]
+    const height = textHeight(first)
+    const width = first.right - first.x
+    const previous = blocks[i - 1]
+    const mark = previous?.length === 1 ? previous[0] : undefined
+    const bottom = first.y > page.height * .70
+    const marker = mark && mark.right <= first.x && first.x - mark.right < height * .5 &&
+      mark.y < first.y && first.y - mark.y < height * .45 && textHeight(mark) < height * .85 ? mark.text : ''
+    const note = bottom && (first.noteMark || /^\d{1,3}$/.test(marker)) ||
+      /^[∗†‡]$/.test(marker) && tableY < first.y
+    if (block.length !== 1 || !(note || caption.test(first.text)) || !prose(first.text) ||
+        width < page.width * (note ? .23 : .42) || height < .52 * body || height >= .80 * body) {
+      groups.push(block)
+      continue
+    }
+    let text = first.text, prev = first
+    while (i + 1 < blocks.length && prev.right > first.right - 2.8 * height && text.length < 2400) {
+      const next = blocks[i + 1]
+      const series = !note && /^fig/i.test(first.text) && !/[.!?]$/.test(text)
+        ? captionMeasurements(blocks, i + 1, height) : undefined
+      const line = series ?? next[0]
+      if (next.length !== 1 || Math.abs(line.x - first.x) > height * (first.noteMark ? 1.3 : .45) ||
+          Math.abs(textHeight(line) - height) > height * .12 ||
+          line.y - prev.y < height * .95 || line.y - prev.y > height * 2.75 ||
+          line.right > first.right + height || caption.test(line.text) ||
+          !prose(line.text) || dataLine(line.text) || contact.test(line.text) ||
+          /^(\d+[.)]|[A-Z]\.)\s+[A-Z]/.test(line.text)) break
+      text = joined(text, line.text, spellings)
+      prev = line
+      i += series ? 3 : 1
+    }
+    groups.push(prev === first && !note ? block : [{ ...first, text, smallNote: !!note }])
+  }
+  return groups
+}
+
+function paragraphs(page: Page, repeated: Set<string>, first: boolean, spellings: ReadonlySet<string>) {
   const parts: Paragraph[] = []
   const all = page.blocks.flat()
   const diagrams = all.some(line => diagramCommand(line.text))
@@ -570,6 +937,13 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
   const boxHeight = boxes[Math.floor(boxes.length / 2)] ?? bodyHeight
   const abstractY = first ? Math.min(...all.filter(l => abstract.test(l.text)).map(l => l.y)) : Infinity
   const title = first ? titleLines(page, bodyHeight, abstractY) : new Set<Line>()
+  if (title.size) {
+    const lines = [...title]
+    const text = lines.map((l, i) => i ? titleText(l.text) : l.text).reduce((s, t) =>
+      /[A-Z]{3}-$/.test(s) && /^[A-Z]{2,}\b/.test(t) ? s.slice(0, -1) + t :
+        /-$/.test(s) && /^(?:and|or)\b/i.test(t) ? s + ' ' + t : joined(s, t, spellings))
+    parts.push({ ...lines[0], text, heading: true })
+  }
   // Font bounding boxes can be less than half the actual line spacing.
   // Use observed baselines to keep paragraphs intact in such templates.
   const steps = page.blocks.flatMap(block => block.slice(1).flatMap((line, i) => {
@@ -588,20 +962,19 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
   const sectionNumbers = all.filter(l => /^(?:\d+|[A-Z])(?:\.\d+)*\.?$/.test(l.text) &&
     (l.bottom - l.y > bodyHeight * 1.04 || /^[A-Z]$/.test(l.text) || alignedSubsections.has(l)) && l.y > page.height * 0.06)
   const detachedLabels = all.filter(l => l.text.match(caption)?.[0] === l.text)
-  for (const raw of page.blocks) {
+  const compact = compactBlocks(page, bodyHeight, spellings)
+  const frontEnd = first ? (Number.isFinite(abstractY) ? abstractY : page.height * .30) : 0
+  for (const raw of manuscriptBlocks(page, compact, bodyHeight, frontEnd)) {
     const block = withoutPseudocode(raw)
     if (!block.length) continue
-    const titlePart = block.filter(l => title.has(l))
-    if (titlePart.length) {
-      const text = titlePart.map(l => l.text).reduce((s, t) =>
-        /[A-Z]{3}-$/.test(s) && /^[A-Z]{2,}\b/.test(t) ? s.slice(0, -1) + t : joined(s, t))
-      parts.push({ ...titlePart[0], text, heading: true })
-    }
+    const fractions = fragmentedFractions(block, bodyHeight)
     const front = first && block[0].y < (Number.isFinite(abstractY) ? abstractY : page.height * 0.30)
     const byline = Number.isFinite(abstractY) && title.size && block.length <= 4 &&
       !/^(?:fig(?:ure)?\.?|table)\s/i.test(block[0].text) &&
       (!/[.!?]$/.test(block.at(-1)!.text) || !prose(block.map(l => l.text).join(' ')))
-    const metadata = front && (byline || block.some(l => author.test(l.text) || imprint.test(l.text)))
+    const affiliation = title.size > 0 && Number.isFinite(abstractY) &&
+      /^\d{1,2}\s+.*\b(?:institut|instituto|universit[äa]t|observatory|centre|center)\b.+[,;]/i.test(block[0].text)
+    const metadata = front && (byline || affiliation || block.some(l => author.test(l.text) || imprint.test(l.text)))
     const hasContact = block.some(l => contact.test(l.text))
     const hasAbstract = block.some(l => abstract.test(l.text))
     if (hasContact && !hasAbstract) continue
@@ -609,7 +982,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
     // the page identifies a footnote. Its first and last lines can be much
     // smaller than the body type on equation-heavy pages.
     const note = block[0]
-    const footnote = note.y > page.height * .70 && block.length >= 2 &&
+    const footnote = note.smallNote || note.y > page.height * .70 && block.length >= 2 &&
       block.filter(l => prose(l.text)).length >= 2 && all.some(n =>
         /^\d{1,3}$/.test(n.text) && n.right <= note.x && note.x - n.right < bodyHeight * .40 &&
         n.y < note.y && note.y - n.y < bodyHeight * .45 && textHeight(n) < textHeight(note) * .85)
@@ -634,9 +1007,10 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       // ACM appendices can use separate, small-cap A/B/C labels and titles.
       // Pair only tightly aligned blocks with the same text height.
       const uppercase = /^[A-Z][A-Z \d/-]{3,90}$/.test(t) && words(t).length >= 2
+      const indexedHeading = t.includes(indexMark) && part.textHeight && Math.abs(part.y - baseline) < size * .10
       const section = /^[A-Z]/.test(t) && sectionNumbers.find(l =>
         ((size > bodyHeight * 1.04 && l.bottom - l.y > bodyHeight * 1.04) ||
-          (alignedSubsections.has(l) && part!.bottom - part!.y < size * 1.25 &&
+          (alignedSubsections.has(l) && part!.bottom - part!.y < size * (indexedHeading ? 1.85 : 1.25) &&
             Math.abs(l.bottom - l.y - size) < size * 0.10 && !/[.!;:]$/.test(t) && /[a-zA-Z]{3}/.test(t)) ||
           (uppercase && /^[A-Z]$/.test(l.text) && Math.abs(l.bottom - l.y - size) < size * 0.15)) &&
         Math.abs(l.y - part!.y) < size * 0.3 && l.right <= part!.x && part!.x - l.right < size * 3)
@@ -645,7 +1019,8 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       const gridLabel = !section && size < bodyHeight * 1.05 && part.right - part.x < page.width * 0.20 &&
         /^(?:methods?|results?|\d+\s+[A-Z])/i.test(t) && all.filter(l =>
           (l.right <= part!.x || l.x >= part!.right) && Math.abs(l.y - part!.y) < size * 0.30).length >= 2
-      const formula = !section && !appendix.test(t) && /^(?:\[|min\s+max\b|max\s+min\b)|[=∑∫∇±≈≤≥∈∥⊕≡→]/.test(t)
+      const formula = !section && !appendix.test(t) &&
+        (/^(?:\[|min\s+max\b|max\s+min\b)|[=∑∫∇±≈≤≥∈∥⊕≡→]/.test(t) || t.length <= 220 && equationFragment(t))
       const heading = t.length <= 220 && !gridLabel && !formula && !/^abstract\W+.+/i.test(t) &&
         (headingText.test(t) || bibliography.test(t) || acknowledgments.test(t) ||
         (!!section && (uppercase || alignedSubsections.has(section))) ||
@@ -663,7 +1038,13 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       }
       part = undefined
     }
-    for (const line of block) {
+    for (const [lineIndex, line] of block.entries()) {
+      if (fractions.has(line)) {
+        if (part && !/[.!?]$/.test(part.text)) part.text += ' ' + omittedExpression
+        flush()
+        omittedMath = false
+        continue
+      }
       const address = first && /^(?:depts?\.?|departments?)\s+of\b.+,/i.test(line.text) &&
         all.some(n => /^\d{1,3}$/.test(n.text) && n.right <= line.x && line.x - n.right < bodyHeight &&
           Math.abs(n.y - line.y) < bodyHeight * 0.5 && n.bottom - n.y < (line.bottom - line.y) * 0.8)
@@ -684,11 +1065,15 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
         connectsWords.test(line.text) && prose(line.text) && line.right - line.x > page.width * 0.25 ? 0.63 : 0.70
       const expected = /[A-Za-z]{3,}/.test(line.text) ? bodyHeight : boxHeight
       const continuedWord = part && /[a-z]{2}[-‐]$/.test(part.text) && /^[a-z]{3}/.test(line.text) &&
-        prose(line.text) && line.y > baseline && line.y - baseline < lineStep * 1.5 &&
-        Math.abs(line.x - part.x) < bodyHeight * 2 && !/[\p{Co}\uFFFD]/u.test(line.text)
+        line.y > baseline && line.y - baseline < lineStep * 1.5 &&
+        Math.abs(line.x - part.x) < bodyHeight * 2 && !/[\p{Co}\uFFFD]/u.test(line.text) &&
+        (prose(line.text) || breakSpelling(part.text, line.text, spellings))
+      const attachedPower = part && /₋[₀-₉․]+$/.test(part.text) && /^[×·] 10[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}\s/.test(line.text) &&
+        Math.abs(line.y - baseline) < bodyHeight * .25
       if ((!hasAbstract && repeated.has(marginKey(page, line))) || height < expected * minHeight ||
-          (!continuedWord && !identifierContinues(part?.text ?? '', line.text) && (dataLine(line.text, measurements) || /^[\d .–-]+$/.test(line.text)) &&
-            !(part && continuesMeasurement(part, line, bodyHeight, lineStep)))) {
+          (!continuedWord && !attachedPower && !identifierContinues(part?.text ?? '', line.text) && (dataLine(line.text, measurements) || /^[\d .–-]+$/.test(line.text)) &&
+            !(part && (continuesMeasurement(part, line, bodyHeight, lineStep, block[lineIndex + 1]) ||
+              inlineQuantity(block[lineIndex - 1], line, block[lineIndex + 1]))))) {
         // A stacked fraction or display can be detached from the clause
         // it completes. Mark a gap only where the punctuation confirms it.
         const unfinished = part && /[=≈≤≥∈]$/.test(part.text)
@@ -699,6 +1084,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
       }
       if (part && (abstract.test(line.text) || /^abstract$/i.test(part.text) ||
           line.y - baseline > lineStep * 1.55 || line.y < part.y - bodyHeight ||
+          (openRange.test(part.text) && Math.abs(line.x - part.x) > 2.2 * bodyHeight) ||
           (line.x - part.x > bodyHeight && /[.!?]$/.test(part.text)))) flush()
       baseline = line.y
       if (!part) {
@@ -718,7 +1104,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
         if (part.x > line.right && /^=/.test(part.text) && !prose(part.text) && prose(line.text)) {
           part.text = omittedExpression
         }
-        part.text = joined(part.text, line.text)
+        part.text = joined(part.text, line.text, spellings)
         part.x = Math.min(part.x, line.x)
         part.right = Math.max(part.right, line.right)
         part.bottom = Math.max(part.bottom, line.bottom)
@@ -736,10 +1122,18 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean) {
     if (prev && !item.heading && caption.test(prev.text) && /[a-zA-Z\-‐]$/.test(prev.text) &&
         /^[a-z]/.test(item.text) && Math.abs(prev.x - item.x) < bodyHeight * .5 &&
         item.y > prev.y && item.y - prev.bottom > -bodyHeight * .25 && item.y - prev.bottom < bodyHeight * .85) {
-      prev.text = joined(prev.text, item.text)
+      prev.text = joined(prev.text, item.text, spellings)
       prev.bottom = item.bottom
       prev.right = Math.max(prev.right, item.right)
     } else ordered.push(item)
+  }
+  // The footnote after a dimension (M × M followed by a superscript)
+  // can have exactly the same font and offset as a mathematical power.
+  // Preserve its elevation separately if an actual footnote matches it.
+  const notes = new Set(all.flatMap(line => line.noteMark ? [line.noteMark] : []))
+  if (notes.size) for (const item of ordered) {
+    item.text = item.text.replace(/\b(([A-Za-z])\s*×\s*\2)([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})(?=\s*[.,;:!?](?:\s|$))/gu,
+      (raw, size, _atom, mark) => notes.has(mark) ? size + ' ' + mark : raw)
   }
   return ordered
 }
@@ -774,7 +1168,19 @@ function splitLong(text: string) {
     const first = text.slice(0, maxParagraph)
     const sentence = Math.max(first.lastIndexOf('. '), first.lastIndexOf('? '), first.lastIndexOf('! '))
     const space = first.lastIndexOf(' ')
-    const end = sentence > maxParagraph / 2 ? sentence + 1 : space > 0 ? space : maxParagraph
+    let end = sentence > maxParagraph / 2 ? sentence + 1 : space > 0 ? space : maxParagraph
+    const open = first.lastIndexOf('{', end)
+    if (open >= end - 180 && open > 0) {
+      const close = open + text.slice(open, open + 180).indexOf('}')
+      if (close >= end && numericSet(text.slice(open, close + 1))) {
+        // Keep the complete set and a few preceding words together.
+        const earlier = first.lastIndexOf(' ', open - 64)
+        end = earlier > end / 2 ? earlier : open
+      }
+    }
+    // Mathematical alphanumerics can span two UTF-16 units. Never create
+    // two invalid glyphs when a very long expression lacks whitespace.
+    if (/[\ud800-\udbff]/.test(text[end - 1]) && /[\udc00-\udfff]/.test(text[end])) end--
     result.push(text.slice(0, end))
     text = text.slice(end).trimStart()
   }
@@ -822,14 +1228,17 @@ const symbols: Record<string, string> = {
 }
 function escapeGlyph(ch: string): string {
   if (escapes[ch]) return escapes[ch]
+  if (ch === indexMark) return '\\nolinkurl{〔符号见原页〕}'
   if (ch === omittedExpression) return '\\nolinkurl{〔公式见原页〕}'
   if (ch === '−') return '\\(-\\)'
+  if (/^−\d+(?:\.\d+)?$/.test(ch)) return '\\(-' + ch.slice(1) + '\\)'
   if (ch === '°') return '\\({}^{\\circ}\\)'
-  const script = /^([α-ωΑ-Ω]|10)?([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+(?:․[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?|[₀-₉₊₋]+)$/u.exec(ch)
+  const script = /^([α-ωΑ-ΩA-Za-z]|10)?([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+(?:․[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?|[₀-₉₊₋]+(?:․[₀-₉]+)?)$/u.exec(ch)
   if (script) {
     const atom = script[1]
-    if (atom && atom !== '10' && !symbols[atom]) return escapeGlyph(atom) + escapeGlyph(script[2])
-    const base = atom === '10' ? '10' : atom ? '\\' + symbols[atom] : '{}'
+    const literal = atom && /^(?:10|[A-Za-z])$/.test(atom)
+    if (atom && !literal && !symbols[atom]) return escapeGlyph(atom) + escapeGlyph(script[2])
+    const base = literal ? atom : atom ? '\\' + symbols[atom] : '{}'
     const digit = script[2].normalize('NFKC').replaceAll('−', '-')
     return '\\(' + base + (/[₀-₉₊₋]/u.test(script[2]) ? '_' : '^') + '{' + digit + '}\\)'
   }
@@ -857,12 +1266,59 @@ function escapeGlyph(ch: string): string {
 }
 
 function latex(text: string) {
-  return typesetCompounds(text, escapeProse)
+  const plain = (s: string) => typesetCompounds(s, escapeProse)
+  if (!text.includes(indexMark)) return plain(text)
+  let out = '', cursor = 0
+  const indexed = /(uu|d[xyztr]|∑[A-Za-z]|[A-Za-zα-ωΑ-Ω∆∑⊙])\ufdd0([A-Za-z0-9:+-]{1,8}|[α-ω]|[a-z]=\d{1,2}\.\.\.[a-z])\ufdd0/gu
+  for (const match of text.matchAll(indexed)) {
+    const [, atom, index] = match
+    const base = /^[A-Za-z]+$/.test(atom) ? atom : atom === '⊙' ? '\\bigodot' :
+      atom.startsWith('∑') ? '\\sum ' + atom.slice(1) : symbols[atom] && '\\' + symbols[atom]
+    const sub = /^[α-ω]$/.test(index) ? symbols[index] && '\\' + symbols[index] :
+      index.replace('...', '\\ldots ')
+    if (!base || !sub) continue
+    out += plain(text.slice(cursor, match.index)) + '\\(' + base + '_{' + sub + '}\\)'
+    cursor = match.index + match[0].length
+  }
+  return out + plain(text.slice(cursor))
 }
 
 function escapeProse(text: string) {
+  if (text.includes('×') && text.includes('–')) {
+    let out = '', cursor = 0
+    for (const m of text.matchAll(pairRange)) {
+      const [, a, b, variable, low, high] = m
+      // The math-italic ell in older TeX files decodes to a grave accent.
+      const atom = /^[A-Za-z]$/.test(variable) ? variable : '\\ell'
+      out += escapeValues(text.slice(cursor, m.index)) +
+        '\\(' + a + '\\times ' + b + '\\;(' + atom + '=' + low + '\\text{--}' + high + ')\\)'
+      cursor = m.index + m[0].length
+    }
+    if (cursor) return out + escapeValues(text.slice(cursor))
+  }
+  return escapeValues(text)
+}
+
+function escapeValues(text: string) {
+  if (text.includes('⁺') && text.includes('₋') || text.includes('{')) {
+    const intervals = /(?<![\w.])(\d{1,7}(?:\.\d{1,7})?)(⁺[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,7}(?:․[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,7})?)(₋[₀-₉]{1,7}(?:․[₀-₉]{1,7})?)(?![₀-₉․])|\{[\d (),.+−-]{3,178}\}/gu
+    let out = '', cursor = 0
+    for (const match of text.matchAll(intervals)) {
+      const [, number, upper, lower] = match
+      const expression = number ? number + '^{' + upper.normalize('NFKC') + '}_{' +
+        lower.normalize('NFKC').replace('−', '-') + '}' : numericSet(match[0])
+      if (!expression) continue
+      out += escapeOrdinary(text.slice(cursor, match.index)) + '\\(' + expression + '\\)'
+      cursor = match.index + match[0].length
+    }
+    if (cursor) return out + escapeOrdinary(text.slice(cursor))
+  }
+  return escapeOrdinary(text)
+}
+
+function escapeOrdinary(text: string) {
   return text.split(/(\S{55,})/u).map((s, i) => (i % 2 ? s.match(/.{1,36}/gu)! : [s])
-    .map(chunk => chunk.replace(/(?:[α-ωΑ-Ω]|(?<![\w.])10)?(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}(?:․[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})?|[₊₋]?[₀-₉]{1,3})|[\\^~%$&_#{}]|[^\x00-\x7f]/gu, escapeGlyph))
+    .map(chunk => chunk.replace(/(?<=[=<>≤≥≈]\s?)−\d{1,12}(?:\.\d{1,12})?(?![\d⁰¹²³⁴⁵⁶⁷⁸⁹eE]|[.,]\d)|(?:[α-ωΑ-Ω]|(?<![\w.])(?:10|[A-Za-z]))?(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}(?:․[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})?|[₊₋]?[₀-₉]{1,3}(?:․[₀-₉]{1,2})?)|[\\^~%$&_#{}]|[^\x00-\x7f]/gu, escapeGlyph))
     .join('\\allowbreak{}')).join('')
     .replace(/\[\d{1,5}(?:\s*(?:,|;|[-–—]{1,2})\s*\d{1,5}){0,12}\]/g, ref => '\\nolinkurl{' + ref + '}')
 }
@@ -899,9 +1355,9 @@ function document(pages: Page[]) {
   const out = [pages.some(landscape) ? start.replace('\\begin{document}', widePages + '\n\\begin{document}') : start]
   let textPages = 0
   let references = false
-  for (const [index, page] of pages.entries()) {
-    const n = index + 1
-    const parts = paragraphs(page, repeated, index === 0)
+  const spellings = printedWords(pages.flatMap(p => p.blocks.flatMap(b => b.map(l => l.text))))
+  const sections = pages.map((page, index) => {
+    const parts = paragraphs(page, repeated, index === 0, spellings)
     // Journals can place plates after the bibliography. Keep a caption
     // and its continuation without enabling citations on subsequent pages.
     const plates = references && parts.some(p => caption.test(p.text)) &&
@@ -912,6 +1368,13 @@ function document(pages: Page[]) {
       return !references || plates || caption.test(p.text)
     })
     const hasBody = content.some(p => (!p.heading || caption.test(p.text)) && (prose(p.text) || briefExplanation(p.text)))
+    return hasBody ? content : []
+  })
+  restoreWrappedWords(sections, spellings, caption)
+  for (const [index, page] of pages.entries()) {
+    const n = index + 1
+    const content = sections[index]
+    const hasBody = content.length > 0
     const wide = landscape(page)
     const label = (kind: string, command = 'markright') =>
       `\\${command}{\\normalfont\\color{readerBlue}\\bfseries 原文第 ${n} 页\\quad ${kind}}`
@@ -923,8 +1386,9 @@ function document(pages: Page[]) {
       textPages++
       out.push('\\clearpage', label('正文译读'), '')
       for (const p of content) {
-        if (p.heading) out.push('\\subsection*{' + latex(p.text) + '}', '')
-        else for (const chunk of splitLong(p.text)) out.push(latex(chunk), '')
+        const text = page.legacy ? legacyMath(p.text) : p.text
+        if (p.heading) out.push('\\subsection*{' + latex(text) + '}', '')
+        else for (const chunk of splitLong(text)) out.push(latex(chunk), '')
       }
     }
     if (n < pages.length) out.push('\\clearpage')

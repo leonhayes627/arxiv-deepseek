@@ -1,10 +1,26 @@
 import path from 'node:path'
 import { argumentStart, readBraceGroup, visibleSource } from './lex'
-import { inactiveRanges, inputEvents, type FileExists, type InputDefinitions } from './inputs'
+import { inactiveRanges, inputEvents, readInput, type FileExists, type FileInput, type InputDefinitions } from './inputs'
 export { visibleSource } from './lex'
 import type { Segment } from '../types'
 
 export const texExtension = /\.(?:tex|ltx|latex)$/i
+
+// A source bundle may use main.pdf as a figure in main.tex. The final
+// driver can otherwise truncate that file while it is still reading it.
+// Also avoid creating a PDF that would shadow an extensionless graphic
+// on a later pass. Only the generated outputs get a different stem.
+export function alternateJobName(main: string, project: readonly string[]) {
+  const stem = path.posix.basename(main).replace(texExtension, '').toLowerCase()
+  const files = project.map(file => path.posix.basename(file).toLowerCase())
+  if (!files.some(file => /\.(?:pdf|png|jpe?g|eps|mps|ps)$/.test(file) &&
+      file.slice(0, file.lastIndexOf('.')) === stem)) return
+  const names = new Set(files.map(file => file.split('.')[0]))
+  for (let i = 1; ; i++) {
+    const name = 'arxivzh' + i
+    if (!names.has(name)) return name
+  }
+}
 
 export { mathNotation } from './reader-math'
 
@@ -41,25 +57,92 @@ function fixedToggles(sources: Map<string, string>, main: string) {
   return entries
 }
 
-// XeLaTeX runs with the main file's directory as its working directory.
-// Only an active import changes search priority for nested input commands.
-function resolveFile(sources: Map<string, string>, target: string, bases: string[]) {
-  if (!target || /^(?:\/|[A-Za-z]:)|[\\\0]/.test(target)) return
-  const name = texExtension.test(target) ? target : target + '.tex'
-  for (const base of bases) {
-    const rel = path.posix.join(base, name)
-    if (!rel.startsWith('../') && sources.has(rel)) return rel
+// Keep exact matches and TeX search order first. On Windows a differently
+// cased literal can still be opened by TeX. Never infer a path on Linux,
+// merge Unicode spellings or pick between two potential files.
+// One lazy filename index per synchronous, read-only pass. Never cache a
+// source map across calls: even a same-size revision can rename a chapter.
+export function sourceResolver(sources: ReadonlyMap<string, string>, legacyPaths = false) {
+  let folded: Map<string, string | null> | undefined
+  let indexedSize = 0
+  const key = (rel: string) => rel.replace(/[A-Z]/g, c => c.toLowerCase())
+  return (target: string, bases: string[]) => {
+    if (!target || /^(?:\/|[A-Za-z]:)|[\\\0]/.test(target)) return
+    const name = texExtension.test(target) ? target : target + '.tex'
+    const candidates = bases.map(base => path.posix.join(base, name)).filter(rel => !rel.startsWith('../'))
+    for (const rel of candidates) if (sources.has(rel)) return { file: rel, requested: rel }
+    if (legacyPaths || process.platform !== 'win32' || !candidates.length) return
+    if (!folded || indexedSize !== sources.size) {
+      folded = new Map()
+      indexedSize = sources.size
+      for (const rel of sources.keys()) {
+        const lower = key(rel)
+        folded.set(lower, folded.has(lower) ? null : rel)
+      }
+    }
+    let found: { file: string; requested: string } | undefined
+    for (const rel of candidates) {
+      const file = folded.get(key(rel))
+      if (file === null || (file && (!sources.has(file) || (found && file !== found.file)))) return null
+      if (file && !found) found = { file, requested: rel }
+    }
+    return found
   }
+}
+
+/** The event scanner masks comments to preserve source positions. Inside a
+ * filename TeX actually removes a commented line break and the indentation
+ * that follows. Re-read just a literal call with the same source bounds. */
+export function literalInput(source: string, ref: FileInput): FileInput {
+  if (ref.dynamic || (!ref.target.includes('\n') && !ref.directory?.includes('\n')) ||
+      !source.slice(ref.start, ref.end).includes('%')) return ref
+  if (ref.name === 'includeonly') {
+    const start = argumentStart(source, ref.start + '\\includeonly'.length)
+    if (source[start] !== '{' || source[ref.end - 1] !== '}') return ref
+    const target = source.slice(start + 1, ref.end - 1).replace(/%[^\n]*\n[ \t]*/g, '')
+    return /[\\#{}%]/.test(target) ? ref : { ...ref, target }
+  }
+  const raw = readInput(source, ref.start)
+  return raw && !raw.dynamic && raw.name === ref.name && raw.end === ref.end ? raw : ref
+}
+
+// The branch selector receives the masked filename, not its source span.
+// Build a mapping only for the uncommon multi-line paths. If two spellings
+// mask to the same value, neither is sufficient evidence to skip a branch.
+function continuedPaths(source: string) {
+  const aliases = new Map<string, string | null>()
+  const text = visibleSource(source)
+  for (const m of text.matchAll(/\\(?:Input)?IfFileExists(?![A-Za-z@])|\\[\s\S]/g)) {
+    if (m[0].length === 2) continue
+    const at = argumentStart(text, m.index! + m[0].length)
+    if (text[at] !== '{') continue
+    const masked = readInput('\\input' + text.slice(at, at + 4098), 0)
+    if (!masked?.target.includes('\n') || masked.dynamic) continue
+    const raw = readInput('\\input' + source.slice(at, at + 4098), 0)
+    if (!raw || raw.dynamic || raw.end !== masked.end) continue
+    const prior = aliases.get(masked.target)
+    aliases.set(masked.target, prior === undefined || prior === raw.target ? raw.target : null)
+  }
+  return aliases
 }
 
 /** Absence of a class, graphic or style cannot be inferred from the map of
  * source files. Leave both branches intact for types outside that map. */
-export function inputExists(sources: Map<string, string>, main: string, file: string): FileExists {
+export function inputExists(sources: Map<string, string>, main: string, file: string,
+  resolve = sourceResolver(sources), legacyPaths = false): FileExists {
   const bases = [path.posix.dirname(main), path.posix.dirname(file)]
+  let aliases: ReturnType<typeof continuedPaths> | undefined
   const exists: FileExists = target => {
+    if (!legacyPaths && target.includes('\n')) {
+      const original = (aliases ??= continuedPaths(sources.get(file) ?? '')).get(target)
+      if (original === null) return
+      if (original !== undefined) target = original
+    }
     if (!target || /^(?:\/|[A-Za-z]:)|[\\#{}\0]/.test(target)) return
     if (!texExtension.test(target) && path.posix.extname(target)) return
-    if (resolveFile(sources, target, bases)) return true
+    const present = resolve(target, bases)
+    if (present === null) return
+    if (present) return true
     if (texExtension.test(target) && !path.posix.join(bases[0], target).startsWith('../')) return false
   }
   if (sources.get(file)?.includes('\\iftoggle')) exists.toggles = fixedToggles(sources, main)
@@ -68,6 +151,7 @@ export function inputExists(sources: Map<string, string>, main: string, file: st
 
 export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(
   main: string, sources: Map<string, string>, rows: T[],
+  { legacyPaths = false }: { legacyPaths?: boolean } = {},
 ): T[] {
   const grouped = new Map<string, T[]>()
   for (const row of rows) {
@@ -79,6 +163,7 @@ export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(
   const excluded = new Set<string>()
   const definitions: InputDefinitions = new Map()
   const root = path.posix.dirname(main)
+  const resolve = sourceResolver(sources, legacyPaths)
   let only: Set<string> | undefined
   let dynamicInputs = false
 
@@ -86,7 +171,7 @@ export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(
     if (visited.has(file)) return
     visited.add(file)
     const source = sources.get(file) ?? ''
-    const exists = inputExists(sources, main, file)
+    const exists = inputExists(sources, main, file, resolve, legacyPaths)
     const hidden = inactiveRanges(source, exists)
     const parts = [...(grouped.get(file) ?? [])].sort((a, b) => a.start - b.start)
     let cursor = 0, range = 0
@@ -102,7 +187,7 @@ export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(
     for (;;) {
       const event = events.next()
       if (event.done) { appendBefore(event.value); break }
-      const ref = event.value
+      const ref = legacyPaths ? event.value : literalInput(source, event.value)
       if (ref.name === 'includeonly') {
         only = ref.dynamic ? undefined : new Set(ref.target.split(',').map(s => path.posix.normalize(s.trim()).replace(texExtension, '')))
         continue
@@ -115,10 +200,13 @@ export function documentOrder<T extends Pick<Segment, 'file' | 'start'>>(
       const dir = ref.directory === undefined ? undefined :
         path.posix.join(ref.name.startsWith('sub') ? imported ?? root : root, ref.directory)
       const bases = dir ? [dir] : [imported ?? root, root, path.posix.dirname(file)]
-      const target = resolveFile(sources, ref.target, bases)
-      if (!target || visited.has(target)) continue
+      const resolved = resolve(ref.target, bases)
+      if (!resolved || visited.has(resolved.file)) continue
+      const target = resolved.file
+      // TeX compares \includeonly against the name in \include, before
+      // Windows resolves a possibly differently cased path on disk.
       if (only && /^(?:include|subfileinclude|(?:sub)?includefrom)$/.test(ref.name) &&
-          !only.has(path.posix.relative(root, target).replace(texExtension, ''))) {
+          !only.has(path.posix.relative(root, resolved.requested).replace(texExtension, ''))) {
         excluded.add(target)
         continue
       }

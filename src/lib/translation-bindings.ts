@@ -11,18 +11,23 @@ function attach(links: Links, key: string, value: string) {
   links.set(key, links.has(key) ? '' : value)
 }
 
-function swapped(original: Links, translated: Links) {
+// A closed permutation of three (or more) owners can change every assignment
+// without swapping any two directly. Compare only matched, unambiguous keys.
+export function permutedValues(original: Links, translated: Links) {
   const changes = new Set<string>()
+  const balance = new Map<string, number>()
   for (const [key, before] of original) {
     const after = translated.get(key)
     if (!before || !after || before === after) continue
     // Both sides must use the same category and unit. In particular, the
     // apparently exchanged 100 cm and 1 m may be legitimate conversions.
-    if (before.slice(0, before.indexOf(':')) !== after.slice(0, after.indexOf(':'))) continue
+    if (before.includes(':') && before.slice(0, before.indexOf(':')) !== after.slice(0, after.indexOf(':'))) continue
     if (changes.has(after + '\0' + before)) return true
     changes.add(before + '\0' + after)
+    balance.set(before, (balance.get(before) ?? 0) + 1)
+    balance.set(after, (balance.get(after) ?? 0) - 1)
   }
-  return false
+  return changes.size > 2 && [...balance.values()].every(n => n === 0)
 }
 
 const numeric = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/
@@ -52,7 +57,7 @@ function anchor(prefix: string, code: Links, tokens: ProtectedToken[]) {
   const amount = measurement.exec(before)
   if (amount) return quantity(amount[1], amount[2])
   const name = before.match(/(?<![\w./+-])[A-Za-z][A-Za-z0-9]*(?:[-._][A-Za-z0-9]+)*$/)?.[0]
-  if (name && /\d/.test(name)) return 'model:' + name.toLowerCase()
+  if (name && /\d|[a-z][A-Z]/.test(name)) return 'model:' + name.toLowerCase()
 }
 
 function bindings(text: string, tokens: ProtectedToken[]) {
@@ -101,7 +106,7 @@ export function bindingProblem(source: string, value: string, tokens: ProtectedT
       return '引用所紧跟的代码标识符发生变化，请核对引用和代码的对应关系'
     }
   }
-  if (swapped(from.references, to.references)) return '两处引用对应的对象发生对调，请保留引用与原对象的对应关系'
-  if (swapped(from.formulas, to.formulas)) return '公式或变量对应的数值发生对调，请核对各自的赋值'
+  if (permutedValues(from.references, to.references)) return '引用对应的对象发生对调，请保留引用与原对象的对应关系'
+  if (permutedValues(from.formulas, to.formulas)) return '公式或变量对应的数值发生对调，请核对各自的赋值'
   return null
 }

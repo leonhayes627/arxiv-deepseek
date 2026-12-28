@@ -1,4 +1,4 @@
-import { decodeTex } from './latex/source'
+import { decodeTex, missingChapter } from './latex/source'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import fs from 'node:fs/promises'
@@ -16,21 +16,24 @@ import { graphicResolver } from './latex/graphics'
 import { localFonts } from './latex/local-fonts'
 import { canOmitNiceMatrix, niceMatrixVersionError, omitNiceMatrixDeclaration } from './latex/optional-package'
 import { usesAmsMath } from './latex/layout-source'
-import { injectChinese, localizeStyle, sanitizePreamble } from './latex/preamble'
+import { injectChinese, localizeStyle, sanitizePreamble, withChineseHighlight } from './latex/preamble'
 import { repairTranslations } from './latex/repair'
 import { prepareSegments } from './latex/segments'
 import { codeLabel, strayCodeText } from './latex/identifiers'
-import { sameSource, matchLocalScan } from './latex/cache-match'
+import { sameSource, matchLocalScan, repairCachedCalls } from './latex/cache-match'
 import { fillLayoutSample, markLayoutSample } from './latex/sample'
 import { documentOrder } from './latex/document'
 import { joinSplitMain } from './latex/split-main'
 import { validateDocument } from './latex/validate'
 import { translateOne, translateSegments } from './translate'
-import { correctedRows, editInfo, matchDraft } from './corrections'
+import { checkedDraft, correctedRows, editInfo } from './corrections'
 import { checkKey, deepSeekCompletion, TranslationError } from './deepseek'
-import { isRunning, STAGE_LABEL } from './labels'
+import { isRunning } from './labels'
+import { readableRecord, validRecord, type SavedState } from './paper-state'
 import { getSettings, getDeepSeekKey, parseSettings } from './settings'
-import { acquireWriter, writingElsewhere } from './library-writer'
+import { acquirePdfWriter, acquireWriter, writingElsewhere } from './library-writer'
+import { openSentenceProgress } from './sentence-progress'
+import { progressWriter, recoveredRows, readyToConsolidate, segmentDigest, type RecentTranslations } from './translation-progress'
 import { paperId, parseRecordId, recordId } from './paper-id'
 import { copyDir, copyFileAtomic, ensureDir, listFiles, readJson, renameWithRetry, rmrf, writeJson } from './fsx'
 import {
@@ -42,7 +45,7 @@ import {
   srcDir as srcDirOf,
   statePath,
 } from './paths'
-import { SCAN_REVISION, type PaperState, type RetryPlan, type Segment } from './types'
+import { PATH_SCAN_REVISION, SCAN_REVISION, type PaperState, type RetryPlan, type Segment } from './types'
 
 // ---------------------------------------------------------------------------
 // 状态存储与订阅
@@ -51,12 +54,10 @@ import { SCAN_REVISION, type PaperState, type RetryPlan, type Segment } from './
 type Listener = (state: PaperState) => void
 type ResumeCheck = { rows: number; digest: string; fill?: number; interrupted: boolean }
 type ReviewPlan = { digest: string; sources?: string; changes: Segment[] }
-// Each reset checkpoint links to its predecessor using only an opaque local
-// identifier. Ordinary recompile and review backups retain the old format.
-type SavedState = PaperState & { resetBackup?: string; restoringTarget?: true }
+type DiskState = SavedState & { pendingScan?: string; recentTranslations?: RecentTranslations; publishingFrom?: string }
 type Job = {
   state: SavedState; controller: AbortController; resume?: ResumeCheck; review?: ReviewPlan
-  keyDigest?: string; glossary?: string; checkPdfDuplicate: boolean
+  keyDigest?: string; glossary?: string; checkPdfDuplicate: boolean; requiredSources: string[]
   release?: () => Promise<void>
   finishing?: boolean; finished?: Promise<void>; terminal?: PaperState
 }
@@ -66,6 +67,7 @@ type TaskQueue = {
   submitting: Promise<unknown>
   submittingId?: string
   restoringId?: string
+  publication?: { id: string; revision: string }
   reads?: Set<{ id: string; stale: boolean }>
 }
 
@@ -107,11 +109,11 @@ function nextRevision(previous: string, floor = previous) {
   return new Date(Math.max(Date.now(), Date.parse(previous) + 1, Date.parse(floor) + 1)).toISOString()
 }
 
-async function saveState(state: PaperState, floor?: string) {
+async function saveState(state: PaperState, floor?: string, recentTranslations?: RecentTranslations) {
   state.updatedAt = nextRevision(state.updatedAt, floor)
   const job = !isRunning(state.stage) ? queue.jobs.get(state.id) : undefined
   if (job) job.finishing = true
-  await writeJson(statePath(state.id), state)
+  await writeJson(statePath(state.id), recentTranslations ? { ...state, recentTranslations } : state)
   // A completion event is also permission to immediately resume, edit, or
   // restore. Don't send it while we're still retiring the previous files.
   if (job) job.terminal = state
@@ -119,8 +121,32 @@ async function saveState(state: PaperState, floor?: string) {
 }
 
 // 进程退出后内存队列已丢失。只有用户主动恢复时才继续产生模型费用。
-async function liveState(record: SavedState & { pendingScan?: string }): Promise<PaperState> {
-  const { pendingScan, ...state } = record
+async function liveState(record: DiskState, recheck = true): Promise<PaperState> {
+  const { pendingScan } = record
+  const state = readableRecord(record)
+  // A queued edit/reset or the durable recovery marker of a restore can
+  // still roll back. Never let a viewer pin the uncommitted timestamp:
+  // after rollback that viewer would reject the real, earlier revision.
+  const prior = record.publishingFrom
+  if (typeof prior === 'string' && Date.parse(prior) < Date.parse(state.updatedAt) &&
+      (state.stage === 'queued' || state.error?.code === 'RESTORE_INTERRUPTED')) {
+    const local = queue.publication?.id === state.id && queue.publication.revision === state.updatedAt
+    const job = queue.jobs.get(state.id)
+    if (local || (!job && await writingElsewhere(state.id).catch(() => true))) {
+      return { ...state, updatedAt: prior, stage: 'paused', error: {
+        code: 'ACTIVE_ELSEWHERE', message: '正在保存这篇论文的本地文件，完成后会自动刷新。',
+      } }
+    }
+    // A delayed read may have opened the marker before the rollback and
+    // resumed only after the writer released its lock. A genuine process
+    // interruption, in contrast, leaves the same recovery marker on disk.
+    if (recheck && job?.state.updatedAt !== state.updatedAt) {
+      const current = await readJson<DiskState | undefined>(statePath(state.id), undefined, true)
+      if (current?.id === state.id && validRecord(current) && current.updatedAt !== state.updatedAt) {
+        return liveState(current, false)
+      }
+    }
+  }
   if (!isRunning(state.stage) || queue.jobs.has(state.id)) return state
   if (await writingElsewhere(state.id).catch(() => true)) {
     return { ...state, stage: 'paused', error: { code: 'ACTIVE_ELSEWHERE',
@@ -148,40 +174,44 @@ export async function getState(id: string): Promise<PaperState | null> {
   return liveState(state)
 }
 
-// A parseable JSON file is not necessarily a paper record. Reject mismatched
-// versions before taking a snapshot, restoring, editing or scheduling a job.
-function validRecord(s: SavedState | null): s is SavedState {
-  if (!s || typeof s.id !== 'string' || !s.meta) return false
-  const record = parseRecordId(s.id)
-  const strings = (v: unknown) => Array.isArray(v) && v.every(x => typeof x === 'string')
-  const count = (n: number) => Number.isSafeInteger(n) && n >= 0
-  return !!record && s.meta.id === record.id && s.meta.version === record.version &&
-    record.preview === !!s.preview && record.preservePages === !!s.preservePages &&
-    (s.preview === undefined || typeof s.preview === 'boolean') &&
-    (s.preservePages === undefined || typeof s.preservePages === 'boolean') &&
-    (s.restoringTarget === undefined || (s.restoringTarget === true && s.previousAvailable === true &&
-      s.stage === 'failed' && s.error?.code === 'RESTORE_INTERRUPTED')) &&
-    (s.resetBackup === undefined || (s.previousAvailable === true &&
-      typeof s.resetBackup === 'string' && /^[a-f0-9]{32}$/.test(s.resetBackup))) &&
-    typeof s.stage === 'string' && Object.hasOwn(STAGE_LABEL, s.stage) && strings(s.warnings) &&
-    typeof s.createdAt === 'string' && typeof s.updatedAt === 'string' && s.updatedAt.length <= 64 &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(s.updatedAt) &&
-    Number.isFinite(Date.parse(s.updatedAt)) &&
-    count(s.segmentTotal) && count(s.segmentDone) && count(s.compileRounds) &&
-    (s.meta.authors === undefined || strings(s.meta.authors)) &&
-    [s.meta.title, s.meta.titleZh, s.meta.abstract, s.meta.abstractZh, s.translation?.model]
-      .every(v => v === undefined || typeof v === 'string')
+// A first launch may have no library directory. A disconnected drive or
+// unreadable record must not look like an empty history of paid work.
+export async function listPaperHistory(): Promise<{
+  papers: PaperState[]; unreadable?: number; missing?: true; unavailable?: true
+}> {
+  let entries
+  try {
+    entries = await fs.readdir(CACHE_ROOT, { withFileTypes: true })
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { papers: [], missing: true }
+      : { papers: [], unavailable: true }
+  }
+  let unreadable = 0
+  const states = await Promise.all(entries.filter(e => e.isDirectory() && /^[a-f0-9]{12}$/.test(e.name))
+    .map(async e => {
+      try {
+        const dir = path.join(CACHE_ROOT, e.name)
+        const record = await readJson<DiskState | undefined>(path.join(dir, 'state.json'), undefined, true)
+        if (record === undefined) {
+          // Empty working directories and a downloaded source alone do
+          // not establish a saved translation. Published rows or a backup do.
+          const names = await fs.readdir(dir).catch(error => {
+            if (error.code === 'ENOENT') return []
+            throw error
+          })
+          if (!names.some(name => /^(?:segments\.json|paper\.pdf|previous(?:-segments)?\.json|previous\.pdf|reset-[a-f0-9]{32}(?:-segments)?\.(?:json|pdf))$/.test(name))) return null
+        } else if (validRecord(record) && paperKey(record.id) === e.name) return await liveState(record)
+      } catch { /* Do not expose paths, raw records or filesystem errors. */ }
+      unreadable++
+      return null
+    }))
+  const papers = states.filter((s): s is PaperState => !!s)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+  return unreadable ? { papers, unreadable } : { papers }
 }
 
 export async function listPapers(): Promise<PaperState[]> {
-  const entries = await fs.readdir(CACHE_ROOT, { withFileTypes: true }).catch(() => [])
-  const states = await Promise.all(entries.filter(e => e.isDirectory() && /^[a-f0-9]{12}$/.test(e.name))
-    .map(async e => {
-      const record = await readJson<PaperState | null>(path.join(CACHE_ROOT, e.name, 'state.json'), null)
-      return validRecord(record) && paperKey(record.id) === e.name ? liveState(record) : null
-    }))
-  return states.filter((s): s is PaperState => !!s)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  return (await listPaperHistory()).papers
 }
 
 const segmentKinds = new Set<Segment['kind']>(['para', 'heading', 'abstract', 'caption', 'item', 'footnote', 'title', 'cell', 'link', 'keywords'])
@@ -197,6 +227,7 @@ function validSegments(rows: Segment[] | null): rows is Segment[] {
         !Number.isSafeInteger(row.start) || row.start < 0 || !Number.isSafeInteger(row.end) || row.end <= row.start ||
         !Number.isSafeInteger(row.line) || row.line < 1 || !segmentKinds.has(row.kind) ||
         !Number.isSafeInteger(row.attempts) || row.attempts < 0 ||
+        (row.localLabel !== undefined && row.localLabel !== true) ||
         !['pending', 'done', 'fallback', 'failed'].includes(row.status) ||
         [row.origLatex, row.zhPayload, row.zhLatex, row.zhText, row.enText, row.error]
           .some(s => s !== undefined && typeof s !== 'string') ||
@@ -211,10 +242,35 @@ function validSegments(rows: Segment[] | null): rows is Segment[] {
   return true
 }
 
-async function readSavedSegments(id: string): Promise<Segment[]> {
+async function readSavedSegments(id: string, saved?: DiskState): Promise<Segment[]> {
+  const record = saved ?? await readJson<DiskState | undefined>(statePath(id), undefined, true)
+  if (record?.error?.code === 'RESTORE_INTERRUPTED') throw new Error('正在恢复译本，请刷新后重试。')
   const rows = await readJson<Segment[]>(segmentsPath(id), [], true)
   if (!validSegments(rows)) throw new Error('本地 segments.json 中的段落记录损坏或重复，已保留文件并停止操作，避免重复计费。')
+  const progress = record?.recentTranslations
+  if (record && progress !== undefined) {
+    if (record.id !== id || record.segmentTotal !== rows.length || record.preview || record.compileOnly ||
+        !['translating', 'paused', 'failed'].includes(record.stage) || !progress || !validSegments(progress.rows)) {
+      throw new Error('翻译断点不完整，已停止操作并保留已保存的段落。')
+    }
+    return recoveredRows(id, rows, progress)
+  }
   return rows
+}
+
+// Only the writer may consolidate a former process's checkpoint. Finish
+// before replacing the state with "queued" or saving a restore snapshot.
+async function recoverInterruptedProgress(id: string) {
+  const record = await readJson<DiskState | undefined>(statePath(id), undefined, true)
+  if (!record || record.recentTranslations === undefined) return
+  const rows = await readSavedSegments(id, record)
+  const { recentTranslations, ...clean } = record
+  const ready = readyToConsolidate(id, recentTranslations, rows)
+  if (ready.next !== recentTranslations.next) {
+    await writeJson(statePath(id), { ...clean, recentTranslations: ready })
+  }
+  await writeJson(segmentsPath(id), rows)
+  await writeJson(statePath(id), clean)
 }
 
 // A restore can replace a file and then roll it back under the same timestamp.
@@ -228,10 +284,25 @@ export async function duringPaperRead<T>(id: string, read: (stale: () => boolean
   finally { readers.delete(guard) }
 }
 
+// An external restore can roll back to the very same updatedAt. Its
+// rollback copy has a different file ID, even with identical JSON bytes.
+async function stateIdentity(id: string) {
+  try {
+    const file = await fs.stat(statePath(id), { bigint: true })
+    return [file.dev, file.ino, file.birthtimeNs].join(':')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return ''
+  }
+}
+
 export function getSegments(id: string) {
   return duringPaperRead(id, async stale => {
+    const before = queue.jobs.has(id) ? undefined : await stateIdentity(id)
     const rows = await readSavedSegments(id)
-    if (stale()) throw new Error('正在恢复译本，请刷新后重试。')
+    if (stale() || (before !== undefined && before !== await stateIdentity(id))) {
+      throw new Error('译本正在更新，请刷新后重试。')
+    }
     return rows
   })
 }
@@ -256,7 +327,7 @@ function submit<T>(id: string, fn: () => Promise<T>) {
       if (prior?.finishing) await prior.finished
       return await fn()
     }
-    finally { delete queue.submittingId }
+    finally { delete queue.publication; delete queue.submittingId }
   }
   const next = queue.submitting.then(run, run)
   queue.submitting = next.catch(() => {})
@@ -273,6 +344,7 @@ async function modify<T>(state: PaperState, run: () => Promise<T>) {
     const changed = state.stage === 'queued' ? !!current :
       current?.updatedAt !== state.updatedAt || current.stage !== state.stage
     if (changed) throw new Error('论文状态已更新，请刷新后再操作。')
+    if (current?.stage === 'paused' || current?.stage === 'failed') await recoverInterruptedProgress(state.id)
     return await run()
   } finally {
     const job = queue.jobs.get(state.id)
@@ -298,7 +370,7 @@ export async function enqueue(input: string, preview = false, preservePages = fa
     if (existing) {
       if (!preview && existing.error?.code === 'PDF_ALREADY_TRANSLATED' && !existing.segmentDone) {
         const own = await getSegments(id).catch(() => null)
-        if (own && !own.some(hasTranslation)) {
+        if (own && !own.some(hasTranslation) && !await hasSavedSentences(existing, own)) {
           const other = await translatedPdf(otherId, path.join(srcDirOf(id), 'original.pdf'))
           if (other) return { id: other.id, state: other }
         }
@@ -318,7 +390,8 @@ export async function enqueue(input: string, preview = false, preservePages = fa
       })
       if ([segmentsPath, pdfPathOf, backupPath, backupSegmentsPath, backupPdfPath]
         .some(file => files.includes(path.basename(file(id)))) ||
-        files.some(file => /^reset-[a-f0-9]{32}(?:-segments)?\.(?:json|pdf)$/.test(file))) {
+        files.some(file => /^reset-[a-f0-9]{32}(?:-segments)?\.(?:json|pdf)$/.test(file) ||
+          /^sentences-[a-f0-9]{24}\.json$/.test(file))) {
         throw new Error('此论文已有缓存，但缺少任务记录。已保留原文件并停止提交，避免重复计费。')
       }
       // A formal job reuses its own source before a preview. If the preview
@@ -340,21 +413,20 @@ export async function enqueue(input: string, preview = false, preservePages = fa
 type RestoreUndo = { target?: string; replaced: string }
 type Snapshot = SavedState & { integrity?: { segments: string; pdf?: string }; restoreUndo?: RestoreUndo }
 
-function segmentDigest(id: string, rows: Segment[]) {
-  return createHash('sha256').update(id).update(JSON.stringify(rows)).digest('hex')
-}
-
 class InvalidPdf extends Error {}
 
-async function pdfDigest(file: string) {
+async function pdfDigest(file: string, original = false) {
   const hash = createHash('sha256')
   let first = true
+  let tail = Buffer.alloc(0)
   for await (const block of createReadStream(file)) {
     if (first && block.subarray(0, 5).toString() !== '%PDF-') throw new InvalidPdf('旧版 PDF 格式异常。')
     hash.update(block)
+    if (original) tail = block.length >= 65536 ? block.subarray(-65536) : Buffer.concat([tail, block]).subarray(-65536)
     first = false
   }
   if (first) throw new InvalidPdf('旧版 PDF 为空。')
+  if (original && !tail.includes('%%EOF')) throw new InvalidPdf('原始 PDF 不完整。')
   return hash.digest('hex')
 }
 
@@ -364,20 +436,17 @@ function hasTranslation(row: Segment) {
 
 // Only inspect the other mode. A missing or damaged sibling record must
 // neither block a valid task nor supply cached rows to its compilation.
-async function translatedPdf(id: string, original?: string) {
+async function translatedPdf(id: string, original?: string, digest?: string) {
   try {
     const state = await getState(id)
     if (!state?.pdfSource || state.preview) return
     const rows = await getSegments(id)
-    if (rows.length !== state.segmentTotal || !rows.some(hasTranslation)) return
-    const other = path.join(srcDirOf(id), 'original.pdf')
-    const info = await fs.lstat(other)
-    if (!info.isFile() || !info.size) return
+    if (rows.length !== state.segmentTotal || (!rows.some(hasTranslation) && !await hasSavedSentences(state, rows))) return
+    const info = await pdfSourceInfo(srcDirOf(id))
+    if (!info || info.stats.pages !== state.pdfSource.pages || info.stats.textPages !== state.pdfSource.textPages) return
     if (original) {
-      const current = await fs.lstat(original)
-      if (!current.isFile() || info.size !== current.size) return
-      const [left, right] = await Promise.all([pdfDigest(original), pdfDigest(other)])
-      if (left !== right) return
+      if (!digest && !(await fs.lstat(original)).isFile()) return
+      if ((digest ?? await pdfDigest(original, true)) !== info.digest) return
     }
     return state
   } catch {
@@ -410,7 +479,8 @@ async function readSnapshot({ id, resetBackup }: SavedState) {
       (saved.integrity && (!!saved.integrity.pdf !== !!saved.pdfPath || segmentDigest(id, rows) !== saved.integrity.segments))) {
     throw new Error('旧译本记录或段落不完整，已停止恢复并保留现有文件。')
   }
-  const { integrity, restoreUndo, ...previous } = saved
+  const { integrity, restoreUndo } = saved
+  const previous = readableRecord(saved)
   if (previous.pdfPath) {
     const digest = await pdfDigest(pdf).catch(() => null)
     if (!digest || (integrity && digest !== integrity.pdf)) {
@@ -505,7 +575,10 @@ async function restoreSnapshot(current: SavedState) {
   async function replace(file: string, publish: () => Promise<void>) {
     const copy = path.join(dir, path.basename(file))
     let existed = true
-    try {
+    // A separate copy of the small manifest also invalidates readers
+    // in another process if we have to undo the swap.
+    if (file === statePath(id)) await fs.copyFile(file, copy)
+    else try {
       await fs.link(file, copy)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') existed = false
@@ -533,7 +606,11 @@ async function restoreSnapshot(current: SavedState) {
         // Do not discard those translations when reopening the partial draft.
         return row.status === 'done' && row.attempts > 0 && !old?.zhPayload && (!old || sameSource(old, row, true))
       })
-      if (gained && (!restoreUndo || restoreUndo.replaced !== segmentDigest(id, active))) {
+      // Identical pending rows can point to different sets of paid replies.
+      // Restoring another edition must not strand the newer sentence file.
+      const otherEdition = (current.sentenceEpoch ?? current.createdAt) !== (previous.sentenceEpoch ?? previous.createdAt)
+      const partial = otherEdition && await hasSavedSentences(current, active).catch(() => true)
+      if ((gained || partial) && (!restoreUndo || restoreUndo.replaced !== segmentDigest(id, active))) {
         // Keep edits and newly translated content even for partial checkpoints.
         // Insert the undo step ahead of any older versions. Consuming that
         // step without further edits must not create a two-version cycle.
@@ -546,8 +623,10 @@ async function restoreSnapshot(current: SavedState) {
       // Even a restore with no new edits can be interrupted between two
       // renames. Publish the recovery pointer before either file changes.
       revision = nextRevision(revision)
+      queue.publication = { id, revision }
       await replace(statePath(id), () => writeJson(statePath(id), {
         ...current, resetBackup: undoKey ?? resetBackup, restoringTarget: !undoKey || undefined,
+        publishingFrom: current.updatedAt,
         stage: 'failed', compileOnly: true, segmentDone: 0, segmentTotal: 0,
         pdfPath: undefined, layout: undefined, updatedAt: revision,
         error: { code: 'RESTORE_INTERRUPTED', message: undoKey
@@ -586,14 +665,16 @@ export async function recompileCachedPaper(id: string) {
 }
 
 export async function paperAction(id: string, action: PaperAction, expectedUpdatedAt?: string, settingsRevision?: string) {
-  return submit(id, async () => {
+  // Pause signals the current worker only. Waiting for an unrelated export
+  // or snapshot could allow more paid requests, or target a later run.
+  if (action === 'pause') {
     const job = queue.jobs.get(id)
-    if (action === 'pause') {
-      if (job?.state.stage !== 'translating') throw new Error('任务已离开翻译阶段。')
-      job.controller.abort(new TranslationError('PAUSED', '翻译已暂停，已完成的段落会保留。'))
-      return job.state
-    }
-    if (job) throw new Error('这篇论文已在队列中。')
+    if (job?.state.stage !== 'translating' || job.finishing) throw new Error('任务已离开翻译阶段。')
+    job.controller.abort(new TranslationError('PAUSED', '翻译已暂停，已完成的段落会保留。'))
+    return job.state
+  }
+  return submit(id, async () => {
+    if (queue.jobs.has(id)) throw new Error('这篇论文已在队列中。')
     const state = await getState(id)
     if (!state || state.id !== id || !parseRecordId(id)) throw new Error('未找到该论文。')
     // Compare inside the serialized submission, before saving a snapshot,
@@ -620,6 +701,14 @@ async function readSources(dir: string) {
     sources.set(rel, decodeTex(await fs.readFile(path.join(dir, rel))))
   }
   return { files, sources }
+}
+
+// A valid main file alone cannot establish that the old manuscript is
+// still present. Check the source map, never open a path from cached rows.
+function requireChapters(files: string[], sources: ReadonlyMap<string, string>) {
+  if (files.some(file => missingChapter(sources.get(file)))) {
+    throw new Error('部分章节源码缺失或为空，操作已停止。可继续阅读和导出已保存的译文，请恢复同一版本的原始章节后重试。')
+  }
 }
 
 async function reviewData(id: string, updatedAt: unknown) {
@@ -655,12 +744,13 @@ export async function retryPlan(id: string, updatedAt: unknown): Promise<RetryPl
   const main = await findCachedMain(dir)
   if (!main) throw new Error('未找到论文源码，无法检查待补译段落。')
   const { sources } = await readSources(dir)
+  requireChapters([...new Set(rows.map(row => row.file))], sources)
   const byFile = prepareSegments(sources, rows, { ...state.meta }, main.rel)
   const scanned = documentOrder(main.rel, sources, [...byFile.values()].flat())
-  const delta = matchLocalScan(rows, scanned, sources)
+  const delta = matchLocalScan(rows, scanned, sources, false, legacyInput(state, main.rel))
   if (!delta) throw new Error('源码或已有译文发生变化，无法直接补译。请核对原稿后免费重新编译。')
   const old = new Map(rows.map(r => [r.file + ':' + r.start, r]))
-  let preserved = 0, localized = 0, remaining = 0
+  let preserved = repairCachedCalls(rows, scanned), localized = 0, remaining = 0
   for (const row of scanned) {
     const prior = old.get(row.file + ':' + row.start)
     if (row.status === 'pending') remaining++
@@ -682,7 +772,8 @@ export async function retryPlan(id: string, updatedAt: unknown): Promise<RetryPl
 export async function reviewPaper(id: string, updatedAt: unknown, edits: unknown, validateOnly: boolean | 'draft') {
   return submit(id, async () => {
     const { state, rows } = await reviewData(id, updatedAt)
-    const changes = correctedRows(rows, validateOnly === 'draft' ? matchDraft(rows, edits) : edits)
+    if (validateOnly === 'draft') return { checked: checkedDraft(rows, edits) }
+    const changes = correctedRows(rows, edits)
     if (validateOnly) return { checked: changes.map(r => ({ id: r.id, zh: r.zhText })) }
     const review = { digest: segmentDigest(id, rows), changes }
     return { state: await schedule(state, 'recompile', review) }
@@ -709,7 +800,12 @@ function checkResume(check: ResumeCheck, cached: Segment[], scanned: Segment[]) 
   if (check.fill !== undefined && (pending > check.fill || (!check.interrupted && pending !== check.fill))) throw mismatch()
 }
 
-function applyReview(id: string, review: ReviewPlan, cached: Segment[], scanned: Segment[], sources: Map<string, string>) {
+function legacyInput(state: PaperState, main: string) {
+  return (state.scanRevision ?? 0) < PATH_SCAN_REVISION ? main : undefined
+}
+
+function applyReview(id: string, review: ReviewPlan, cached: Segment[], scanned: Segment[],
+  sources: Map<string, string>, legacyMain?: string) {
   // The queue may be busy for a long time. Pin the entire set of input
   // files, including newly detected captions that had no old segment ID.
   const digest = createHash('sha256')
@@ -717,16 +813,29 @@ function applyReview(id: string, review: ReviewPlan, cached: Segment[], scanned:
   const sourceDigest = digest.digest('hex')
   review.sources ??= sourceDigest
   if (review.digest !== segmentDigest(id, cached) || review.sources !== sourceDigest ||
-      !matchLocalScan(cached, scanned, sources)) {
+      !matchLocalScan(cached, scanned, sources, false, legacyMain)) {
     throw new Error('源码或译文缓存已变化。请先免费重新编译，再校对新版本。')
   }
   const current = new Map(scanned.map(row => [row.file + ':' + row.start, row]))
   for (const change of review.changes) {
     const row = current.get(change.file + ':' + change.start)
     if (!row || !sameSource(change, row, true)) throw new Error('找不到与校对内容匹配的段落，已停止写入。')
+    delete row.localLabel
     Object.assign(row, { zhPayload: change.zhPayload, zhText: change.zhText, zhLatex: change.zhLatex,
       status: 'done', reviewed: true, error: undefined })
   }
+}
+
+function sentenceStore(state: SavedState) {
+  return openSentenceProgress(paperDirOf(state.id), state.id, state.sentenceEpoch ?? state.createdAt, state.translation!.model)
+}
+
+// A paid reply can consist of good sentences without a single finished
+// paragraph. Honor only the matching edition, model and source rows.
+async function hasSavedSentences(state: SavedState, rows: Segment[]) {
+  if (!state.translation || state.preview || !rows.length || rows.length !== state.segmentTotal) return false
+  const progress = await sentenceStore(state)
+  return rows.some(row => !row.zhPayload && progress.has(row))
 }
 
 async function schedule(state: SavedState, action: 'reset' | 'resume' | 'recompile', review?: ReviewPlan, settingsRevision?: string) {
@@ -740,7 +849,7 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
   if (review && (!compileOnly || state.preview)) throw new Error('校对只能在正式译本上离线运行。')
   const previous = state.stage === 'done' || state.stage === 'degraded'
   const partialCompile = compileOnly && !state.preview && !state.compileOnly && !previous
-  const original = review || partialCompile || (action === 'reset' && !state.preview && state.stage !== 'queued')
+  const original = review || partialCompile || ((action === 'reset' || state.preview) && state.stage !== 'queued')
     ? structuredClone(state) : undefined
   const resuming = !state.preview && action === 'resume'
   if (resuming && state.compileOnly && !previous) throw new Error('上次离线编译未完成，请使用免费重新编译。')
@@ -761,9 +870,6 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
     keyDigest = createHash('sha256').update(key).digest('hex')
   }
   await ensureDir(paperDirOf(id))
-  if (compileOnly && !state.preview) {
-    if (!await findCachedMain(srcDirOf(id))) throw new Error('没有找到本地论文源码，无法离线重新编译。')
-  }
   const rows = state.preview ? [] : await getSegments(id)
   if (compileOnly && !state.preview && !state.segmentDone && !rows.some(hasTranslation)) {
     throw new Error('还没有缓存译文，无法离线重新编译。')
@@ -781,32 +887,46 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
   // is safe in this window, even when both models have the same name.
   const firstScan = resuming && !state.segmentTotal && rows.length > 0
   // A completed row can reach disk before segmentDone or usage is updated.
-  if (resuming && !firstScan && state.translation && (state.segmentDone || rows.some(row => row.zhPayload)) &&
+  if (resuming && !firstScan && state.translation &&
       (settings?.model !== state.translation.model || settings.provider !== state.translation.provider)) {
-    throw new Error('当前模型与原任务不同。请切回原模型继续，或使用当前模型重新翻译全文。')
+    // The first paid reply may have completed only part of one paragraph.
+    if (state.segmentDone || rows.some(row => row.zhPayload) || await hasSavedSentences(state, rows)) {
+      throw new Error('当前模型与原任务不同。请切回原模型继续，或使用当前模型重新翻译全文。')
+    }
   }
   const resume = resuming ? {
     rows: rows.length, digest: segmentDigest(id, rows), fill: state.fallbackCount || undefined, interrupted: !previous,
   } : undefined
-  if (resume?.rows || review) {
+  // Legacy text-only exports have no TeX chapters. An explicit full
+  // reset can still download those papers after securing their backup.
+  const requiredSources = [...new Set(rows.map(row => row.file).filter(shouldTranslateFile))]
+  if (requiredSources.length || resume?.rows || review || (compileOnly && !state.preview)) {
     const dir = srcDirOf(id)
     const main = await findCachedMain(dir)
-    if (!main) throw new Error('已有译文，但缺少原始源码。已停止续译，避免重新下载后重复计费。')
+    if (!main) throw new Error(compileOnly ? '没有找到本地论文源码，无法离线重新编译。' :
+      '已有译文，但缺少原始源码。操作已停止，避免重新下载后重复计费。')
     const { sources } = await readSources(dir)
-    const byFile = prepareSegments(sources, firstScan ? [] : rows, { ...state.meta }, main.rel)
-    const scanned = documentOrder(main.rel, sources, [...byFile.values()].flat())
-    if (firstScan && resume?.digest !== segmentDigest(id, scanned)) {
-      throw new Error('任务重置或首次切段时中断，已有缓存与初始段落不符。已保留原文件，请恢复旧译本或重新翻译。')
+    requireChapters(requiredSources, sources)
+    await checkedOriginal(state, dir, sources.get(main.rel))
+    if (resume || review) {
+      const byFile = prepareSegments(sources, firstScan ? [] : rows, { ...state.meta }, main.rel)
+      const scanned = documentOrder(main.rel, sources, [...byFile.values()].flat())
+      if (firstScan && resume?.digest !== segmentDigest(id, scanned)) {
+        throw new Error('任务重置或首次切段时中断，已有缓存与初始段落不符。已保留原文件，请恢复旧译本或重新翻译。')
+      }
+      if (resume) checkResume(resume, rows, scanned)
+      if (review) applyReview(id, review, rows, scanned, sources, legacyInput(state, main.rel))
     }
-    if (resume) checkResume(resume, rows, scanned)
-    if (review) applyReview(id, review, rows, scanned, sources)
   }
   let retired: string[] = []
   if (!state.preview && previous && !state.previousAvailable) {
     await writeSnapshot(state, rows)
     state.previousAvailable = true
-  } else if ((action === 'reset' || partialCompile) && !state.preview && rows.some(row =>
-    row.zhPayload && (row.reviewed || row.attempts || row.kind !== 'cell'))) {
+  } else if ((action === 'reset' || partialCompile) && !state.preview && (
+    rows.some(row => row.zhPayload && (row.reviewed || row.attempts || row.kind !== 'cell')) ||
+    // Explicit retranslation still works if a sentence file was damaged.
+    // Keep that edition reachable along with its original usage record.
+    await hasSavedSentences(state, rows).catch(() => true))) {
     // Do not replace an older backup or an interrupted paid checkpoint.
     // Empty retries leave the latest useful translation at the head.
     const checkpoint = await resetCheckpoint(state, rows)
@@ -817,6 +937,7 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
   const fresh = action === 'reset' || state.preview
   if (fresh) {
     state.segmentDone = state.segmentTotal = 0
+    if (!state.preview) state.sentenceEpoch = randomUUID().replaceAll('-', '')
     delete state.meta.titleZh
     delete state.meta.abstractZh
     delete state.usage
@@ -826,11 +947,15 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
     error: undefined, pdfPath: undefined, layout: undefined, warnings: [], notes: [], fallbackCount: resume?.fill ?? 0, pdfFallbackCount: 0,
   })
   const checkPdfDuplicate = !state.preview && !compileOnly && !state.previousAvailable && !hasProgress
-  const job: Job = { state, controller: new AbortController(), resume, review, keyDigest, glossary: activeSettings?.glossary, checkPdfDuplicate }
+  const job: Job = { state, controller: new AbortController(), resume, review, keyDigest, glossary: activeSettings?.glossary, checkPdfDuplicate, requiredSources }
   queue.jobs.set(id, job)
   let committed = false
   try {
-    await saveState(state)
+    // The state file is the crash recovery point. The queued event must
+    // wait for the row file too, so it can never announce unsaved edits.
+    state.updatedAt = nextRevision(state.updatedAt)
+    if (original) queue.publication = { id, revision: state.updatedAt }
+    await writeJson(statePath(id), original ? { ...state, publishingFrom: original.updatedAt } : state)
     committed = true
     if (review && original) {
       // A queued compile can wait behind a long paper. Acknowledge "保存"
@@ -842,25 +967,35 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
       try {
         await writeJson(segmentsPath(id), corrected)
       } catch {
-        await writeJson(statePath(id), original)
-        emit(original)
         throw new Error('校对未保存，原文和译文仍在。请检查磁盘空间或文件占用。')
       }
     }
     if (fresh) await writeJson(segmentsPath(id), [])
   } catch (error) {
     queue.jobs.delete(id)
-    if ((fresh || partialCompile) && original) {
+    if (original) {
       // A failed atomic row replacement leaves the original rows in place.
       // Keep the linked checkpoint if publishing the rollback also fails.
       if (committed) {
-        await writeJson(statePath(id), original)
+        try {
+          await writeJson(statePath(id), original)
+        } catch {
+          delete queue.publication
+          const interrupted = await getState(id)
+          if (interrupted) emit(interrupted)
+          throw new Error('未能完成写入，已保留原有段落和恢复记录。请检查磁盘空间后刷新。')
+        }
         emit(original)
       }
       if (state.resetBackup && state.resetBackup !== original.resetBackup) await clearSnapshot(id, state.resetBackup)
+    } else if (committed) {
+      const interrupted = await getState(id)
+      if (interrupted) emit(interrupted)
     }
     throw error
   }
+  delete queue.publication
+  emit(state)
   // Only the queued state and the empty row set together commit a reset.
   for (const key of retired) await clearSnapshot(id, key)
   const start = async () => {
@@ -881,17 +1016,19 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
   return { ...state }
 }
 
-async function runPipeline({ state, controller, resume, review, keyDigest, glossary, checkPdfDuplicate }: Job): Promise<void> {
+async function runPipeline({ state, controller, resume, review, keyDigest, glossary, checkPdfDuplicate, requiredSources }: Job): Promise<void> {
   const id = state.id
   const signal = controller.signal
   const srcDir = srcDirOf(id)
   const buildDir = buildDirOf(id)
   const parsed = parseRecordId(id)
   const version = state.meta.version ?? parsed?.version
+  let recent: RecentTranslations | undefined
+  let releasePdf: (() => Promise<void>) | undefined
 
   const update = async (patch: Partial<PaperState>) => {
     Object.assign(state, patch)
-    await saveState(state)
+    await saveState(state, undefined, recent)
   }
 
   try {
@@ -899,7 +1036,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     const cachedMain = await findCachedMain(srcDir)
     let reused: { meta?: PaperState['meta'] } | undefined
     if (!cachedMain) {
-      if (resume?.rows) throw new Error('续译前原始源码丢失，已停止处理以避免重复计费。')
+      if (requiredSources.length || resume?.rows) throw new Error('排队期间原始源码丢失，已停止处理以避免重复计费。')
       if (state.compileOnly && !state.preview) throw new Error('未找到缓存的论文源码。')
       await update({ stage: 'downloading' })
       const originalId = paperId(parsed!.id, version)
@@ -926,14 +1063,14 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     // ---- 3. 切段 ----
     await update({ stage: 'segmenting' })
     const { files, sources } = await readSources(srcDir)
-    const converted = sources.get(main.rel)?.startsWith(pdfSourceMarker) && files.includes('original.pdf')
-    state.pdfSource = converted ? await pdfSourceInfo(srcDir) : undefined
-    if (state.preservePages && !state.pdfSource) throw new Error('原页对照数据不完整，已在翻译前停止。')
+    requireChapters(requiredSources, sources)
+    const original = await checkedOriginal(state, srcDir, sources.get(main.rel))
+    state.pdfSource = original?.stats
     const cached = state.preview ? [] : await getSegments(id)
     const byFile = prepareSegments(sources, cached, state.meta, main.rel)
     const all = documentOrder(main.rel, sources, [...byFile.values()].flat())
     if (review) {
-      applyReview(id, review, cached, all, sources)
+      applyReview(id, review, cached, all, sources, legacyInput(state, main.rel))
       state.notes?.push(`本次使用了 ${review.changes.length} 处本地校对，未调用翻译接口。`)
     }
     const title = all.find(row => row.kind === 'title' && !row.runningTitle && row.reviewed)
@@ -952,6 +1089,8 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         throw error
       }
     }
+    const fixedCalls = state.compileOnly && !state.preview && !review ? repairCachedCalls(cached, all) : 0
+    if (fixedCalls) state.notes?.push('已对照原文修正 ' + fixedCalls + ' 段中的代码调用或重复专名，人工校对保持不变。')
     const artifacts = all.filter(strayCodeText)
     for (const row of artifacts) {
       delete row.zhPayload
@@ -964,9 +1103,13 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     if (identifiers) state.notes?.push(identifiers + ' 处独立代码标识符保留原名，不调用翻译接口。')
     // Source-first may have resolved to the same PDF only after download.
     // Recheck both directions when the earlier queued job has left the worker.
-    if (checkPdfDuplicate && state.pdfSource && !cached.some(hasTranslation)) {
+    if (original && !state.preview && !state.compileOnly) {
+      releasePdf = await acquirePdfWriter(paperId(parsed!.id, version), original.digest, new TranslationError('PAUSED',
+        '另一个窗口正在翻译同一版本的原始 PDF。本次未重复提交，请先在原窗口查看进度。'))
+    }
+    if (checkPdfDuplicate && original && !cached.some(hasTranslation)) {
       const otherId = recordId(paperId(parsed!.id, version), false, !state.preservePages)
-      const other = await translatedPdf(otherId, path.join(srcDir, 'original.pdf'))
+      const other = await translatedPdf(otherId, path.join(srcDir, 'original.pdf'), original.digest)
       if (other) {
         const partial = other.fallbackCount || (other.stage !== 'done' && other.stage !== 'degraded')
         throw new TranslationError('PDF_ALREADY_TRANSLATED',
@@ -1000,31 +1143,46 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       const settings = state.translation!
       const complete = deepSeekCompletion(key!, settings.model, usage => {
         const total = state.usage ??= { requests: 0, promptTokens: 0, completionTokens: 0 }
-        total.requests++
-        total.promptTokens += usage.promptTokens
-        total.completionTokens += usage.completionTokens
+        const nextPrompt = total.promptTokens + usage.promptTokens
+        const nextCompletion = total.completionTokens + usage.completionTokens
+        const recorded = Number.isSafeInteger(total.requests + 1)
+        if (recorded) total.requests++
+        if (recorded && Number.isSafeInteger(nextPrompt + nextCompletion)) {
+          total.promptTokens = nextPrompt
+          total.completionTokens = nextCompletion
+        } else {
+          // A valid response still belongs to the user. Its accounting
+          // metadata must not invalidate the paper or trigger a new request.
+          const notice = '部分用量统计超出可记录范围，已保留译文。实际用量请以 DeepSeek 账单为准。'
+          if (!state.warnings.includes(notice)) state.warnings.push(notice)
+        }
       })
       const context = { title: state.meta.title, abstract: state.meta.abstract, glossary }
+      const sentences = await sentenceStore(state)
       await writeJson(segmentsPath(id), all)
       // The counters in a failed job must describe the last durable rows.
       // In particular a failed first scan leaves the empty checkpoint valid.
       state.segmentTotal = all.length
       state.segmentDone = all.filter(s => s.status === 'done').length
       await update({ stage: 'translating' })
-      let lastPersist = Date.now()
+      const writer = progressWriter(id, all, async (done, changes) => {
+        state.segmentDone = done
+        recent = changes
+        await saveState(state, undefined, changes)
+      }, async snapshot => {
+        await writeJson(segmentsPath(id), snapshot)
+        recent = undefined
+      })
       try {
         await translateSegments(all, {
           complete, concurrency: settings.concurrency, context, signal,
-          onProgress: async done => {
-            state.segmentDone = done
-            const now = Date.now()
-            if (now - lastPersist >= 2000) {
-              lastPersist = now
-              await writeJson(segmentsPath(id), all)
-              await saveState(state)
-            } else {
-              emit(state)
-            }
+          onProgress: writer.update,
+          sentenceProgress: {
+            ...sentences,
+            async save(seg, scope, values) {
+              await sentences.save(seg, scope, values)
+              await writer.checkpointUsage()
+            },
           },
         })
         signal.throwIfAborted()
@@ -1040,7 +1198,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
           if (t.ok && t.raw) state.meta.titleZh = t.raw
         }
       } finally {
-        await writeJson(segmentsPath(id), all)
+        await writer.finish()
       }
       signal.throwIfAborted()
     }
@@ -1094,11 +1252,13 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     const amsInMain = usesAmsMath(root)
     const resolveGraphics = graphicResolver(files, main.rel, root)
     const buildMacros = collectMacroSpecs(sources.values())
+    const highlight = buildMacros.get('hl')?.mode === 'highlight' && all.some(row =>
+      row.status === 'done' && row.tokens.some(t => t.raw === '\\hl{') && row.zhLatex && /\p{Script=Han}/u.test(row.zhLatex))
     let unsupported: string | undefined
     let omitUnusedMatrix = false
     const assemble = (rel: string) => {
       const source = sources.get(rel)
-      if (source !== undefined) return assembleWithMap(source, byFile.get(rel) ?? []).text
+      if (source !== undefined) return assembleWithMap(source, byFile.get(rel) ?? [], highlight).text
     }
     const writeBuild = async () => {
       let recovered = 0
@@ -1113,7 +1273,8 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         if (rel === main.rel) {
           const inj = injectChinese(text)
           finalText = state.preview ? markLayoutSample(inj.tex) : inj.tex
-          if (converted) finalText = balanceReaderPages(finalText)
+          if (highlight) finalText = withChineseHighlight(finalText)
+          if (original) finalText = balanceReaderPages(finalText)
           if (!inj.injected) unsupported = '未能加载中文排版支持'
           for (const n of inj.notes) {
             state.notes ??= []
@@ -1171,7 +1332,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     // ---- 6. 编译（含修复循环 + 引擎回退）----
     await update({ stage: 'compiling', compileRounds: 0 })
     const compileNow = (engine: TexEngine, probeOnly = false) =>
-      compilePaper({ cwd: buildDir, mainFile: main.rel, engine, probeOnly })
+      compilePaper({ cwd: buildDir, mainFile: main.rel, sourceFiles: files, engine, probeOnly })
     const firstPassFailure = new Set<TexEngine>()
     let selected: TexEngine = engines[0]
     let result = await compileNow(selected)
@@ -1192,16 +1353,25 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       }
     }
     const firstDependency = !result.ok && result.rounds === 1 ? missingDependency(result.errors) : undefined
-    if (!result.ok && result.rounds === 1) firstPassFailure.add(selected)
-    if (!result.ok && engines.length > 1) {
+    // Switching engines can recover a missing XeTeX font map. Removing
+    // translated sentences cannot install the missing PDF fonts or free disk.
+    const noFontMap = new Set<TexEngine>()
+    const recordFailure = () => {
+      if (result.ok) return
+      if (result.rounds === 1) firstPassFailure.add(selected)
+      if (result.errors[0]?.kind === 'font-map') noFontMap.add(selected)
+    }
+    recordFailure()
+    if (!result.ok && engines.length > 1 && result.errors[0]?.kind !== 'disk-full') {
       selected = engines[1]
       result = await compileNow(selected)
-      if (!result.ok && result.rounds === 1) firstPassFailure.add(selected)
+      recordFailure()
     }
     const blocked = firstDependency && !result.ok && result.rounds === 1 &&
       firstDependency === missingDependency(result.errors)
-    if (!result.ok && !blocked && !niceMatrixVersionError(result.log)) {
-      for (const engine of engines) {
+    const repairable = engines.filter(engine => !noFontMap.has(engine))
+    if (!result.ok && !blocked && !niceMatrixVersionError(result.log) && repairable.length && result.errors[0]?.kind !== 'disk-full') {
+      for (const engine of repairable) {
         selected = engine
         result = await repairTranslations(all, async probeOnly => {
           signal.throwIfAborted()
@@ -1212,7 +1382,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
           if (!attempt.ok && attempt.rounds !== 1) firstPassFailure.delete(engine)
           return attempt
         })
-        if (result.ok) break
+        if (result.ok || result.errors[0]?.kind === 'disk-full') break
       }
       if (!result.ok) await writeBuild()
     }
@@ -1236,12 +1406,12 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         snapshot.rows.some((old, i) => !sameSource(old, all[i])))
       const changedReview = snapshot?.rows.some((old, i) => (old.reviewed || all[i]?.reviewed) && old.zhPayload !== all[i]?.zhPayload)
       if (changedSource) {
-        const delta = matchLocalScan(snapshot.rows, all, sources, true)
+        const delta = matchLocalScan(snapshot.rows, all, sources, true, legacyInput(snapshot.previous, main.rel))
         if (!delta) state.warnings.push('部分原文段落的内容、顺序或位置已变化，已保留旧译本。请核对正文是否完整。')
         else if (delta.added) state.warnings.push('新识别出 ' + delta.added + ' 段标题或表格文字，已保留旧译本。可在逐段对照中核对。')
       }
       const keepPrevious = !!state.previousAvailable && (!!state.resetBackup || !previous || state.layout.status !== 'pass' ||
-        !!changedSource || !!changedReview || artifacts.length > 0 || rolled > 0 || fallbackCount > (previous.fallbackCount ?? 0))
+        !!changedSource || !!changedReview || artifacts.length > 0 || fixedCalls > 0 || rolled > 0 || fallbackCount > (previous.fallbackCount ?? 0))
       await copyFileAtomic(result.pdfPath, pdfPathOf(id))
       await writeJson(segmentsPath(id), all)
       // A failed commit must leave the in-memory recovery flag intact
@@ -1273,19 +1443,35 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       stage: code === 'PAUSED' ? 'paused' : 'failed',
       error: { code, message },
     })
+  } finally {
+    await releasePdf?.()
   }
 }
 
 const pdfSourceMarker = '% arxiv-reader-pdf-v1'
 
-async function pdfSourceInfo(dir: string): Promise<PaperState['pdfSource']> {
-  const pdf = await fs.lstat(path.join(dir, 'original.pdf')).catch(() => undefined)
+async function checkedOriginal(state: PaperState, dir: string, main?: string) {
+  const converted = main?.startsWith(pdfSourceMarker)
+  const original = converted ? await pdfSourceInfo(dir) : undefined
+  if ((converted || state.preservePages || state.pdfSource) && (!original || (state.pdfSource &&
+      (original.stats.pages !== state.pdfSource.pages || original.stats.textPages !== state.pdfSource.textPages)))) {
+    throw new Error('原页对照数据缺失或与原始 PDF 不符，已在翻译前停止。请核对原稿和缓存。')
+  }
+  return original
+}
+
+async function pdfSourceInfo(dir: string) {
+  const file = path.join(dir, 'original.pdf')
+  const pdf = await fs.lstat(file).catch(() => undefined)
   if (!pdf?.isFile() || !pdf.size) return
-  const stats = await readJson<PaperState['pdfSource']>(path.join(dir, 'pdf-source.json'), undefined)
-  if (stats && Number.isInteger(stats.pages) && stats.pages > 0 &&
-      Number.isInteger(stats.textPages) && stats.textPages > 0 && stats.textPages <= stats.pages) {
-    return { pages: stats.pages, textPages: stats.textPages,
-      ...(stats.orientation === 'preview' || stats.orientation === 'unknown' ? { orientation: stats.orientation } : {}) }
+  type PdfInfo = NonNullable<PaperState['pdfSource']> & { pdfSha256?: string }
+  const stats = await readJson<PdfInfo | undefined>(path.join(dir, 'pdf-source.json'), undefined)
+  if (stats && Number.isSafeInteger(stats.pages) && stats.pages > 0 &&
+      Number.isSafeInteger(stats.textPages) && stats.textPages > 0 && stats.textPages <= stats.pages) {
+    const digest = await pdfDigest(file, true).catch(() => undefined)
+    if (!digest || (stats.pdfSha256 !== undefined && digest !== stats.pdfSha256)) return
+    return { digest, stats: { pages: stats.pages, textPages: stats.textPages,
+      ...(stats.orientation === 'preview' || stats.orientation === 'unknown' ? { orientation: stats.orientation } : {}) } }
   }
 }
 
@@ -1308,8 +1494,8 @@ async function reuseSource(from: string, target: string) {
       const text = decodeTex(await fs.readFile(path.join(staging, main.rel)))
       if (!text.startsWith(pdfSourceMarker)) return
       const info = await pdfSourceInfo(staging)
-      if (!info || (record?.pdfSource && (record.pdfSource.pages !== info.pages ||
-          record.pdfSource.textPages !== info.textPages))) return
+      if (!info || (record?.pdfSource && (record.pdfSource.pages !== info.stats.pages ||
+          record.pdfSource.textPages !== info.stats.textPages))) return
     }
     await installSource(staging, target)
     return { meta: record?.meta }

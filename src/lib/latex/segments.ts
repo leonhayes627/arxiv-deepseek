@@ -1,9 +1,11 @@
 import { collectMacroSpecs, scanLatex, type RawSegment } from './scan'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
-import { inputExists, paperNames } from './document'
+import { inputExists, paperNames, sourceResolver } from './document'
 import { standaloneLabel, translateTableLabel } from './table-label'
-import { codeLabel } from './identifiers'
-import { shortProse } from '../translation-selection'
+import { codeLabel, verifyPaperNames } from './identifiers'
+import { plainTaskAction, shortProse, symbolicHeading } from '../translation-selection'
+import { taskLabels } from '../translation-actions'
+import { localShortLabel } from '../translation-labels'
 import type { PaperMeta, Segment } from '../types'
 
 /** Isolated product names and API signatures are meant to stay verbatim.
@@ -107,14 +109,27 @@ function uniqueOriginals(cached: Segment[]) {
 /** Rescan the live source. Byte ranges from an earlier scanner or paper revision are not reusable. */
 export function prepareSegments(sources: Map<string, string>, cached: Segment[], meta: PaperMeta, main: string) {
   const names = paperNames(sources.values())
+  const verifyName = names.size ? verifyPaperNames(sources, main) : undefined
   const macros = collectMacroSpecs(sources.values())
   // Printed labels in existing translations may occupy one opaque token.
   // Retain that signature for this manuscript when rereading a paid result.
   for (const row of cached) {
-    if (!row.zhPayload) continue
+    const saved = row.zhPayload || row.reviewed
+    if (!saved && !macros.has('hl')) continue
     for (const token of row.tokens) {
       const name = /^\\([A-Za-z@]+)\{[\s\S]*\}$/.exec(token.raw)?.[1]
-      if (name && macros.get(name)?.mode === 'format') macros.delete(name)
+      if (!name) continue
+      const spec = macros.get(name)
+      if (spec?.mode === 'highlight') {
+        (spec.opaque ??= new Set()).add(token.raw)
+        continue
+      }
+      if (!saved) continue
+      if (spec?.mode === 'last' || spec?.mode === 'format' && spec.checklist) {
+        // A single manuscript can contain both empty answer marks and
+        // explanations. Preserve only the old whole-token invocations.
+        (spec.opaque ??= new Set()).add(token.raw)
+      } else if (spec?.mode === 'format') macros.delete(name)
     }
   }
   const previous = new Map(cached.map(s => [s.file + ':' + s.start, s]))
@@ -125,9 +140,10 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     }
   }
   const byFile = new Map<string, Segment[]>()
+  const resolve = sourceResolver(sources)
   let id = 0
   for (const [file, source] of sources) {
-    const scan = scanLatex(source, false, undefined, macros, 0, inputExists(sources, main, file))
+    const scan = scanLatex(source, false, undefined, macros, 0, inputExists(sources, main, file, resolve))
     const candidates = movable.get(file)
     const counts = new Map<string, number>()
     if (candidates) for (const raw of scan.segments) {
@@ -139,6 +155,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       meta.abstract ??= scan.abstract
       if (!meta.authors?.length) meta.authors = scan.authors
     }
+    let tasks: ReturnType<typeof taskLabels> | undefined
     const rows = scan.segments.map(raw => {
       const origLatex = source.slice(raw.start, raw.end)
       const direct = previous.get(file + ':' + raw.start)
@@ -148,19 +165,32 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       raw = cachedFieldTokens(raw, old)
       for (const t of raw.tokens) {
         const name = /^\\([A-Za-z]+)(?:\{\})?$/.exec(t.raw)?.[1]
-        if (t.kind === 'cmd' && name && names.has(name)) t.display = names.get(name)!
+        if (t.kind === 'cmd' && name && names.has(name)) {
+          t.display = names.get(name)!
+          verifyName?.(t)
+        }
       }
       const row: Segment = { ...raw, file, id: id++, origLatex,
         enText: toReadable(raw.payload, raw.tokens, 'en'), status: 'pending', attempts: 0 }
       if (!old?.zhPayload && literalLabel(row.kind, origLatex)) {
         return { ...row, zhLatex: origLatex, zhText: row.enText, status: 'done' as const }
       }
-      const label = !old?.reviewed && (raw.kind === 'cell'
-        ? translateTableLabel(raw.payload, source, raw.start)
-        : raw.kind === 'para' && standaloneLabel(raw.payload))
+      const local = !old?.reviewed && !old?.zhPayload &&
+        (!old || old.status !== 'done' || old.zhText === old.enText)
+      let label = local && localShortLabel(row)
+      if (!label && !old?.reviewed) {
+        if (raw.kind === 'cell') {
+          label = translateTableLabel(raw.payload, source, raw.start)
+          if (!label && local && !raw.tokens.length && origLatex.trim() === raw.payload) {
+            label = (tasks ??= taskLabels(source)).get(raw.start)
+          }
+        } else if (raw.kind === 'para') label = standaloneLabel(raw.payload)
+      }
       if (label && (!old?.zhPayload || old.zhPayload === label)) {
         const restored = restorePayload(label, raw.tokens, origLatex)
         if (restored.ok) return { ...row, zhPayload: label, zhLatex: restored.latex,
+          attempts: old?.attempts ?? 0,
+          ...((!old?.zhPayload || old.localLabel) && !old?.attempts ? { localLabel: true as const } : {}),
           zhText: toReadable(label, raw.tokens, 'zh'), status: 'done' as const }
       }
       // Earlier scans classified several captions and cells as prose. This is
@@ -170,15 +200,18 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
         raw.payload !== old.payload || old.tokens.length !== raw.tokens.length ||
         raw.tokens.some((t, i) => t.raw !== old.tokens[i]?.raw)) return row
       if (old.zhPayload) {
-        const zhPayload = preserveIdentifiers(raw.payload, old.zhPayload, raw.tokens)
+        const zhPayload = old.reviewed ? old.zhPayload : preserveIdentifiers(raw.payload, old.zhPayload, raw.tokens, { cached: true })
         const restored = restorePayload(zhPayload, raw.tokens, origLatex)
         if (restored.ok) Object.assign(row, { status: 'done', attempts: old.attempts, reviewed: old.reviewed || undefined,
+          ...(old.localLabel && !old.reviewed && !old.attempts && old.zhPayload === zhPayload ? { localLabel: true } : {}),
           zhPayload, zhLatex: restored.latex, zhText: toReadable(zhPayload, raw.tokens, 'zh') })
       } else if (old.status === 'done' && !old.zhPayload && old.zhText === old.enText) {
         // A formerly skipped sentence must first surface in the free scan.
         // checkResume won't charge for a row the user last saw as complete.
-        if (!old.reviewed && shortProse(row)) row.error = '旧版将这句正文保留为原文'
-        else Object.assign(row, { status: 'done', zhLatex: origLatex, zhText: row.enText })
+        if (!old.reviewed && symbolicHeading(row)) row.error = '旧版将这条标题或图注保留为原文'
+        else if (!old.reviewed && (shortProse(row) || plainTaskAction(row))) row.error = '旧版将这句正文保留为原文'
+        else Object.assign(row, { status: 'done', zhLatex: origLatex, zhText: row.enText,
+          ...(old.reviewed ? { reviewed: true } : {}) })
       } else if (old.status === 'fallback' && old.error) {
         row.error = old.error
       }

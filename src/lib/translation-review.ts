@@ -1,6 +1,8 @@
 import type { ProtectedToken, Segment } from './types'
+import { codeLabel, compactCode } from './latex/identifiers'
+import { preserveIdentifiers } from './latex/restore'
 import { bindingProblem } from './translation-bindings'
-import { dataProblem, disambiguateD, explicitRelationIssue, lengthPowers, normalizeNegatedBounds, singleItemRate } from './translation-values'
+import { dataProblem, disambiguateD, explicitRelationIssue, lengthPowers, normalizeNegatedBounds, operationText, operationUnits, proseNumberDash, singleItemRate } from './translation-values'
 
 // The reader deals with historic translations, including deliberate Chinese
 // number and unit conversions. Review exact contradictions without applying
@@ -16,6 +18,7 @@ function register(kind: string, exponent: number, names: string, factor = 1) {
   for (const alias of names.split(' ')) units.set(alias, unit)
 }
 
+for (const [name, power] of operationUnits) register(name.endsWith('FLOPS') ? 'FLOPS' : 'FLOPs', power, name)
 register('', 3, 'K k thousand 千')
 register('', 4, '万')
 register('', 6, 'M million 百万')
@@ -78,13 +81,15 @@ const measured = new RegExp('(?<![A-Za-z0-9._])(' + scalar.source +
 const chineseDigit = '零一二三四五六七八九十'
 
 function visible(s: string, tokens: ProtectedToken[]) {
-  return normalizeNegatedBounds(lengthPowers(disambiguateD(s))).replace(/⟦\s*(\d+)\s*⟧/g, (_, index) => {
+  return operationText(normalizeNegatedBounds(lengthPowers(disambiguateD(s))).replace(/⟦\s*(\d+)\s*⟧/g, (_, index) => {
     const raw = tokens[Number(index)]?.raw
     if (raw === '\\%') return '%'
     return raw && /^\\(?:,|;| |thinspace)$/.test(raw) ? ' ' : '|'
-  }).replace(/[０-９．％＋－]/g, c => c.normalize('NFKC'))
+  }).replace(/[０-９．％＋－]/g, c => c.normalize('NFKC')))
     .replace(/(?<=\d)[,，\u00a0\u2009\u202f](?=\d{3}(?!\d))/g, '')
     .replace(/(\d)(?=(?:fps|frames?|tokens?|samples?)\b)/gi, '$1 ')
+    .replace(proseNumberDash, ' ')
+    .replace(/(?<=\d)---(?=\.?\d)/g, ' -- -')
     .replace(/---/g, ' ')
     .replace(/\b(\d+)(?:st|nd|rd|th)\b/gi, '$1')
     .replace(/(\d)-[dD]\b/g, '$1D')
@@ -212,7 +217,10 @@ function comparison(source: string, target: string, a: Measure[], b: Measure[]) 
 function sharedSuffix(text: string, items: Measure[], bare: Measure, explicit: Measure) {
   if (bare.unit || !explicit.unit) return false
   const next = items[items.indexOf(bare) + 1]
-  if (!next?.unit || next.kind !== explicit.kind || magnitude(bare.raw, next.unit) !== explicit.amount) return false
+  if (!next?.unit || magnitude(bare.raw, next.unit) !== explicit.amount) return false
+  // A translated pair can repeat just the multiplier before the slash:
+  // "15.3/19.6 GFLOPs" and "153亿/196亿 FLOPs" denote the same counts.
+  if (next.kind !== explicit.kind && !(next.kind === 'FLOPs' && explicit.kind === '')) return false
   return /^(?:to|and|or|至|到|和|与|、|，|,|\/)$/.test(text.slice(bare.end, next.index).trim())
 }
 
@@ -329,8 +337,35 @@ function readerAdvice(source: string, target: string, a: Measure[], b: Measure[]
   }
 }
 
+/** A previous translator may have localized a function name or its arguments.
+ * Compare the same complete monospace field only, never rewrite a saved draft. */
+export function changedCodeCall(row: Segment): boolean {
+  const target = row.zhPayload
+  if (row.status !== 'done' || row.reviewed || !target || !row.payload.includes('(')) return false
+  let changed = false
+  compactCode(row.payload, row.tokens, (original, name) => {
+    if (changed || !name.endsWith(')')) return original
+    const first = original.match(/^⟦\d+⟧/)![0], last = original.match(/⟦\d+⟧$/)![0]
+    const start = target.indexOf(first), end = target.indexOf(last)
+    if (start >= 0 && end > start && target.lastIndexOf(first) === start && target.lastIndexOf(last) === end) {
+      const contents = target.slice(start, end + last.length)
+      changed = contents.replace(/[ \t]/g, '') !== original.replace(/[ \t]/g, '')
+    }
+    return original
+  })
+  return changed
+}
+
 /** Extra reading hints never veto a user's correction. */
 export function conservativeReview(row: Segment): string | undefined {
+  if (!row.reviewed && row.zhPayload && row.tokens.some(t => t.raw === '\\texttt{') &&
+      preserveIdentifiers(row.payload, row.zhPayload, row.tokens, { cached: true }) !==
+      preserveIdentifiers(row.payload, row.zhPayload, row.tokens)) {
+    return '代码标识符的内容或范围可能有误，已保留译文。请核对代码和附近的文字。'
+  }
+  if (changedCodeCall(row)) return row.kind === 'cell' && codeLabel(row.origLatex ?? '', true)
+    ? '函数名或调用参数已被改写，可在校对时原样复制带编号标记的原代码。'
+    : '原文中的函数名或调用参数在译文中发生变化，请对照原始代码核对。'
   return reviewIssue(row, 'read')
 }
 

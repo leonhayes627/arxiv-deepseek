@@ -633,12 +633,27 @@ summary { cursor: pointer; }
 }
 
 @media screen {
-  .reader-cell .katex-display {
+  :is(.paper-title, .paper-title-zh) .katex:not(.katex-display > .katex) {
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding-block: .3em;
+    margin-block: -.3em;
+    vertical-align: middle;
+  }
+
+  :is(.reader-cell, .paper-title, .paper-title-zh) .katex-display {
     overflow-x: auto;
     padding-block: .2em;
   }
 
-  .reader-cell .katex-display > .katex {
+  :is(.paper-title, .paper-title-zh) .katex-display {
+    padding-block: .4em;
+    scrollbar-width: thin;
+  }
+
+  :is(.reader-cell, .paper-title, .paper-title-zh) .katex-display > .katex {
     width: max-content;
     min-width: 100%;
   }
@@ -777,21 +792,44 @@ summary { cursor: pointer; }
 @media (max-width: 314px) {
   .paper-head .actions { grid-template-columns: 1fr; }
 }
+@media screen and (max-height: 880px) {
+  .corrections { padding-block: 12px; }
+  .corrections .dialog-head { margin-bottom: 7px; }
+  .correction-find { margin-top: 6px; }
+  .corrections .notice { margin-block: 7px; padding: 6px 10px; }
+  .correction-original { max-height: 16dvh; margin-block: 7px; }
+  .corrections textarea { display: block; height: 18dvh; margin-top: 4px; padding-block: 6px; }
+  .corrections details { margin-top: 6px; }
+  .corrections .field-help { margin-block: 6px; }
+  .corrections .dialog-actions { margin-top: 8px; }
+}
+@media screen and (max-width: 540px) {
+  .corrections .dialog-actions { gap: 5px; }
+  .corrections .dialog-actions .btn { padding-inline: 6px; font-size: 13px; }
+}
+@media screen and (max-width: 540px) and (max-height: 660px) {
+  .corrections .field-help, .corrections .notice { line-height: 1.4; }
+  .correction-original { max-height: 15dvh; }
+  .corrections .dialog-actions { margin-top: 4px; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+.reader-print-pieces, .reader-print-source { display: none; }
 @media print {
   @page { size: A4; margin: 17mm 16mm 18mm; }
   html, body { background: white; color: #151c28; font-size: 10.5pt; }
   .topbar, .paper-head > :not(.paper-title, .paper-title-zh), .reading-controls, .settings { display: none !important; }
   .correct-link, .reviewed-tag { display: none !important; }
   .shell { padding: 0; max-width: none; }
-  .paper-head { break-after: avoid; padding: 0 0 3mm; border: 0; }
+  .paper-head { break-inside: avoid; break-after: avoid; padding: 0 0 3mm; border: 0; }
   .paper-title { font-size: 18pt; color: #14243a; }
   .paper-title-zh { color: #475669; font-size: 11pt; }
-  .print-title { display: block; color: #425570; font-size: 9pt; margin-bottom: 5mm; break-after: avoid; }
+  .print-title { display: block; color: #425570; font-size: 9pt; margin-bottom: 5mm; break-after: avoid; overflow-wrap: anywhere; }
   .reader, .reader-row { display: block; border: none; padding: 0; background: white; }
   .reader-row { break-inside: avoid; padding: 2.5mm 0; border-top: 1px solid #dde3ec; }
+  .reader-row[data-print="repeat-title"] { display: none; }
+  .reader-row[data-print="flow"] { break-inside: auto; }
   .reader-row:has(.reader-cell.h) { break-after: avoid; }
   .reader .reader-cell {
     background: white; border: none; padding: 0; overflow: visible; color: #17202e;
@@ -799,11 +837,33 @@ summary { cursor: pointer; }
   }
   .reader .reader-cell.en { color: #435065; font-size: 10pt; margin-bottom: 1.4mm; }
   .reader .reader-cell.h { color: #213f68; font-size: 12pt; }
+  .reader-row[data-verbatim] .reader-cell { white-space: pre-wrap; font-family: var(--mono); tab-size: 4; }
+  .reader-cell .katex-display:has(+ .reader-print-pieces) { display: none; }
+  .reader-print-pieces, .reader-print-pieces > span { display: block; }
+  .reader-print-pieces > span { break-inside: avoid; margin: 2mm 0; }
+  .reader-print-pieces > span:last-child { break-after: avoid; }
+  .reader-cell .equation-number { break-before: avoid; }
+  .reader-row:not([data-print="flow"]) .reader-cell:has(.reader-print-source) { break-inside: avoid; }
+  .reader-print-pieces > span > :not(.katex-display) {
+    display: block; color: #41566e; font: 9pt/1.45 var(--sans); text-align: center;
+  }
+  .reader-print-source {
+    display: block; color: #364865; font: 8.5pt/1.45 var(--mono);
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .reader-print-source > span { display: block; }
+  .reader-row:has(.reader-print-pieces > span + span, .reader-print-source) { break-inside: auto; }
   .code-tag { display: none; }
-  .math-fail, .fallback-tag { color: #883f19; }
+  .math-fail, .fallback-tag, .review-note { color: #883f19; }
+  .math-fail code, .equation-number, .reader .progress-note { color: #425570; }
   .katex-display { font-size: .94em; break-inside: avoid; }
-  .reader-cell .katex { font-size: calc(1.08em * var(--reader-fit, 1)); white-space: normal; }
-  .reader-cell .katex-display > .katex { white-space: normal; }
-  .reader-cell .katex-display > .katex > .katex-html > .katex-tag { position: static; display: block; text-align: end; }
+  /* Very long sums can occupy several sheets. Only allow breaks between
+     KaTeX's top-level boxes, never inside a fraction or matrix. */
+  .reader-row[data-print="flow"] .katex-display:has(> .katex > .katex-html > :is(.katex-base, .base):nth-child(256)) {
+    break-inside: auto;
+  }
+  :is(.reader-cell, .paper-title, .paper-title-zh) .katex { font-size: calc(1.08em * var(--reader-fit, 1)); white-space: normal; }
+  :is(.reader-cell, .paper-title, .paper-title-zh) .katex-display > .katex { white-space: normal; }
+  :is(.reader-cell, .paper-title, .paper-title-zh) .katex-display > .katex > .katex-html > .katex-tag { position: static; display: block; text-align: end; }
   .reader { margin-bottom: 0; }
 }

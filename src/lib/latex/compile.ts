@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { inspectLog } from './layout-log'
-import { texExtension } from './document'
+import { alternateJobName, texExtension } from './document'
 import { visibleSource } from './lex'
 import { measureDisplays } from './math-layout'
 import { applyLayoutPlan, measureColumns, measureHeights, type HeightPlan } from './responsive'
@@ -41,6 +41,7 @@ interface RunOpts {
   timeoutMs: number
   enableInstaller?: boolean
   draft?: boolean
+  jobName?: string
 }
 
 interface RunResult {
@@ -77,6 +78,7 @@ function runProcess(bin: string, args: string[], opts: RunOpts, startupFile?: st
       cwd: opts.cwd,
       windowsHide: true,
       env: compilerEnv(bin, startupFile),
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -85,16 +87,23 @@ function runProcess(bin: string, args: string[], opts: RunOpts, startupFile?: st
       if (child.pid) await killTree(child.pid)
       if (!settled) {
         settled = true
-        resolve({ code: null, timedOut, stdout })
+        resolve({ code: null, timedOut, stdout: output() })
       }
     }, opts.timeoutMs)
 
-    child.stdout?.on('data', (d) => {
-      if (stdout.length < 1_000_000) stdout += d.toString()
-    })
-    child.stderr?.on('data', (d) => {
-      if (stdout.length < 1_000_000) stdout += d.toString()
-    })
+    // Driver diagnostics can arrive after megabytes of TeX warnings.
+    // Keep both ends, with a newline so discarded text cannot join tokens.
+    let tail = ''
+    const output = () => tail ? stdout + '\n…\n' + tail : stdout
+    const collect = (chunk: Buffer) => {
+      if (stdout.length < 1_000_000) stdout += chunk.toString()
+      else {
+        tail += chunk.toString()
+        if (tail.length > 256_000) tail = tail.slice(-128_000)
+      }
+    }
+    child.stdout?.on('data', collect)
+    child.stderr?.on('data', collect)
 
     child.on('error', (err) => {
       clearTimeout(timer)
@@ -108,7 +117,7 @@ function runProcess(bin: string, args: string[], opts: RunOpts, startupFile?: st
       clearTimeout(timer)
       if (!settled) {
         settled = true
-        resolve({ code, timedOut, stdout })
+        resolve({ code, timedOut, stdout: output() })
       }
     })
   })
@@ -142,7 +151,7 @@ async function createProfile(bin: string): Promise<string> {
   const lines = ['[Auto]', 'Config=Regular', '[Paths]', 'UserConfig=config', 'UserData=data',
     'UserInstall=packages', `OtherUserRoots=${roots.join(';')}`]
   await writeFileAtomic(file, lines.join('\n') + '\n')
-  const init = await runProcess(path.join(path.dirname(bin), 'miktex.exe'), ['--quiet', 'fndb', 'refresh'],
+  const init = await runProcess(path.join(path.dirname(bin), 'miktex.exe'), ['--disable-installer', '--quiet', 'fndb', 'refresh'],
     { cwd: root, timeoutMs: 120_000 }, file)
   if (init.code !== 0) throw new Error(`初始化 MiKTeX 缓存失败：${init.stdout.trim() || '文件索引未生成'}`)
   return file
@@ -151,7 +160,7 @@ async function createProfile(bin: string): Promise<string> {
 async function run(bin: string, args: string[], opts: RunOpts): Promise<RunResult> {
   if (cachedProfile) return runProcess(bin, args, opts, await cachedProfile)
   const result = await runProcess(bin, args, opts)
-  if (result.code === 0 || process.platform !== 'win32' ||
+  if (result.code === 0 || process.platform !== 'win32' || !isMiKTeX(bin) ||
       process.env.MIKTEX_USERSTARTUPFILE || process.env.MIKTEX_COMMONSTARTUPFILE ||
       !/fresh TeX installation|RegCreateKeyExW|CreateDirectoryW/.test(result.stdout)) return result
   cachedProfile ??= createProfile(bin).catch(error => { cachedProfile = undefined; throw error })
@@ -184,6 +193,10 @@ function isMiKTeX(bin: string) {
   return !!bin && (/miktex/i.test(bin) || existsSync(path.join(path.dirname(bin), 'miktex.exe')))
 }
 
+// Disabling only the package installer can still start a background
+// database refresh on a fresh profile. Keep probes and local runs local.
+const LOCAL_MIKTEX = ['--miktex-disable-maintenance', '--miktex-disable-diagnose', '--disable-installer']
+
 export async function runLatex(
   engine: TexEngine,
   cwd: string,
@@ -192,12 +205,13 @@ export async function runLatex(
 ) {
   const bin = resolveBin(engine)
   const args = isMiKTeX(bin)
-    ? [...(engine === 'lualatex' ? LUALATEX_ARGS : XELATEX_ARGS),
-      opts.enableInstaller ? '--enable-installer' : '--disable-installer']
+    ? [...(opts.enableInstaller ? ['--enable-installer'] : LOCAL_MIKTEX),
+      ...(engine === 'lualatex' ? LUALATEX_ARGS : XELATEX_ARGS)]
     : ['-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-no-shell-escape']
   // Only the last pass needs a PDF. In particular this keeps xdvipdfmx
   // from decoding and recompressing every large figure three times.
   if (opts.draft) args.push(engine === 'xelatex' ? '-no-pdf' : '--draftmode')
+  if (opts.jobName && /^arxivzh[1-9]\d*$/.test(opts.jobName)) args.push('-jobname=' + opts.jobName)
   args.push('./' + mainFile)
   return run(bin, args, {
     cwd,
@@ -210,8 +224,38 @@ export async function runXelatex(cwd: string, mainFile: string, opts: Partial<Ru
   return runLatex('xelatex', cwd, mainFile, opts)
 }
 
-export async function runBibtex(cwd: string, baseName: string) {
-  return run(resolveBin('bibtex'), [baseName], { cwd, timeoutMs: 60_000 })
+// Some packages ship dependencies as .tex or .def files (e.g. binhex.tex).
+// Only a run entry in the installed distribution can identify such a name.
+// Never open a path from the log or mistake documentation for a runtime file.
+async function distributedFile(bin: string, name: string) {
+  if (!/^[\w][\w.+-]{0,95}\.(?:tex|def|fd|clo|cfg|bst)$/i.test(name)) return false
+  const manifest = path.resolve(path.dirname(bin), '../../../miktex/config/package-manifests.ini')
+  const stat = await fs.lstat(manifest).catch(() => undefined)
+  if (!stat?.isFile() || stat.size > 48 * 1024 * 1024) return false
+  const entries = await fs.readFile(manifest).catch(() => undefined)
+  if (!entries) return false
+  const prefix = name.endsWith('.bst') ? 'run[]=texmf/bibtex/bst/' : 'run[]=texmf/tex/'
+  const suffix = Buffer.from('/' + name)
+  let at = 0
+  while ((at = entries.indexOf(suffix, at)) !== -1) {
+    const start = entries.lastIndexOf(10, at) + 1
+    at += suffix.length
+    if (at < entries.length && entries[at] !== 10 && entries[at] !== 13) continue
+    if (entries.toString('latin1', start, start + prefix.length) === prefix) return true
+  }
+  return false
+}
+
+export async function runBibtex(cwd: string, baseName: string, allowInstall = false) {
+  const bin = resolveBin('bibtex')
+  const miktex = isMiKTeX(bin)
+  const opts = { cwd, timeoutMs: 60_000 }
+  const result = await run(bin, miktex ? [...LOCAL_MIKTEX, baseName] : [baseName], opts)
+  if (allowInstall && miktex && result.code && !result.timedOut) {
+    const file = /^I couldn't open style file ([\w.+-]+\.bst)\s*$/m.exec(result.stdout)?.[1]
+    if (file && await distributedFile(bin, file)) return run(bin, ['--enable-installer', baseName], opts)
+  }
+  return result
 }
 
 /** Detect the bibliography the compiler actually requested. A chapter may
@@ -271,8 +315,25 @@ export function fitBibliographyPaths(bbl: string, log: string) {
   })
 }
 
+// xdvipdfmx fails after TeX has finished writing its own .log. A missing
+// physical font is not a missing glyph in an individual translated sentence.
+// Only show a plain font identifier, never a path printed by the driver.
+function outputFailure(log: string): CompileError | undefined {
+  if (/^(?:(?:x?dvipdfmx|(?:xe|lua|pdf)?latex)(?::fatal)?:[ \t]*)?(?:Error:[ \t]*)?(?:No space left on device|The disk is full|There is not enough space on the disk|磁盘空间不足)[.。 \t]*$/im.test(log)) {
+    return { kind: 'disk-full', message: '磁盘空间不足，请为论文库和临时文件腾出空间后重试。' }
+  }
+  const fatal = /^x?dvipdfmx:fatal:[ \t]*Cannot proceed without \.vf or "physical" font for PDF output\b/im.exec(log)
+  if (!fatal || !/^No output PDF file written\./im.test(log.slice(fatal.index))) return
+  const context = log.slice(Math.max(0, fatal.index - 4096), fatal.index)
+  const font = [...context.matchAll(/(?:Trying to make PK font ([A-Za-z][\w-]{0,63}) at \d+ DPI|Could not locate a virtual\/physical font for TFM ["']([A-Za-z][\w-]{0,63})["'])/gi)].at(-1)
+  const name = font?.[1] || font?.[2]
+  return { kind: 'font-map', message: '无法嵌入字体' + (name ? ' ' + name : '') + '。请在 TeX 发行版中补齐字体包并刷新字体映射后重试。' }
+}
+
 /** 解析 MiKTeX 日志：-c-style-errors 会把错误写成 `file.tex:123: message` */
 export function parseLog(log: string): CompileError[] {
+  const failure = outputFailure(log)
+  if (failure) return [failure]
   // LuaTeX may wrap a long Windows path between the file suffix and
   // line number, or even between two of its digits. Join only the numeric
   // portion of an unambiguous file:line: diagnostic.
@@ -355,6 +416,8 @@ export function missingDependency(errors: CompileError[]) {
 export interface CompileOptions {
   cwd: string
   mainFile: string
+  /** Compiling multiple times must use the same list of source assets. */
+  sourceFiles?: readonly string[]
   /** 默认根据首轮 .aux 判断。可显式禁用，或要求运行 BibTeX。 */
   withBibtex?: boolean
   /** 仅用于定位首轮报错的段落，不生成或交付 PDF。 */
@@ -372,7 +435,61 @@ export function interruptedPass(result: RunResult, log: string) {
   if (result.timedOut || result.code === 0 || result.code === -1 || !/^AZP:\d+:/m.test(log)) return false
   if (/^!|Emergency stop|Fatal error|TeX capacity exceeded|Here is how much|^Output written on|^No pages of output/m.test(log)) return false
   if (/disk (?:is )?full|not enough (?:disk )?space|no space left|permission denied|access is denied|cannot write|磁盘空间不足/i.test(result.stdout)) return false
-  return parseLog(log).length === 0
+  return !outputFailure(result.stdout) && parseLog(log).length === 0
+}
+
+// TeX truncates its table of contents and lists while a pass is still
+// running. A restored .aux alone can then make the *next* pass record
+// zero label widths. Only snapshot small regular sidecars of this entry.
+async function captureLists(cwd: string, base: string) {
+  const lists = new Map<string, Buffer | null>()
+  let remaining = 8_000_000
+  for (const ext of ['aux', 'toc', 'lof', 'lot', 'out']) {
+    const file = path.join(cwd, base + '.' + ext)
+    try {
+      const stat = await fs.lstat(file)
+      if (!stat.isFile() || stat.size > Math.min(remaining, 4_000_000)) continue
+      const bytes = await fs.readFile(file)
+      lists.set(file, bytes)
+      remaining -= bytes.length
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') lists.set(file, null)
+    }
+  }
+  return lists
+}
+
+async function restoreLists(lists: Map<string, Buffer | null>) {
+  for (const [file, previous] of lists) {
+    const current = await fs.lstat(file).catch(() => undefined)
+    if (current && (!current.isFile() || current.size > 4_000_000)) continue
+    if (previous !== null) await writeFileAtomic(file, previous)
+    else if (current?.size) await writeFileAtomic(file, '')
+  }
+}
+
+async function prepareOutputName(cwd: string, main: string, files?: readonly string[]) {
+  const name = alternateJobName(main, files ?? await fs.readdir(cwd))
+  if (!name) return
+  // LaTeX's \bibliography loads \jobname.bbl. Keep the author's supplied
+  // bibliography, including templates that use \bibliography{\jobname}.
+  const stem = main.replace(texExtension, '')
+  for (const ext of ['.bbl', '.bib']) {
+    const from = path.join(cwd, stem + ext)
+    const stat = await fs.lstat(from).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (!stat?.isFile()) continue
+    try { await fs.copyFile(from, path.join(cwd, name + ext), fs.constants.COPYFILE_EXCL) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+  return name
+}
+
+async function outputStat(file: string) {
+  return fs.lstat(file, { bigint: true }).catch(() => null)
 }
 
 /**
@@ -386,61 +503,58 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
     return { ok: false, rounds: 0, log: '', errors: [{ kind: 'other', message: '主文件名称不适合直接编译。' }] }
   }
   const engine: TexEngine = opts.engine ?? 'xelatex'
-  const base = mainFile.replace(texExtension, '')
+  const jobName = await prepareOutputName(cwd, mainFile, opts.sourceFiles)
+  const base = jobName ?? mainFile.replace(texExtension, '')
   const logPath = path.join(cwd, `${base}.log`)
   const pdfFile = path.join(cwd, `${base}.pdf`)
 
-  const priorPdf = await fs.stat(pdfFile, { bigint: true }).catch(() => null)
+  let priorPdf: Awaited<ReturnType<typeof outputStat>> = null
   let lastLog = ''
   let rounds = 0
   /** undefined 按需重试 MiKTeX 安装，显式 false 始终禁用。 */
-  let installerAllowed = !!opts.enableInstaller
+  const installerRetries = new Set<string>()
   let interrupted = false
-  let lastAux: Buffer | undefined
-  const auxFile = path.join(cwd, base + '.aux')
+  let lists = opts.probeOnly ? undefined : await captureLists(cwd, base)
+  async function attempt(draft: boolean, enableInstaller = !!opts.enableInstaller) {
+    // A retry may inherit a PDF created just before the interrupted exit.
+    // Compare against the start of this attempt, not the start of the job.
+    if (!draft) priorPdf = await outputStat(pdfFile)
+    return runLatex(engine, cwd, mainFile, {
+      timeoutMs: opts.timeoutMs ?? 240_000, enableInstaller, draft, jobName,
+    })
+  }
 
   const runPass = async (label: string, draft = false) => {
     rounds++
-    let r = await runLatex(engine, cwd, mainFile, {
-      timeoutMs: opts.timeoutMs ?? 240_000,
-      enableInstaller: installerAllowed, draft,
-    })
+    let r = await attempt(draft)
     lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
 
-    if (r.code !== 0 && !r.timedOut) {
-      const errs = parseLog(lastLog)
-      const missingPkg = errs.some(
-        (e) => e.kind === 'missing-package' || e.kind === 'missing-font',
-      )
-      // 缺包时放开安装器重试一次：MiKTeX 会自动从镜像抓包。
-      // 平时保持 --disable-installer，避免每次编译都产生大量网络请求。
-      if (missingPkg && !installerAllowed && opts.enableInstaller !== false && isMiKTeX(resolveBin(engine))) {
-        installerAllowed = true
-        r = await runLatex(engine, cwd, mainFile, {
-          timeoutMs: opts.timeoutMs ?? 240_000,
-          enableInstaller: true, draft,
-        })
-        lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
+    if (r.code !== 0 && r.code !== -1 && !r.timedOut && opts.enableInstaller === undefined) {
+      const bin = resolveBin(engine)
+      if (isMiKTeX(bin)) {
+        const missing = parseLog(lastLog).find(e => e.kind === 'missing-package' || e.kind === 'missing-font')
+        const file = /LaTeX Error: File [`'‘]([\w.+-]{1,96}\.(?:tex|def|fd|clo|cfg))['’] not found\./i.exec(lastLog)?.[1]
+        const dependency = missing?.message || (file && await distributedFile(bin, file) ? file : undefined)
+        // Limit installation to the actual retry. Later passes run locally.
+        if (dependency && !installerRetries.has(dependency) && installerRetries.size < 2) {
+          installerRetries.add(dependency)
+          if (lists) await restoreLists(lists)
+          r = await attempt(draft, true)
+          lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
+        }
       }
     }
 
     if (!opts.probeOnly && !interrupted && interruptedPass(r, lastLog)) {
       interrupted = true
-      // A cut-off \newlabel can make the next pass fail before the
-      // title. Restore only a small, regular .aux from this same build.
-      if (lastAux) await writeFileAtomic(auxFile, lastAux)
+      if (lists) await restoreLists(lists)
       rounds++
-      r = await runLatex(engine, cwd, mainFile, {
-        timeoutMs: opts.timeoutMs ?? 240_000, enableInstaller: installerAllowed, draft,
-      })
+      r = await attempt(draft)
       lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
     }
     const noPages = /^No pages of output\./m.test(lastLog) && (!draft || !lastLog.includes('AZP:'))
     const ok = r.code === 0 && !r.timedOut && !noPages
-    if (ok && !opts.probeOnly && !interrupted) {
-      const stat = await fs.lstat(auxFile).catch(() => null)
-      lastAux = stat?.isFile() && stat.size <= 4_000_000 ? await fs.readFile(auxFile).catch(() => undefined) : undefined
-    }
+    if (ok && lists && !interrupted) lists = await captureLists(cwd, base)
     if (!ok) lastLog = `[${label}] exit=${r.code} timedOut=${r.timedOut}\n${lastLog}\n${r.stdout}`
     return ok
   }
@@ -489,7 +603,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   if (opts.probeOnly) return { ok: true, rounds, log: lastLog, errors: [] }
 
   if (opts.withBibtex ?? await needsBibtex(cwd, base, opts.cwd)) {
-    await runBibtex(cwd, base)
+    await runBibtex(cwd, base, opts.enableInstaller !== false)
   }
 
   // Reuse the cross-reference passes for fitting. Widths can change
@@ -505,6 +619,10 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   const adjusted = () => !!(plan.size || equations.size || flowWrap || relaxLines || heights?.title || heights?.longTables.size || heights?.floats?.size)
   await refine(false)
   const second = await runPass('pass2', draft)
+  if (!second) {
+    const failure = outputFailure(lastLog)
+    if (failure) return { ok: false, rounds, log: lastLog, errors: [failure] }
+  }
   if (second) await refine(false)
   else if (adjusted()) await updatePlan(new Map())
   const bibliography = path.join(cwd, base + '.bbl')
@@ -528,7 +646,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
     if (ok3 && /(?:arxiv-zh-fit: wrap line|Overfull \\[hv]box|Optional argument of \\twocolumn\s+too tall)/.test(lastLog) && await refine(true)) {
       ok3 = await runPass('fit resolved content')
     }
-    if (!ok3 && adjusted()) {
+    if (!ok3 && adjusted() && !outputFailure(lastLog)) {
       await updatePlan(new Map())
       recovered = true
       ok3 = await runPass('natural widths')
@@ -545,16 +663,20 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
 
   // A class can stop with exit code zero and leave a PDF that was copied
   // with the source or produced by an unsuccessful earlier attempt.
-  const current = await fs.stat(pdfFile, { bigint: true }).catch(() => null)
-  let fresh = !!current?.isFile() && current.size > BigInt(8) && (!priorPdf ||
-    current.mtimeNs !== priorPdf.mtimeNs || current.ctimeNs !== priorPdf.ctimeNs ||
-    current.size !== priorPdf.size || current.ino !== priorPdf.ino)
-  if (fresh && ok3) {
+  const current = await outputStat(pdfFile)
+  const before = priorPdf as Awaited<ReturnType<typeof outputStat>>
+  let fresh = !!current?.isFile() && current.size > BigInt(8) && (!before ||
+    current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs ||
+    current.size !== before.size || current.ino !== before.ino)
+  if (fresh && ok3 && current) {
     const file = await fs.open(pdfFile, 'r')
     try {
       const header = Buffer.alloc(5)
       await file.read(header, 0, 5, 0)
-      fresh = header.toString('ascii') === '%PDF-'
+      const size = Number(current.size)
+      const tail = Buffer.alloc(Math.min(size, 4096))
+      await file.read(tail, 0, tail.length, size - tail.length)
+      fresh = header.toString('ascii') === '%PDF-' && /%%EOF\s*$/.test(tail.toString('latin1'))
     } finally { await file.close() }
   }
   const ok = ok3 && fresh

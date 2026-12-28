@@ -14,6 +14,38 @@ import { applyLayoutPlan, measureHeights, responsiveLayout } from '../src/lib/la
 
 const tex = String.raw
 
+test('A&A 旧模板仅在文末复读 aux 时切换 natbib，保留首次读取的重复文献检查', () => {
+  const input = tex`\documentclass[longauth]{aa}
+% \begin{document}
+\usepackage{natbib}
+\begin{document}
+Text \citep{First,Second}.
+\end{document}`
+  for (const source of [input, input.replace('{natbib}', '{natbib}\n\\usepackage{ctex}')]) {
+    const output = injectChinese(source).tex
+    const start = output.indexOf(tex`\@ifclassloaded{aa}`)
+    const before = output.slice(start, output.lastIndexOf(tex`\begin{document}`))
+    assert.ok(start > output.indexOf(tex`\usepackage{natbib}`))
+    assert.ok(before.includes(tex`\@ifpackageloaded{natbib}`))
+    assert.ok(before.includes(tex`\@ifundefined{NAT@testdef}`))
+    assert.ok(before.includes(tex`\ifpatchable{\enddocument}{\@enddocumenthook}`))
+    assert.ok(before.includes(tex`\ifpatchable{\enddocument}{\input\jobname.aux}`))
+    assert.ok(before.includes(tex`\let\@newl@bel\@testdef\let\bibcite\NAT@testdef`))
+    assert.equal(output.split(tex`\let\bibcite\NAT@testdef`).length, 2)
+    assert.ok(output.endsWith(tex`\begin{document}
+Text \citep{First,Second}.
+\end{document}`))
+  }
+  for (const cls of ['aa_local', 'aa-survey2']) {
+    const output = injectChinese(input.replace('{aa}', '{' + cls + '}')).tex
+    assert.ok(output.includes('\\@ifclassloaded{' + cls + '}'))
+    assert.equal(output.split(tex`\let\bibcite\NAT@testdef`).length, 2)
+  }
+  for (const cls of ['aastex631', 'article', 'aaa', 'aa/else', 'aa_special.cls']) {
+    assert.ok(!injectChinese(input.replace('{aa}', '{' + cls + '}')).tex.includes('AZAA-AUX'))
+  }
+})
+
 test('PRIMEarxiv 样式中的摘要标题可本地化，但原稿示例和术语原样保留', () => {
   const style = tex`\renewenvironment{abstract}
 {\centerline{\normalsize \bfseries Abstract}\vskip 0.1in\begin{quote}}{\end{quote}}
@@ -36,6 +68,27 @@ An additional description.
   assert.match(rows[0].payload, /Code for the model/)
   assert.match(rows[1].payload, /additional description/)
   for (const row of rows) assert.doesNotMatch(source.slice(row.start, row.end), /textwidth|-.723|\.5,0|dimexpr|\[0,1\]/)
+})
+
+test('microtype 联合激活字宽调整时仅对 XeTeX 关闭扩展，保留字距和其他选项', () => {
+  const input = tex`\usepackage[
+    activate={true,nocompatibility},
+    tracking=true % keep the setting
+  ]{microtype}`
+  const fixed = sanitizePreamble(input)
+  const command = tex`\ifdefined\XeTeXversion\PassOptionsToPackage{expansion=false}{microtype}\fi`
+  assert.equal(fixed.tex, tex`\PassOptionsToPackage{activate={true,nocompatibility},tracking=true}{microtype}` +
+    command + tex`\usepackage{microtype}`)
+  assert.equal(sanitizePreamble(fixed.tex).tex, fixed.tex)
+  for (const line of [tex`\RequirePackage[expansion=true]{microtype}`, tex`\usepackage[activate]{microtype}`,
+    tex`\PassOptionsToPackage{activate={true,nocompatibility}}{microtype}`]) {
+    assert.ok(sanitizePreamble(line).tex.includes(command))
+  }
+  for (const line of [tex`\usepackage[activate=true,expansion=false]{microtype}`,
+    tex`\usepackage[activate=false,tracking=true]{microtype}`, tex`\usepackage[activate=true]{other}`,
+    tex`% \usepackage[expansion=true]{microtype}`, tex`\usepackage[expansion=\userChoice]{microtype}`]) {
+    assert.equal(sanitizePreamble(line).tex, line)
+  }
 })
 
 test('旧 CVPR 的 Times 字体避免 microtype 查询非原生字形，作者选项保留', () => {

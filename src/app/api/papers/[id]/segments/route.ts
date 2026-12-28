@@ -12,9 +12,9 @@ type Context = { params: Promise<{ id: string }> }
 const noCache = { headers: { 'Cache-Control': 'no-store' } }
 
 async function staleRevision(id: string, expected: unknown) {
-  if (typeof expected !== 'string' || !expected) return
   const state = await getState(id).catch(() => null)
-  if (state?.updatedAt !== expected) {
+  if (state?.error?.code === 'ACTIVE_ELSEWHERE' || state?.error?.code === 'RESTORE_INTERRUPTED' ||
+      (typeof expected === 'string' && expected && state?.updatedAt !== expected)) {
     return NextResponse.json({ code: 'STALE_REVIEW', error: '译本已更新，请重新核对。', state },
       { ...noCache, status: 409 })
   }

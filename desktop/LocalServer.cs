@@ -25,6 +25,20 @@ internal sealed class LocalServer : IDisposable {
         return request;
     }
 
+    // HttpWebRequest.ReadWriteTimeout only limits each individual read.
+    // An unrelated listener on a reused port can otherwise hold startup or
+    // the close check open indefinitely by trickling bytes.
+    static string ReadPrefix(HttpWebRequest request, int length) {
+        using (var timer = new Timer(delegate { request.Abort(); }, null, request.Timeout, Timeout.Infinite))
+        using (var response = (HttpWebResponse)request.GetResponse()) {
+            if (response.StatusCode != HttpStatusCode.OK) return "";
+            using (var input = new StreamReader(response.GetResponseStream())) {
+                var chars = new char[length];
+                return new string(chars, 0, input.ReadBlock(chars, 0, chars.Length));
+            }
+        }
+    }
+
     static int Port(int requested) {
         var listener = new TcpListener(IPAddress.Loopback, requested);
         try {
@@ -43,15 +57,11 @@ internal sealed class LocalServer : IDisposable {
             // Avoid two independent task queues modifying a library served by the browser edition.
             var address = new Uri("http://127.0.0.1:" + preferred + "/api/papers");
             try {
-                using (var response = Request(address, 1300).GetResponse())
-                using (var input = new StreamReader(response.GetResponseStream())) {
-                    var chars = new char[32];
-                    string start = new string(chars, 0, input.ReadBlock(chars, 0, chars.Length));
-                    if (start.StartsWith("{\"papers\":[", StringComparison.Ordinal)) {
-                        throw new InvalidOperationException("浏览器版正在运行。请先确认翻译已完成，再关闭它的启动窗口并重新打开桌面版。");
-                    }
+                const string marker = "{\"papers\":[";
+                if (ReadPrefix(Request(address, 1300), marker.Length) == marker) {
+                    throw new InvalidOperationException("浏览器版正在运行。请先确认翻译已完成，再关闭它的启动窗口并重新打开桌面版。");
                 }
-            } catch (WebException) {} catch (IOException) {}
+            } catch (WebException) {} catch (IOException) {} catch (ObjectDisposedException) {}
             return Port(0);
         }
     }
@@ -96,15 +106,15 @@ internal sealed class LocalServer : IDisposable {
             if (current == null || current.HasExited) return -1;
             var request = Request(new Uri(Origin, "api/desktop"), timeout);
             request.Headers.Set("X-Arxiv-Session", session);
-            using (var response = request.GetResponse())
-            using (var reader = new StreamReader(response.GetResponseStream())) {
-                var json = new JavaScriptSerializer { MaxJsonLength = 256 };
-                var info = json.Deserialize<Dictionary<string,int>>(reader.ReadToEnd());
-                int pid, jobs;
-                if (info != null && info.TryGetValue("pid", out pid) && pid == current.Id &&
-                    info.TryGetValue("jobs", out jobs)) return jobs;
-            }
+            var text = ReadPrefix(request, 257);
+            if (text.Length == 0 || text.Length > 256) return -1;
+            var json = new JavaScriptSerializer { MaxJsonLength = 256, RecursionLimit = 4 };
+            var info = json.DeserializeObject(text) as Dictionary<string, object>;
+            object pid, jobs;
+            if (info != null && info.TryGetValue("pid", out pid) && pid is int && (int)pid == current.Id &&
+                info.TryGetValue("jobs", out jobs) && jobs is int && (int)jobs >= 0) return (int)jobs;
         } catch (WebException) {} catch (IOException) {} catch (ArgumentException) {} catch (InvalidOperationException) {}
+        catch (FormatException) {} catch (OverflowException) {}
         return -1;
     }
 

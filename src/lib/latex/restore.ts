@@ -7,10 +7,22 @@ export function methodName(text: string) {
     (/[a-z][A-Z]/.test(text) || /^[A-Z]{2,}[a-z]{2,}/.test(text))
 }
 
+// A saved monospace field can have acquired adjacent prose along with
+// the name. Only undo short word-for-word spellings. In particular never
+// drop a suffix, number, negation or delimiter when rebuilding a draft.
+function simpleCodeSpelling(original: string, field: string) {
+  if (field.trim() === original) return true
+  if (/[未没无不否非禁勿]/.test(field)) return false
+  const source = original.split(/([A-Za-z]+)/)
+  const target = field.split(/([A-Za-z]+|\p{Script=Han}+)/u)
+  return target.length === source.length && source.every((part, i) => part === target[i] ||
+    (i % 2 === 1 && /^\p{Script=Han}{1,4}$/u.test(target[i])))
+}
+
 /** Only new model output and layout samples should pin stylized names.
  * A cached translation may have an intentionally reviewed spelling. */
 export function preserveIdentifiers(source: string, translated: string, tokens: ProtectedToken[],
-  options: { methodNames?: boolean } = {}) {
+  options: { methodNames?: boolean; cached?: boolean } = {}) {
   for (let i = 0; i < tokens.length; i++) {
     const mono = tokens[i].raw === '\\texttt{'
     if (!mono && (!options.methodNames || !/^\\(?:emph|textit|textbf|textsf|textsc)\{$/.test(tokens[i].raw))) continue
@@ -32,6 +44,7 @@ export function preserveIdentifiers(source: string, translated: string, tokens: 
     const inner = translated.slice(start + open.length, end)
     if (/[⟦⟧]/.test(inner) && (!mono || /[⟦⟧]/.test(inner.replace(/⟦\d+⟧/g, '')) ||
         inner.match(/⟦\d+⟧/g)?.join() !== original.match(/⟦\d+⟧/g)?.join())) continue
+    if (options.cached && !simpleCodeSpelling(original, inner)) continue
     translated = translated.slice(0, start + open.length) + original + translated.slice(end)
   }
   return translated

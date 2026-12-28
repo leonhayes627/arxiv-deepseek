@@ -2,26 +2,53 @@
 
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
-import { badgeClass, needsReview, paperStatus } from '@/lib/labels'
+import { badgeClass, needsReview } from '@/lib/labels'
 import type { PaperState } from '@/lib/types'
 import { paperId, paperUrl } from '@/lib/paper-id'
+import { validRecord } from '@/lib/paper-state'
 import { modelLabel } from '@/lib/models'
 import Icon from './Icon'
 import { latestRequest, paperActivity } from './paper-session'
+import { matchesHistory, statusText } from './reader-state'
 
-function group(p: PaperState) {
-  if (paperActivity(p) !== 'idle') return 'running'
-  if (p.stage === 'failed' || p.stage === 'paused' || needsReview(p)) return 'unfinished'
-  return p.preview ? 'preview' : p.stage
+type HistoryView = { papers: PaperState[]; unavailable: boolean; unreadable: number; knownRecords: boolean }
+
+export function refreshedHistory(last: HistoryView, data: {
+  papers?: PaperState[]; unavailable?: boolean; unreadable?: number; missing?: boolean
+} | null): HistoryView {
+  const stale = { ...last, unavailable: true, unreadable: 0 }
+  if (!Array.isArray(data?.papers) || (data.unavailable !== undefined && data.unavailable !== false) ||
+      (data.unreadable !== undefined && (!Number.isSafeInteger(data.unreadable) || data.unreadable < 0)) ||
+      (data.missing !== undefined && typeof data.missing !== 'boolean')) return stale
+  for (const p of data.papers) {
+    // An in-progress restore can briefly be shown as paused in another window.
+    const transient = p?.stage === 'paused' && p.error?.code === 'ACTIVE_ELSEWHERE'
+    if (!validRecord(transient ? { ...p, restoringTarget: undefined } : p) ||
+        (p.meta.primaryClass !== undefined && typeof p.meta.primaryClass !== 'string')) return stale
+  }
+  // A first launch may have no directory. Once any record was observed,
+  // even an unreadable one, only a confirmed empty listing clears it.
+  const unreadable = data.unreadable ?? 0
+  if (!data.papers.length && (unreadable || (data.missing && last.knownRecords))) {
+    return { ...stale, unreadable, knownRecords: true }
+  }
+  return { papers: data.papers, unavailable: false, unreadable, knownRecords: data.papers.length > 0 }
 }
 
-export default function PaperHistory({ initial }: { initial: PaperState[] }) {
-  const [papers, setPapers] = useState(initial)
+export default function PaperHistory({ initial, initialUnreadable = 0, initialUnavailable = false }: {
+  initial: PaperState[]; initialUnreadable?: number; initialUnavailable?: boolean
+}) {
+  const [{ papers, unreadable, unavailable }, setHistory] = useState({
+    papers: initial, unreadable: initialUnreadable, unavailable: initialUnavailable || (!!initialUnreadable && !initial.length),
+    knownRecords: initial.length > 0 || initialUnreadable > 0,
+  })
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
+  const [retry, setRetry] = useState(0)
   const active = papers.some(p => paperActivity(p) !== 'idle')
   useEffect(() => {
     const requests = latestRequest()
+    const failed = () => setHistory(last => refreshedHistory(last, null))
     let timer: ReturnType<typeof setTimeout> | undefined
     async function refresh() {
       clearTimeout(timer)
@@ -29,16 +56,22 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
       const signal = requests.begin()
       // If a stalled connection never settles, replace it with a fresh
       // read. Otherwise leave four seconds between completed polls.
-      if (active) timer = setTimeout(refresh, 15000)
+      timer = setTimeout(() => {
+        if (signal.aborted) return
+        failed()
+        if (active) void refresh()
+      }, 15000)
       try {
         const r = await fetch('/api/papers', { signal, cache: 'no-store' })
-        const data = r.ok && await r.json()
-        if (!signal.aborted && Array.isArray(data?.papers)) setPapers(data.papers)
-      } catch { /* 网络恢复后刷新 */ }
-      finally {
-        if (active && !signal.aborted) {
+        const data = r.ok ? await r.json() : null
+        if (signal.aborted) return
+        setHistory(last => refreshedHistory(last, data))
+      } catch {
+        if (!signal.aborted) failed()
+      } finally {
+        if (!signal.aborted) {
           clearTimeout(timer)
-          timer = setTimeout(refresh, 4000)
+          if (active) timer = setTimeout(refresh, 4000)
         }
       }
     }
@@ -51,10 +84,10 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
       document.removeEventListener('visibilitychange', refresh)
       clearTimeout(timer)
     }
-  }, [active])
+  }, [active, retry])
   const needle = query.trim().toLowerCase()
   const shown = papers.filter(p =>
-    (!filter || (filter === 'preview' ? !!p.preview : group(p) === filter)) &&
+    matchesHistory(p, filter) &&
     (!needle || [p.id, p.meta.titleZh, p.meta.title, ...p.meta.authors ?? []].join(' ').toLowerCase().includes(needle)))
 
   return (
@@ -80,14 +113,20 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
           </label>
         </div>
       </div>
-      {shown.length === 0 ? <div className="empty">
+      {(unavailable || !!unreadable) && <div className="notice" role="status">
+        {unreadable ? '有 ' + unreadable + ' 条本地记录无法读取。' : '暂时无法读取最新翻译记录。'}
+        {unavailable && shown.length > 0 && '下方为上次读取的记录，暂时无法打开。'}
+        请检查论文库及访问权限，核对记录后再提交翻译。{' '}
+        <button className="text-btn" onClick={() => setRetry(n => n + 1)}>重新加载</button>
+      </div>}
+      {unavailable && !papers.length ? null : shown.length === 0 ? <div className="empty">
         {papers.length ? <>没有符合条件的记录。<button className="text-btn" onClick={() => { setQuery(''); setFilter('') }}>清空筛选</button></>
           : '暂无翻译记录。输入 arXiv 编号即可创建第一篇译本。'}
       </div> : (
         <div className="list">
-          {shown.map(p => (
-            <article key={p.id} className="row">
-              <Link href={paperUrl(p.id)} className="row-link">
+          {shown.map(p => {
+            const details = (
+              <>
                 <span className="row-icon"><Icon name="file" size={20} /></span>
                 <div className="row-main">
                   <div className="row-title" title={p.meta.title}>{p.preview && '【试排】'}{p.meta.titleZh || p.meta.title || paperId(p.meta.id, p.meta.version)}</div>
@@ -100,17 +139,21 @@ export default function PaperHistory({ initial }: { initial: PaperState[] }) {
                   </div>
                 </div>
                 <time dateTime={p.updatedAt} className="row-date">{p.updatedAt.slice(0, 10)}</time>
-                <span className={needsReview(p) ? 'badge warn' : badgeClass(p.stage)}>
-                  {paperActivity(p) === 'external' ? '其他窗口处理中' : paperStatus(p)}
+                <span className={unavailable || needsReview(p) ? 'badge warn' : badgeClass(p.stage)}>
+                  {unavailable ? '上次记录' : statusText(p)}
                 </span>
-                <Icon name="chevron" size={16} />
-              </Link>
-              {p.stage === 'done' && p.pdfPath && <a className="icon-btn quick-download"
+                {!unavailable && <Icon name="chevron" size={16} />}
+              </>
+            )
+            return <article key={p.id} className="row">
+              {unavailable ? <div className="row-link" aria-disabled="true">{details}</div>
+                : <Link href={paperUrl(p.id)} className="row-link">{details}</Link>}
+              {!unavailable && p.stage === 'done' && p.pdfPath && <a className="icon-btn quick-download"
                 aria-label={'下载 ' + paperId(p.meta.id, p.meta.version) + (p.preview ? ' 试排样张' : ' 中文 PDF')}
                 title={p.preview ? '下载试排样张' : '下载中文 PDF'}
                 href={`/api/papers/${encodeURIComponent(p.id)}/pdf?download=1&v=${encodeURIComponent(p.updatedAt)}`} download><Icon name="download" size={17} /></a>}
             </article>
-          ))}
+          })}
         </div>
       )}
     </section>

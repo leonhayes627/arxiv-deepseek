@@ -32,6 +32,21 @@ function seed(text = source) {
   return rows
 }
 
+test('排查中途发现驱动字体或磁盘错误，停止分段回退，原有译文和状态保持不变', async () => {
+  for (const kind of ['font-map', 'disk-full'] as const) {
+    const rows = seed()
+    const original = structuredClone(rows)
+    let calls = 0
+    const result = await repairTranslations(rows, async () => {
+      const ok = ++calls === 1
+      return { ok, rounds: 1, log: '', errors: ok ? [] : [{ kind, message: '环境不可用' }] }
+    })
+    assert.equal(calls, 2)
+    assert.equal(result.errors[0]?.kind, kind)
+    assert.deepEqual(rows, original)
+  }
+})
+
 test('离线校对检查原有数值、公式与标记，拒绝非法或重复的段落且不修改旧对象', () => {
   const rows = seed()
   const old = structuredClone(rows)

@@ -2,7 +2,9 @@ import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import type { LayoutIssue, LayoutReport } from '../types'
+import { CaptionCheck } from './caption-check'
 import { FootnoteCheck } from './footnote-check'
+import { PageObstructions } from './page-obstructions'
 import { compilerEnv, resolveBin } from './compile'
 import { inspectLog, unlinkedTargets, type PageFrame } from './layout-log'
 
@@ -55,13 +57,15 @@ export class PageStream {
 }
 
 export function inspectInk(data: Buffer, w: number, h: number, page: number, frame?: PageFrame,
-  marginNumbers?: Set<number>): LayoutIssue[] {
+  marginNumbers?: Set<number>, check?: PageObstructions): LayoutIssue[] {
   // Work in physical points when available. Intentional full-bleed art and
   // blank separators are flagged for review, never erased or cropped.
   const sx = (frame?.paperWidth ?? 612) / w
   const sy = (frame?.paperHeight ?? 792) / h
   const nearX = Math.max(1, Math.ceil(8 / sx)), nearY = Math.max(1, Math.ceil(8 / sy))
   let ink = 0, firstY = h, lastY = 0, top = 0, bottom = 0, left = 0, right = 0
+  let afterHead = h, bodyInk = 0
+  const start = frame && check ? Math.floor((frame.top - 2) / sy) : h
   for (let y = 0, i = 0; y < h; y++) {
     const before = ink
     for (let x = 0; x < w; x++, i++) {
@@ -75,9 +79,15 @@ export function inspectInk(data: Buffer, w: number, h: number, page: number, fra
     if (ink > before) {
       if (firstY === h) firstY = y
       lastY = y
+      if (y >= start) {
+        if (afterHead === h) afterHead = y
+        bodyInk += ink - before
+      }
     }
   }
   if (ink < 8) return [{ kind: 'blank', page, message: '此页接近空白，请核对是否有意留白。' }]
+  check?.pageInk(data, w, h, ink, firstY, lastY)
+  if (firstY < start) check?.belowHead(data, afterHead, bodyInk, w, h)
   // This is only a candidate. Require independent text and float evidence
   // before reporting a page number without any other content.
   if (ink < .25 * w && lastY - firstY <= .03 * h && (lastY < .12 * h || firstY >= .88 * h)) {
@@ -93,20 +103,31 @@ export function inspectInk(data: Buffer, w: number, h: number, page: number, fra
   }
   const edges = [['上', top], ['下', bottom], ['左', left], ['右', right]] as const
   const near = edges.filter(([, n]) => n >= 4).map(([label]) => label)
-  if (near.length) issues.push({ kind: 'edge', page, message: '内容距纸张' + near.join('、') +
-    '边不足 8 pt，请检查是否被裁切。' })
+  if (near.length) {
+    const issue: LayoutIssue = { kind: 'edge', page, message: '内容距纸张' + near.join('、') +
+      '边不足 8 pt，请检查是否被裁切。' }
+    issues.push(issue)
+    if (near.length === 1 && left >= 4) check?.leftEdge(issue, data, w, h, nearX)
+  }
   return issues
 }
 
 /** A single physical page number between deferred floats can indicate a
  * stranded blank page. Chapter separators and embedded pages may be intentional. */
-export function isolatedPageNumber(xml: string, page: number, frames: PageFrame[], log: string) {
+function betweenFloats(page: number, frames: PageFrame[]) {
   if (page <= 1 || page >= frames.length || frames[page - 1].floats.length ||
       !frames[page - 2].floats.some(f => !f.wrap) || !frames[page].floats.some(f => !f.wrap)) return false
+  return true
+}
+
+const bookOrOriginal = /^(?:Document Class: (?:[\w.-]{0,40}(?:book|report|reprt)[\w.-]*|memoir|ctexrep|beamer|slides|powerdot|letter|standalone)\b|File: (?:\.\/)?original\.pdf\b|Package: (?:pdfpages|emptypage)\b)/im
+
+export function isolatedPageNumber(xml: string, page: number, frames: PageFrame[], log: string) {
+  if (!betweenFloats(page, frames)) return false
   const word = xml.indexOf('<word ')
   if (word < 0 || word !== xml.lastIndexOf('<word ') ||
       /^<word [^>]{1,256}>(\d{1,4})<\/word>/.exec(xml.slice(word, word + 280))?.[1] !== String(page)) return false
-  return !/^(?:Document Class: (?:[\w.-]{0,40}(?:book|report|reprt)[\w.-]*|memoir|ctexrep)\b|File: (?:\.\/)?original\.pdf\b|Package: pdfpages\b)/im.test(log)
+  return !bookOrOriginal.test(log)
 }
 
 type TextBox = { x1: number; y1: number; x2: number; y2: number; text: string }
@@ -196,7 +217,8 @@ export function textOverlap(pageXml: string) {
 /** The coordinates come from the final PDF, not the source order.
  * Read bounded batches. Never parse entities, open links or keep the text. */
 async function inspectText(pdf: string, pages: number, frames: PageFrame[], log: string,
-  legacyFigures?: ReadonlySet<number>, footnotes?: FootnoteCheck[]) {
+  legacyFigures?: ReadonlySet<number>, footnotes?: FootnoteCheck[], checks?: PageObstructions[],
+  captions?: (CaptionCheck | undefined)[]) {
   const binary = resolveBin('pdftotext')
   const issues: LayoutIssue[] = []
   const numberPages: number[] = []
@@ -221,6 +243,8 @@ async function inspectText(pdf: string, pages: number, frames: PageFrame[], log:
       for (const m of stdout.matchAll(/<page\b[^>]*>([\s\S]*?)<\/page>/g)) {
         count++
         footnotes?.[count - 1]?.text(m[1])
+        checks?.[count - 1]?.text(m[1])
+        captions?.[count - 1]?.text(m[1])
         if (isolatedPageNumber(m[1], count, frames, log)) numberPages.push(count)
         if (labelOverlap(m[1], frames[count - 1], embedded || !!legacyFigures?.has(count))) labelOverlapPages.push(count)
         if (targets.length && !question) {
@@ -343,13 +367,20 @@ export async function auditPdf(pdf: string, log: string): Promise<LayoutReport> 
   const { frames, boxes, issues, pages, malformed } = inspectLog(await withMediaSizes(pdf, log))
   const marginNumbers = new Set<number>()
   const footnotes = frames.slice(0, pageLimit).map(frame => new FootnoteCheck(frame))
+  const embedded = /^(?:File: (?:\.\/)?original\.pdf\b|Package: pdfpages\b)/im.test(log)
+  const checks = frames.slice(0, pageLimit).map((frame, i) => new PageObstructions(frame, embedded, i + 1))
+  const captions = frames.slice(0, pageLimit).map(frame => !embedded && frame.floats.length <= 16 &&
+    frame.floats.some(f => !f.wrap) ? new CaptionCheck(frame) : undefined)
   const stream = new PageStream((data, w, h, page) => {
-    issues.push(...inspectInk(data, w, h, page, frames[page - 1], marginNumbers))
+    const check = checks[page - 1]
+    issues.push(...inspectInk(data, w, h, page, frames[page - 1], marginNumbers, check))
+    check?.raster(data, w, h)
+    captions[page - 1]?.raster(data, w, h)
     footnotes[page - 1]?.raster(data, w, h)
   })
   const [renderError, text] = await Promise.all([
     render(pdf, stream).catch(() => '逐页渲染失败。'),
-    inspectText(pdf, pages, frames, log, undefined, footnotes),
+    inspectText(pdf, pages, frames, log, undefined, footnotes, checks, captions),
   ])
   issues.push(...text.issues)
   for (const [i, check] of footnotes.entries()) {
@@ -362,14 +393,45 @@ export async function auditPdf(pdf: string, log: string): Promise<LayoutReport> 
   if (!incomplete && malformed) incomplete = '当前模板未提供完整的页面尺寸和图表位置信息。'
   if (!incomplete && pages !== stream.pages) incomplete = '渲染页数与编译记录不一致。'
   if (!incomplete) {
+    const allowSeparators = bookOrOriginal.test(log)
+    const isolated = new Set(text.numberPages)
+    for (const [i, check] of checks.entries()) {
+      const page = i + 1
+      if (check.printedBlankNotice() || check.centeredObject()) {
+        const notice = issues.findIndex(issue => issue.page === page && issue.kind === 'blank')
+        if (notice !== -1) issues.splice(notice, 1)
+      } else if (!allowSeparators) {
+        if (isolated.has(page) && marginNumbers.has(page) && check.onlyNumber() !== false) {
+          issues.push({ kind: 'blank', page, message: '本页只有页码，请核对前后图表的分页。' })
+        } else if (check.numberBetweenText(checks)) {
+          issues.push({ kind: 'blank', page, message: '本页只有页码，请核对前后内容的分页。' })
+        }
+      }
+      const sparse = allowSeparators ? undefined : check.sparseWithHead(checks)
+      if (sparse === 'footnote' && footnotes[i].bottomNote()) {
+        issues.push({ kind: 'blank', page, message: '本页内容集中在底部，请核对脚注或分页。' })
+      } else if (sparse === 'number' && (betweenFloats(page, frames) || check.matchingNeighbors(checks))) {
+        issues.push({ kind: 'blank', page, message: '本页只有页眉和页码，请核对前后内容的分页。' })
+      }
+      const stamp = check.stampOnly()
+      if (stamp && issues.includes(stamp)) issues.splice(issues.indexOf(stamp), 1)
+      if (check.collision() && !issues.some(v => v.page === page && v.kind === 'collision')) {
+        issues.push({ page, kind: 'collision', message: '图表跨过双栏间隙并与相邻正文重叠，请检查图表宽度。' })
+      }
+      if (captions[i]?.collision && !issues.some(v => v.page === page && v.kind === 'collision')) {
+        issues.push({ page, kind: 'collision', message: '图片可能遮挡图注，请检查裁切范围和图文间距。' })
+      }
+      const table = check.wideRules()
+      if ((table || check.shiftedTag(checks)) && !issues.some(v => v.page === page && v.kind === 'overflow')) {
+        issues.push({ page, kind: 'overflow', message: table ? '多行表格横线超出正文右边界，请核对表格宽度。' :
+          '公式编号明显偏离相邻编号，可能超出正文右边界。' })
+      }
+    }
     if (text.linksVisible) {
       // Preserve the missing destinations as explicit referenceWarnings.
       // A real citation, missing printed key or incomplete scan keeps the issue.
       const at = issues.findIndex(row => row.kind === 'reference')
       if (at !== -1) issues.splice(at, 1)
-    }
-    for (const page of text.numberPages ?? []) {
-      if (marginNumbers.has(page)) issues.push({ kind: 'blank', page, message: '本页只有页码，请核对前后图表的分页。' })
     }
   }
   issues.sort((a, b) => (a.page ?? Infinity) - (b.page ?? Infinity))

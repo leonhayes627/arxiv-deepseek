@@ -64,11 +64,11 @@ export function paperStatus(p: PaperState) {
   return p.preview ? '试排完成' : '已完成'
 }
 
-export function authorNames(authors: string[]) {
+export function authorNames(authors: string[], limit = 5) {
   const names = authors.map(a => a.replace(/^center\s+(?=[A-Z])/, '')
     .replace(/\$\s*\^\s*(?:\{[^{}$]{1,18}\}|[\d*,†‡§¶\s]+|\\(?:ast|dagger|ddagger|star))\s*\$/g, '')
     .replace(/\s+/g, ' ').trim()).filter(Boolean)
-  return names.slice(0, 5).join('、') + (names.length > 5 ? ' 等' : '')
+  return names.slice(0, limit).join('、') + (names.length > limit ? ' 等' : '')
 }
 
 export function isRunning(stage: Stage): boolean {

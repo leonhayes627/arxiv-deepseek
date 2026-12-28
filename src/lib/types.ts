@@ -1,6 +1,7 @@
 // Increment when new readable content can be found in a previously
 // completed scan. Never infer scanner capabilities from wall-clock time.
-export const SCAN_REVISION = 2
+export const PATH_SCAN_REVISION = 3
+export const SCAN_REVISION = PATH_SCAN_REVISION
 
 /** 论文处理阶段。degraded 表示"只出双语对照，未出中文 PDF"。 */
 export type Stage =
@@ -109,6 +110,7 @@ export interface LayoutSelfTest {
 
 export interface PublicSettings extends TranslationSettings {
   keySource: 'environment' | 'windows' | 'memory' | null
+  hasSeparateSavedKey?: boolean
   canRemember: boolean
   revision?: string
   glossary?: string
@@ -145,6 +147,8 @@ export interface Segment {
   zhPayload?: string
   /** 人工校对后的本地译文，重新编译时优先于自动表头。 */
   reviewed?: boolean
+  /** 本地规则填入的短标签。用户校对与已付费译文不继承此标记。 */
+  localLabel?: true
   /** 回填后的 latex，可直接替换原文区间 */
   zhLatex?: string
   /** 阅读器用：中文（公式保持 $...$ 形式） */
@@ -174,6 +178,8 @@ export interface CompileError {
     | 'missing-package'
     | 'missing-file'
     | 'missing-font'
+    | 'font-map'
+    | 'disk-full'
     | 'brace'
     | 'env'
     | 'math'

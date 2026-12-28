@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -37,6 +38,33 @@ async function retryFileAccess<T>(operation: () => Promise<T>) {
       if (!code || !['EPERM', 'EBUSY', 'EACCES'].includes(code) || i >= delays.length) throw error
       await delay(delays[i])
     }
+  }
+}
+
+// An open file on Windows can prevent a writer from replacing that name.
+// Read through a short-lived hard link so a slow response retains its bytes
+// without pinning the published path. No copy of a large PDF is required.
+export async function openPublishedFile(file: string) {
+  const read = (name: string) => retryFileAccess(() => fs.open(name, 'r'))
+  if (process.platform !== 'win32') return read(file)
+  const alias = file + '.' + randomUUID() + '.view'
+  try { await fs.link(file, alias) }
+  catch { return read(file) } // read-only cache or a volume without hard links
+  const unlink = () => retryFileAccess(() => fs.unlink(alias))
+  let handle
+  try { handle = await read(alias) }
+  catch (error) {
+    await unlink().catch(() => {})
+    throw error
+  }
+  try {
+    await unlink()
+    return handle
+  } catch {
+    // Some file systems can remove the alias only after the reader closes.
+    await handle.close()
+    await unlink().catch(() => {})
+    return read(file)
   }
 }
 

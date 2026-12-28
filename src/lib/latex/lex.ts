@@ -137,3 +137,23 @@ function maskCode(source: string, onVerbatim?: (start: number, end: number) => v
   }
   return start ? out + source.slice(start) : source
 }
+
+/** Some submissions keep a separate document start in each publisher
+ * branch. TeX must see the layout hooks regardless of the active branch.
+ * Inserting definitions inside an argument also breaks parameter tokens. */
+export function documentStart(tex: string) {
+  const masked = visibleSource(tex)
+  const begin = /\\begin\s*\{document\}/.exec(masked)
+  if (!begin) return -1
+  for (const c of masked.matchAll(/\\(?:ifthenelse|IfFileExists|IfBooleanTF)\b/g)) {
+    if (c.index >= begin.index) break
+    let pos = c.index + c[0].length
+    for (let n = 0; n < 3; n++) {
+      const group = readBraceGroup(masked, skipSpaces(masked, pos))
+      if (!group || masked[group.ce] !== '}') break
+      if (n > 0 && group.cs <= begin.index && begin.index < group.ce) return c.index
+      pos = group.end
+    }
+  }
+  return begin.index
+}

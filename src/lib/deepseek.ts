@@ -4,7 +4,9 @@ const ENDPOINT = 'https://api.deepseek.com'
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 export type Messages = Array<{ role: 'system' | 'user'; content: string }>
 export type Usage = { promptTokens: number; completionTokens: number }
-export type Completion = (messages: Messages, signal: AbortSignal) => Promise<string>
+// A peer worker may have failed. Don't submit another request, but allow
+// an HTTP response that is already being paid for to finish within its limit.
+export type Completion = (messages: Messages, signal: AbortSignal, stopStarting?: AbortSignal) => Promise<string>
 
 export class TranslationError extends Error {
   constructor(readonly code: string, message: string, readonly retryable = false, readonly retryAfterMs = 0) {
@@ -81,14 +83,47 @@ const errorCodes = new Map([
 // Only recognize public error codes. The upstream message can include a key,
 // the paper's text or other private details, even in an HTTP 200 envelope.
 function embeddedError(error: unknown, retryAfter: string | null) {
-  if (!error || typeof error !== 'object') return invalidResponse()
-  const { code, type } = error as { code?: unknown; type?: unknown }
-  for (const item of [code, type]) {
-    if (typeof item !== 'string' && typeof item !== 'number') continue
-    const status = /^[45]\d\d$/.test(String(item)) ? Number(item) : errorCodes.get(String(item).toLowerCase())
-    if (status) return httpError(status, retryAfter)
+  let detected: TranslationError | undefined
+  let priority = -1
+  function inspect(value: unknown, depth: number) {
+    if (!value || typeof value !== 'object' || depth >= 4) return
+    const node = value as Record<string, unknown>
+    for (const item of [node.code, node.type]) {
+      if (typeof item !== 'string' && typeof item !== 'number') continue
+      const status = /^[45]\d\d$/.test(String(item)) ? Number(item) : errorCodes.get(String(item).toLowerCase())
+      if (!status) continue
+      // A rate-limit code can coexist with a permanent error type. Never
+      // let a transient status hide authentication, balance or gateway risk.
+      const found = httpError(status, retryAfter)
+      const rank = !found.retryable ? 3 : status === 502 || status === 504 ? 2 : status === 429 ? 1 : 0
+      if (rank > priority) { detected = found; priority = rank }
+    }
+    inspect(node.error, depth + 1)
+    inspect(node.data, depth + 1)
   }
-  return invalidResponse()
+  inspect(error, 0)
+  return detected
+}
+
+// JSON.parse silently retains the last value of a repeated property. A
+// second "usage" could hide a prior charge, or a second "content" could
+// substitute another answer. Count object entries after decoding and
+// compare with the number of separators outside JSON strings. This also
+// catches keys written with Unicode escapes, without parsing model text.
+function parseEnvelope(text: string) {
+  let remaining = -1 // JSON.parse also visits the synthetic root.
+  const result = JSON.parse(text, function (this: unknown, _key: string, value: unknown) {
+    if (!Array.isArray(this)) remaining++
+    return value
+  })
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    if (quoted && text[i] === '\\') i++
+    else if (text[i] === '"') quoted = !quoted
+    else if (!quoted && text[i] === ':' && --remaining < 0) throw invalidResponse()
+  }
+  if (remaining) throw invalidResponse()
+  return result
 }
 
 // A non-streaming completion can still arrive in arbitrary UTF-8 chunks.
@@ -110,8 +145,13 @@ async function readJson(response: Response, signal: AbortSignal, errorBody = fal
         text += decoder.decode()
         // Rate limit responses can also be empty or plain text. Never
         // echo error bodies, even when they are not valid JSON.
-        if (errorBody && !text.trimStart().startsWith('{')) return
-        return JSON.parse(text)
+        if (errorBody && !text.trimStart().startsWith('{')) {
+          // A gateway can prepend a status line, wrap a stream in an array
+          // or switch to SSE. Its HTTP status alone cannot prove no work ran.
+          if (/^\s*(?:\[|(?:event|data):)|"(?:usage|choices|delta)"\s*:/im.test(text)) throw invalidResponse()
+          return
+        }
+        return parseEnvelope(text)
       }
       size += value.byteLength
       if (size > MAX_RESPONSE_BYTES) throw invalidResponse()
@@ -126,10 +166,25 @@ async function readJson(response: Response, signal: AbortSignal, errorBody = fal
   }
 }
 
-function hasCompletion(result: { choices?: unknown[]; usage?: Record<string, unknown> } | null | undefined) {
-  const usage = result?.usage
-  return !!(result?.choices?.length || tokenCount(usage?.prompt_tokens) ||
-    tokenCount(usage?.completion_tokens) || tokenCount(usage?.total_tokens))
+// On an error, only an absent usage field or explicit zeros (including
+// nested cache/reasoning counters) are safe. Malformed values cannot be
+// rounded down to zero and taken as permission for a second paid POST.
+function zeroUsage(value: unknown, depth = 0): boolean {
+  if (value === 0 || value == null || (typeof value === 'string' && /^0+$/.test(value.trim()))) return true
+  if (typeof value !== 'object' || Array.isArray(value) || depth >= 3) return false
+  const counts = Object.values(value)
+  return counts.length > 0 && counts.every(n => zeroUsage(n, depth + 1))
+}
+
+function hasCompletion(result: unknown, depth = 0): boolean {
+  if (!result || typeof result !== 'object') return false
+  if (Array.isArray(result)) return result.length > 0
+  // Only follow error/data wrappers. An excessively deep
+  // or opaque response is not evidence that a second POST is safe.
+  if (depth >= 4) return true
+  const { choices, usage, delta, error, data } = result as Record<string, unknown>
+  return (choices != null && (!Array.isArray(choices) || choices.length !== 0)) ||
+    delta != null || !zeroUsage(usage) || hasCompletion(error, depth + 1) || hasCompletion(data, depth + 1)
 }
 
 async function request(key: string, signal: AbortSignal, body?: object) {
@@ -170,6 +225,9 @@ async function request(key: string, signal: AbortSignal, body?: object) {
           throw uncertainRequest('DeepSeek 错误响应不完整')
         }
         if (hasCompletion(result)) throw uncertainRequest('DeepSeek 同时返回了错误和生成结果或用量')
+        const inside = embeddedError(result, retryAfter)
+        if (inside && (!inside.retryable || inside.code === 'DEEPSEEK_502' ||
+            inside.code === 'DEEPSEEK_504' || inside.code === 'DEEPSEEK_429')) throw inside
       } else {
         void response.body?.cancel().catch(() => {})
       }
@@ -178,13 +236,17 @@ async function request(key: string, signal: AbortSignal, body?: object) {
     }
     const result = await readJson(response, active)
     active.throwIfAborted()
-    if (result?.error) {
+    const inside = embeddedError(result, retryAfter)
+    if (result?.error || result?.data?.error || inside) {
       // A completion or non-zero usage alongside a nominally retryable error
       // may mean the model already ran. Trust neither part of this envelope.
       if (body && hasCompletion(result)) {
         throw uncertainRequest('DeepSeek 同时返回了错误和生成结果或用量')
       }
-      throw embeddedError(result.error, retryAfter)
+      // A bare code on HTTP 200 without an error object is insufficient
+      // evidence that a nominally transient request is safe to repeat.
+      if (!inside || (!result?.error && inside.retryable)) throw invalidResponse()
+      throw inside
     }
     return result
   } catch (error) {
@@ -223,7 +285,7 @@ export async function testDeepSeek(key: string, model: string, signal: AbortSign
 }
 
 function tokenCount(value: unknown) {
-  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value
   return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : 0
 }
 
@@ -232,16 +294,17 @@ export function deepSeekCompletion(key: string, model: string, onUsage?: (usage:
   // Scoped to this paper's client, never persisted or shared across accounts.
   const seen = new Set<string>()
   let limitedUntil = 0
-  return async (messages, signal) => {
+  return async (messages, signal, stopStarting) => {
+    const dispatch = stopStarting ? AbortSignal.any([signal, stopStarting]) : signal
     let retryAt = 0
     for (let attempt = 0; ; attempt++) {
-      signal.throwIfAborted()
+      dispatch.throwIfAborted()
       // A 429 applies to other workers using this client as well.
       let deadline = Math.max(retryAt, limitedUntil)
       while (deadline > Date.now()) {
         const wait = deadline - Date.now()
-        try { await delay(wait, undefined, { signal }) }
-        finally { signal.throwIfAborted() }
+        try { await delay(wait, undefined, { signal: dispatch }) }
+        finally { dispatch.throwIfAborted() }
         if (limitedUntil <= deadline) break
         deadline = limitedUntil
       }
@@ -251,7 +314,7 @@ export function deepSeekCompletion(key: string, model: string, onUsage?: (usage:
           model, messages, stream: false, thinking: { type: 'disabled' },
         })
       } catch (error) {
-        signal.throwIfAborted()
+        dispatch.throwIfAborted()
         if (!(error instanceof TranslationError) || !error.retryable || attempt >= 2 || error.retryAfterMs > 30_000) {
           throw error
         }
@@ -270,7 +333,8 @@ export function deepSeekCompletion(key: string, model: string, onUsage?: (usage:
       if (typeof result.id === 'string' && result.id.length > 0) {
         if (result.id.length > 256) throw invalidResponse()
         if (seen.has(result.id)) throw new TranslationError('DUPLICATE_RESPONSE', 'DeepSeek 重复返回了同一次请求的结果，请稍后继续。')
-        if (seen.size >= 512) seen.delete(seen.values().next().value!)
+        // Long papers can span thousands of requests. Expire IDs with
+        // the paper's client, never partway through that same translation.
         seen.add(result.id)
       }
       // A local accounting error must never trigger another paid request.
@@ -280,6 +344,11 @@ export function deepSeekCompletion(key: string, model: string, onUsage?: (usage:
       })
       if (choice.finish_reason === 'content_filter') {
         throw new TranslationError('CONTENT_FILTER', 'DeepSeek 已过滤此段内容，已保留原文，未自动重发。')
+      }
+      // An explicit stop with no visible output can still be a billed
+      // request. Distinguish it from the deliberate length-retry signal.
+      if (!incomplete && !/[^\s\p{Cc}\p{Cf}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/u.test(content)) {
+        throw new TranslationError('EMPTY_RESPONSE', 'DeepSeek 返回了空译文，未收到可见字符。为避免重复计费，已停止自动重发，请核对用量后再继续。')
       }
       return incomplete ? '' : content.trim()
     }

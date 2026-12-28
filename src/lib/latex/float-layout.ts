@@ -90,9 +90,24 @@ export const floatLayout = String.raw`
       \fi
     \fi
   \fi}
+% A center environment can still center a standalone image across the
+% entire column while wrapfig narrows its linewidth. Record the final
+% scaled box, never a child of the image, a minipage or another float.
+\def\az@centerimage#1{%
+  \setbox\az@object=\hbox{#1}%
+  \az@record{\az@object}{I}\box\az@object}
 \def\az@fitwidth{%
   \egroup
+  \let\az@deliver\@firstofone
   \ifdefined\az@active\else
+    \ifdefined\c@WF@wrappedlines\ifnum\c@WF@wrappedlines>\@ne
+      \def\az@imagekind{image}\def\az@centerenv{center}\def\az@mp{mpfootnote}%
+      \ifx\az@kind\az@imagekind\ifx\@currenvir\az@centerenv
+        \ifdefined\az@insidefloat\else\ifx\@mpfn\az@mp\else
+          \let\az@deliver\az@centerimage
+        \fi\fi
+      \fi\fi
+    \fi\fi
     % Standalone artwork has no surrounding float height check.
     \ifdim\dimexpr\ht\az@object+\dp\az@object\relax>.94\textheight
       \typeout{arxiv-zh-fit: standalone line \the\inputlineno}%
@@ -101,9 +116,9 @@ export const floatLayout = String.raw`
   \fi
   \ifdim\wd\az@object>\dimexpr\az@limit+.1pt\relax
     \typeout{arxiv-zh-fit: \az@kind\space line \the\inputlineno}%
-    \az@resize{\az@limit}{!}{\box\az@object}%
+    \az@deliver{\az@resize{\az@limit}{!}{\box\az@object}}%
   \else
-    \box\az@object
+    \az@deliver{\box\az@object}%
   \fi
   \endgroup}
 \NewDocumentCommand{\az@image}{s o o m}{%
@@ -157,6 +172,17 @@ export const floatLayout = String.raw`
   \ifdim#1<\az@limit\az@limit=#1\relax\fi
   \setbox\az@object\hbox\bgroup#2\az@fitwidth}
 \long\def\ArxivZhGraphicLine#1{\centerline{\az@artrow{\linewidth}{#1}}}
+% Frames on a line with explicit horizontal fill. When the natural row
+% fits, restore the stretchable gap instead of centering a compact box.
+\long\def\ArxivZhGraphicSpread#1{%
+  \begingroup
+  \setbox\az@object=\hbox{#1}%
+  \ifdim\wd\az@object>\linewidth
+    \ArxivZhGraphicBox{\box\az@object}%
+  \else
+    \leavevmode\hbox to \linewidth{\unhbox\az@object}%
+  \fi
+  \endgroup}
 \NewDocumentCommand{\ArxivZhGraphicBox}{o O{c} +m}{%
   \IfNoValueTF{#1}{\mbox{\az@artrow{\linewidth}{#3}}}{%
     \begingroup

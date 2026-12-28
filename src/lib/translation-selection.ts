@@ -1,18 +1,36 @@
 import { codeLabel } from './latex/identifiers'
 import { methodName } from './latex/restore'
+import { addressOnly } from './translation-contacts'
 import type { Segment } from './types'
 
 type Candidate = Pick<Segment, 'kind' | 'payload' | 'tokens' | 'origLatex'>
+
+function taskAction(kind: Segment['kind'], text: string, origLatex?: string) {
+  return (kind === 'cell' || kind === 'item') && !origLatex?.includes('\\texttt{') &&
+    /^(?:make|put|take|pour|fold|move|draw|write|remove|pick|place|carry|close|open|lift|insert|rotate|sort|stack|arrange|push|pull|press|turn|find|measure|add|build|collect|select|compare|compute|estimate|calculate|predict|generate|train|evaluate) (?:a |an |the )?[a-z]+(?:[ -][a-z]+){0,2}[.!]?$/i.test(text) &&
+    text.split(' ').some(w => /^[a-z]/.test(w) && w.length >= 2) && !/[A-Z]/.test(text.slice(1))
+}
+
+// Old versions could mark short actions done without ever translating
+// them. Only surface literal prose, never a formatted code name or command.
+export function plainTaskAction({ kind, payload, tokens, origLatex }: Candidate) {
+  return !tokens.length && origLatex?.trim() === payload && taskAction(kind, payload, origLatex)
+}
 
 // Keep this decision free of network, settings and cache dependencies. An
 // older paper can list newly eligible source-only sentences without sending
 // them for translation or altering a saved translation.
 function standardCandidate({ payload, kind, tokens, origLatex }: Candidate): boolean {
-  if (origLatex && codeLabel(origLatex)) return false
+  if (origLatex && codeLabel(origLatex, kind === 'cell')) return false
   const text = payload.replace(/⟦\d+⟧/g, ' ').replace(/\s+/g, ' ').trim()
   if (!text) return false
   if ((kind === 'title' || kind === 'heading' || kind === 'keywords') && methodName(text) &&
       tokens.every(t => t.kind === 'cmd' && /^(?:\\(?:emph|textit|textbf|textsf|textsc)\{|\})$/.test(t.raw))) return false
+  // Subfigures often have just a method name. A formula, command or
+  // piece of prose next to it still needs the normal caption checks.
+  if (kind === 'caption' && /^[A-Za-z][A-Za-z0-9]{2,}$/.test(text) && methodName(text) &&
+      ((!tokens.length && payload === text) || (tokens.length === 2 && /^\\(?:sub)?caption\{$/.test(tokens[0].raw) &&
+        tokens[1].raw === '}' && payload === '⟦0⟧' + text + '⟦1⟧'))) return false
   if (kind === 'keywords') return /[A-Za-z]{2,}/.test(text) && /[a-z]/.test(text)
   if (kind === 'heading' && /^(?:[A-Z][A-Za-z]*\d+[.-][A-Z][\w.-]*|[A-Z]{2,}(?:-[A-Z0-9]{2,})+)\.?$/.test(text) &&
       !/^(?:STEP|STAGE|CHAPTER|PART|SECTION|APPENDIX|TABLE|FIGURE)-\d+\.?$/.test(text)) return false
@@ -43,9 +61,7 @@ function standardCandidate({ payload, kind, tokens, origLatex }: Candidate): boo
   if (lower.length >= 2) return true
   // Imperatives in benchmark tables are often only a verb and an object.
   // Keep identifiers and capitalized model names out of this rule.
-  if ((kind === 'cell' || kind === 'item') && !origLatex?.includes('\\texttt{') &&
-      /^(?:make|put|take|pour|fold|move|draw|write|remove|pick|place|carry|close|open|lift|insert|rotate|sort|stack|arrange|push|pull|press|turn|find|measure|add|build|collect|select|compare|compute|estimate|calculate|predict|generate|train|evaluate) (?:a |an |the )?[a-z]+(?:[ -][a-z]+){0,2}[.!]?$/i.test(text) &&
-      lower.length > 0 && !/[A-Z]/.test(text.slice(1))) return true
+  if (taskAction(kind, text, origLatex)) return true
   if (words.length >= 5 && /[.,;:]/.test(text)) return true
   return false
 }
@@ -96,6 +112,31 @@ export function shortProse(row: Candidate): boolean {
   return hasShortSyntax(row) && !standardCandidate(row)
 }
 
+// A terse heading can look exactly like the benchmark list above once
+// symbols, references and named macros are opaque. Require a grammatical
+// relation as well as a real operand. A citation alone is insufficient.
+export function symbolicHeading(row: Candidate): boolean {
+  const { kind, payload, tokens } = row
+  if ((kind !== 'heading' && kind !== 'caption' && kind !== 'title') ||
+      !tokens.length || tokens.length > 3 || payload.length > 120 ||
+      !payload.endsWith('⟧') || /[,;:/]/.test(payload)) return false
+  if (tokens[0].kind === 'cite' || !tokens.every(t => {
+    if (t.kind === 'math' || t.kind === 'ref' || t.kind === 'cite') return true
+    return t.kind === 'cmd' && (/^\\[A-Za-z]+(?:\{\d*\})?$/.test(t.raw) ||
+      /^\\ce\{[A-Za-z0-9+-]+\}$/.test(t.raw) ||
+      /^\\texorpdfstring\{\\(?:[cC]ref|ref)\{[^{}]+\}\}\{[^{}]+\}$/.test(t.raw))
+  })) return false
+  const phrase = payload.replace(/~/g, ' ')
+  const relation = /^([A-Za-z]+(?:[ -][A-Za-z]+)?) (?:of|on|for|with|in|to|between|and|involving) (?:[a-z]+ |[A-Z]{2,})?⟦0⟧/.exec(phrase)
+  const explanatory = (relation &&
+    /^(?:[A-Z][a-z]+[ -])?(?:[A-Za-z][a-z]+(?:tion|sion|ity|ness|ment|ysis|ing)|[Cc]onstraints?|[Pp]rocess|[Cc]ases?|[Pp]roofs?|[Mm]odels?|[Rr]esults?|[Cc]ard|[Ss]upplement|[Dd]atasheet)$/.test(relation[1])) ||
+    /^(?:Compare|Treat|Contrast|Evaluate) ⟦0⟧ (?:as|with|against|and) (?:[a-z]+ ){0,2}⟦1⟧$/.test(phrase) ||
+    /^[A-Z][a-z]+ly [A-Za-z][a-z]+ing ⟦0⟧$/.test(phrase) ||
+    /^The [a-z]{3,} [A-Za-z][a-z]+s ⟦0⟧ and ⟦1⟧$/.test(phrase)
+  return explanatory && !standardCandidate(row)
+}
+
 export function needsTranslation(row: Candidate): boolean {
-  return standardCandidate(row) || hasShortSyntax(row)
+  if (addressOnly(row)) return false
+  return standardCandidate(row) || hasShortSyntax(row) || symbolicHeading(row)
 }

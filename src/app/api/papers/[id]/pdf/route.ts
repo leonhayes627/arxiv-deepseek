@@ -1,4 +1,5 @@
-import { open } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
+import { openPublishedFile } from '@/lib/fsx'
 import { Readable } from 'node:stream'
 import { pdfPath } from '@/lib/paths'
 import { duringPaperRead, getState } from '@/lib/pipeline'
@@ -24,15 +25,22 @@ async function readPdf(req: Request, id: string, interrupted: () => boolean) {
   catch { return new Response('本地记录无法读取，已保留原文件。', { status: 409 }) }
   const params = new URL(req.url).searchParams
   const revision = params.get('v')
-  if (interrupted() || (revision !== null && state && revision !== state.updatedAt)) return stale()
+  if (interrupted() || state?.error?.code === 'ACTIVE_ELSEWHERE' || state?.error?.code === 'RESTORE_INTERRUPTED' ||
+      (revision !== null && state && revision !== state.updatedAt)) return stale()
   if (state?.stage !== 'done' || !state.pdfPath) return new Response('尚未生成中文 PDF', { status: 404 })
   // Range requests from an older viewer can outlive a recompile or restore.
   // Pin a single file handle for both the size check and the response body.
-  const handle = await open(pdfPath(id), 'r').catch(() => null)
+  const file = pdfPath(id)
+  const handle = await openPublishedFile(file).catch(() => null)
   if (!handle) return new Response('文件暂时无法打开，请确认 PDF 存在或重新编译。', { status: 404 })
-  const size = (await handle.stat().catch(() => null))?.size
+  const opened = await handle.stat({ bigint: true }).catch(() => null)
+  const size = Number(opened?.size)
   const latest = await getState(id).catch(() => null)
-  if (interrupted() || !size || latest?.stage !== 'done' || latest.updatedAt !== state.updatedAt) {
+  // Another process may already have rolled the state back to the same
+  // timestamp. Confirm that this exact PDF survived the transaction.
+  const published = await stat(file, { bigint: true }).catch(() => null)
+  if (interrupted() || !opened || !published || opened.dev !== published.dev || opened.ino !== published.ino ||
+      !size || latest?.stage !== 'done' || latest.updatedAt !== state.updatedAt) {
     await handle.close()
     return stale()
   }

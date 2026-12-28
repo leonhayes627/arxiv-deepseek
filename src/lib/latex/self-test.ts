@@ -39,6 +39,7 @@ const error = (message: string): LayoutSelfTest => ({ status: 'error', message }
 export function explainTestFailure(log: string, timedOut: boolean) {
   if (timedOut) return '试编译超时。请先完成 TeX 的首次初始化，再重新自检。'
   const errors = parseLog(log)
+  if (errors[0]?.kind === 'font-map' || errors[0]?.kind === 'disk-full') return errors[0].message
   const missing = missingDependency(errors)
   if (missing) return '缺少或无法加载 ' + missing + '。请用 TeX 发行版的宏包管理器补齐依赖，更新后重新自检。'
   if (errors.some(e => e.kind === 'missing-font') || /fontspec error|ctex error|fontset .*unavailable/i.test(log)) {
@@ -76,7 +77,7 @@ async function probe(engine: TexEngine) {
     const r = await runLatex(engine, dir, 'check.tex', { timeoutMs: 30000, enableInstaller: false })
     const log = await fs.readFile(path.join(dir, 'check.log'), 'utf8').catch(() => r.stdout)
     const pdf = path.join(dir, 'check.pdf')
-    if (r.timedOut || r.code !== 0 || !existsSync(pdf)) return error(explainTestFailure(log, r.timedOut))
+    if (r.timedOut || r.code !== 0 || !existsSync(pdf)) return error(explainTestFailure(log + '\n' + r.stdout, r.timedOut))
     return await verifyPage(engine, pdf, log)
   } finally {
     await fs.rm(dir, { recursive: true, force: true, maxRetries: 3 })

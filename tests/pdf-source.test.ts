@@ -38,7 +38,7 @@ function fixture(pages: Row[][]) {
       '/CIDInit /ProcSet findresource begin 12 dict begin begincmap',
       '/CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange',
       '1 beginbfrange <20> <7e> <0020> endbfrange',
-      '7 beginbfchar <01> <03b1> <02> <2208> <03> <2265> <04> <d835dc4e> <05> <f8ed> <06> <2082> <07> <0338> endbfchar',
+      '8 beginbfchar <01> <03b1> <02> <2208> <03> <2265> <04> <d835dc4e> <05> <f8ed> <06> <2082> <07> <0338> <08> <2217> endbfchar',
       'endcmap CMapName currentdict /CMap defineresource pop end end',
     ].join('\n')),
   ]
@@ -249,6 +249,173 @@ test('首页只合并同一标题块，过滤作者联系方式并保留完整�
   assert.doesNotMatch(source, /Smith|example\.test|Department|Jane|University/)
   assert.match(source, /Abstract\. We describe[\s\S]*final scenario\.[\s\S]*left column[\s\S]*right column/)
   assert.doesNotMatch(source, /\\subsection\*\{Abstract\. We/)
+})
+
+test('带独立脚注星号的续题按标题中心合并，不能把署名带进译文', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [105, 90, 'FAST METHODS FOR HIGH DIMENSIONS WITH', 14],
+    [188, 106, 'POSITIVE WEIGHTS \x08', 14],
+    [150, 145, 'JANE SMITH \x08 AND JOHN BROWN \x08', 12],
+    [61, 197, 'Abstract. We present a general family of numerical methods for positive weights.'],
+    [61, 209, 'Our proof also covers the limiting case of random inputs.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /\\subsection\*\{FAST METHODS FOR HIGH DIMENSIONS WITH POSITIVE WEIGHTS\}/)
+  assert.doesNotMatch(source, /SMITH|BROWN/)
+  assert.match(source, /limiting case of random inputs/)
+})
+
+test('按相同字号、对齐和未完句，拼合分成三块的论文标题', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [56, 100, 'Accurate Measurements of Bright G-', 18],
+    [56, 138, 'and K-type Giant Stars: Two Planets and One', 18],
+    [56, 176, 'Planet Candidate', 18],
+    [56, 214, 'John Brown, 1 Jane Smith, 2 and Andy Green', 12],
+    [56, 240, '1 Department of Astronomy, Research University.'],
+    [56, 252, '2 Example-Institut fuer Radioastronomie, Central Station, Germany.'],
+    [56, 305, 'Abstract', 12],
+    [56, 332, 'We report new observations from a telescope under changing conditions.'],
+    [56, 344, 'The final results remain stable under independent checks.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /\\subsection\*\{Accurate Measurements of Bright G- and K-type Giant Stars: Two Planets and One Planet Candidate\}/)
+  assert.doesNotMatch(source, /Smith|Germany|Institut|Station/)
+  assert.match(source, /independent checks/)
+})
+
+test('同字号独立作者行、页眉和出版日期不能混入题名，保留正文中的日期与机构', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [192, 26, 'Selected for a Viewpoint in Physics'],
+    [77, 86, 'Measurements of Scattered Light', 18],
+    [77, 124, 'Jane Smith and John Brown', 18],
+    [95, 161, '(Received 10 June 2022; revised manuscript received 18 July 2022; published 27 July 2022)'],
+    [54, 225, 'Abstract. The institute recorded the signal on the last day of June.'],
+    [54, 237, 'The report was published in the summer and covered the same region.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /\\subsection\*\{Measurements of Scattered Light\}/)
+  assert.doesNotMatch(source, /Smith|Viewpoint|revised manuscript/)
+  assert.match(source, /institute recorded/)
+  assert.match(source, /report was published/)
+})
+
+test('换行跨越任务列表时，保留成对分数和后续任务，独立数据行仍留在原页', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [55, 130, 'We found that the strongest improvements were on actions in the kitchen.'],
+    [55, 142, 'The tasks were CleanSurface (2 to 30 of 30), PickUpBowl (1 to 26), StartDevice (3 to'],
+    [55, 154, '27), PreparePan (6 to 30), RinseBasin (4 to 26), TurnOnTap (7 to 30), CloseDoor (6 to 28)'],
+    [55, 166, 'and OpenDrawer (8 to 29). We observed a consistent reduction in the running time.'],
+    [55, 205, '1 4 27 8 2 10 11 12 17 30'],
+    [55, 226, '90), LooseRow (3 to 59), SeparateRow (3 to 23), OtherRow (6 to 8)'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /StartDevice \(3 to 27\), PreparePan \(6 to 30\), RinseBasin \(4 to 26\)/)
+  assert.match(source, /CloseDoor \(6 to 28\) and OpenDrawer \(8 to 29\)/)
+  assert.doesNotMatch(source, /LooseRow|90\),|27 8 2/)
+})
+
+test('小字整栏图注按紧邻行续接，独立表格、图中标签和真正的正文不归并', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [55, 80, 'A study of the same stars under varied conditions.'],
+    [55, 92, 'These measurements allow our model to estimate the mass of smaller stars.'],
+    [55, 104, 'The full set of observations covered all of the proposed parameters.'],
+    [70, 192, 'Fig. 4. Mass of giant planets and the properties of their stars in the selected sample of distant planetary systems.', 6],
+    [70, 206, 'All dots indicate measured values for the larger stars in the selected sample, while the open circles mark the', 6],
+    [70, 220, 'other stars with no available observations of their masses.', 6],
+    [70, 234, 'GridLabel 103 206 9 18 42 63 79', 6],
+    [70, 248, 'Small chart annotations should remain inside the original diagram.', 6],
+    [55, 280, 'Our next section explains the interpretation of this particular observation.'],
+    [55, 292, 'We also measured the statistics in a smaller sample of the same systems.'],
+    [55, 304, 'The actual interval for each measurement was recorded in the following section.'],
+    [55, 316, 'This choice did not affect the original distribution of stars.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /planetary systems\. All dots indicate/)
+  assert.match(source, /open circles mark the other stars with no available observations of their masses\./)
+  assert.doesNotMatch(source, /GridLabel|Small chart annotations/)
+  assert.match(source, /masses\.\s*\n\s*Our next section/)
+})
+
+test('图注里同一行的多组数值保留单位缺字提示，不能横越表格或错接不同单位', needsPoppler, async t => {
+  for (const variant of ['aligned', 'other-unit', 'column', 'complete']) {
+    const dir = await workspace(t)
+    const title = 'Figure 3. Results of the observations of an independent sample of stars. We plotted the evolutionary trajectories for masses'
+    const pdf = fixture([[
+      [55, 80, 'We selected a small number of bright stars for our investigation.'],
+      [55, 92, 'Our observations of these stars covered a period of several years.'],
+      [55, 104, 'The same sample was observed for the entire period of the survey.'],
+      [70, 192, title + (variant === 'complete' ? '.' : ''), 6],
+      [70, 206, 'of 1.0M , 1.5M', 6],
+      [116, 206, variant === 'other-unit' ? 'and 2.0L' : 'and 2.0M', 6],
+      [variant === 'column' ? 310 : 149, 206, 'are much larger than the original values. The black lines also show our model.', 6],
+      [55, 280, 'Our estimates for the observed stars are shown in the next section.'],
+      [55, 292, 'Additional measurements are needed to explain the discrepancy.'],
+      [55, 304, 'We plan to repeat the measurements under similar conditions next year.'],
+      [55, 316, 'These results provide a useful foundation for future research.'],
+    ]])
+    await createPdfSource(pdf, dir)
+    const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+    assert.match(source, /evolutionary trajectories for masses/)
+    if (variant === 'aligned') {
+      assert.match(source, /masses of 1\.0M\\nolinkurl\{〔符号见原页〕\}, 1\.5M.* and 2\.0M.* are much larger/)
+      assert.equal(source.match(/符号见原页/g)?.length, 3)
+      assert.match(source, /black lines also show our model/)
+    } else {
+      assert.doesNotMatch(source, /1\.0M|2\.0[ML]|符号见原页/)
+    }
+  }
+})
+
+test('双倍行距的独立正文行按左右边界和基线重组成段，保留大写仪器名与后续正文', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [55, 80, 'Observation of Faint Sources under Realistic Conditions', 16],
+    [55, 159, 'Abstract. The data collection involved multiple independent assessments and a detailed analysis.'],
+    [55, 177, 'In our experiment the measurements were made using a large telescope and a high precision'],
+    [55, 195, 'Echelle Spectrograph (HIDES: Example 1999) at the Central Research Observatory. The next'],
+    [55, 213, 'observation was carried out within the same year and the observers completed their work.'],
+    [55, 231, 'The study demonstrated the reliability of the method.'],
+    [81, 257, 'Our next paragraph describes an independent study on the same instruments.'],
+    [55, 311, 'Table 1. Measurements of the frequency on three different days.'],
+    [55, 332, '10.5 30 60 40 20 999'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /high precision Echelle Spectrograph/)
+  assert.match(source, /The next observation was carried out/)
+  assert.match(source, /reliability of the method\.\s*\n\s*Our next paragraph/)
+  assert.doesNotMatch(source, /20 999\b/)
+})
+
+test('底部有明确上标的分块脚注可读，图内孤立小标签和页脚不当作脚注', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [55, 100, 'We measured the joint distribution under independent shifts in the input.'],
+    [55, 118, 'An additional test confirmed all previously reported observations about the data.'],
+    [55, 136, 'This manuscript separates each recorded line into an individual block of text.'],
+    [55, 154, 'We also repeated the experiment using identical settings across each different device.'],
+    [55, 172, 'The measurement procedure was held constant for all of these groups.'],
+    [55, 190, 'The chosen parameters are listed in the supplementary materials.'],
+    [55, 607, 'An isolated chart annotation remains on the original page.', 6],
+    [55, 664, '1', 4],
+    [58.6, 666, 'The data reduction system is supported by several national research centers in the country,', 6],
+    [59, 680, 'under an agreement with the central observatory.', 6],
+    [310, 739, '12', 10],
+  ]])
+  await createPdfSource(pdf, dir)
+  const source = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(source, /reduction system[\s\S]*country, under an agreement with the central observatory/)
+  assert.doesNotMatch(source, /isolated chart annotation|739/)
 })
 
 test('连续文献、合著者及编号单位留在原页，不丢失致谢、标识符和附录中的逐项说明', needsPoppler, async t => {

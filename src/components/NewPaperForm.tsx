@@ -9,40 +9,79 @@ import { latestRequest, requestPaper } from './paper-session'
 import Icon from './Icon'
 
 const EXAMPLES = ['2501.14787', '1706.03762', '1512.03385']
+const MAX_INPUT = 1024
+const TOO_LONG = '粘贴内容超过 1024 个字符。请重新粘贴完整的 arXiv 编号或短链接，并核对版本号。'
+
+// Edge can deliver the Enter character after compositionend but before
+// keyup. Let the IME consume the key without authorizing a form submit.
+export function paperEntryKeys() {
+  let composing = false
+  let choosing = false
+  return {
+    onCompositionStart() { composing = true },
+    onCompositionEnd() { composing = false; choosing = true },
+    onKeyUp() { choosing = false },
+    onBlur() { composing = choosing = false },
+    keyDown(event: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>) {
+      choosing = composing || event.isComposing || event.keyCode === 229
+      return choosing
+    },
+    canSubmit() { return !composing && !choosing },
+  }
+}
+
+export async function checkLocalLayout(signal: AbortSignal): Promise<LayoutSelfTest> {
+  const response = await fetch('/api/layout-test', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal,
+  })
+  const data = response.ok && await response.json()
+  if (!['pass', 'limited', 'error'].includes(data?.status) ||
+      typeof data.message !== 'string' || !data.message.trim()) throw new Error()
+  return { status: data.status, message: data.message }
+}
 
 export default function NewPaperForm() {
   const router = useRouter()
-  const { settings, openSettings } = useSettings()
+  const { settings, submissionError } = useSettings()
   const input = useRef<HTMLInputElement>(null)
   const [value, setValue] = useState('')
   const [preservePages, setPreservePages] = useState(false)
   const [busy, setBusy] = useState<'preview' | 'translate' | null>(null)
   const [navigating, startNavigation] = useTransition()
   const [submission] = useState(latestRequest)
+  const [inspection] = useState(latestRequest)
   const blocked = !!busy || navigating
-  const composing = useRef(false)
+  const [keys] = useState(paperEntryKeys)
   const [error, setError] = useState('')
   const [test, setTest] = useState<LayoutSelfTest | 'running'>()
   useEffect(() => submission.cancel, [submission])
+  useEffect(() => inspection.cancel, [inspection])
 
   async function checkLayout() {
-    if (test === 'running') return
+    if (test === 'running' || inspection.active) return
+    const signal = inspection.begin()
     setTest('running')
+    // Leave time for first-run TeX initialization and the PDF audit.
+    const timer = setTimeout(() => {
+      if (signal.aborted) return
+      inspection.cancel()
+      setTest({ status: 'error', message: '等待自检结果超时，请检查本机服务后重新自检。' })
+    }, 300_000)
     try {
-      const response = await fetch('/api/layout-test', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-      })
-      if (!response.ok) throw new Error()
-      setTest(await response.json())
+      const result = await checkLocalLayout(signal)
+      if (!signal.aborted) setTest(result)
     } catch {
-      setTest({ status: 'error', message: '自检未完成，请检查本机服务是否仍在运行。' })
+      if (!signal.aborted) setTest({ status: 'error', message: '自检未完成，请检查本机服务是否仍在运行。' })
+    } finally {
+      clearTimeout(timer)
+      if (!signal.aborted) inspection.cancel()
     }
   }
 
   async function submit(preview = false, fromInput = false) {
     if (blocked || submission.active) return
     if (!parseArxivId(value)) {
-      setError('请输入有效的 arXiv 编号或链接，例如 2501.14787v2 或 https://arxiv.org/abs/2501.14787。')
+      setError(value.length > MAX_INPUT ? TOO_LONG : '请输入有效的 arXiv 编号或链接，例如 2501.14787v2 或 https://arxiv.org/abs/2501.14787。')
       input.current?.focus()
       return
     }
@@ -58,8 +97,9 @@ export default function NewPaperForm() {
       startNavigation(() => router.push(paperUrl(id)))
     } catch (e) {
       if (signal.aborted) return
-      if (!preview && settings.provider === 'deepseek' && !settings.keySource) openSettings()
-      else setError(e instanceof Error ? e.message : '提交失败，请检查本地服务。')
+      const reason = e instanceof Error ? e.message : '提交失败，请检查本地服务。'
+      const message = preview ? reason : await submissionError(reason, signal)
+      if (!signal.aborted) setError(message)
     } finally {
       if (!signal.aborted) {
         submission.cancel()
@@ -71,7 +111,7 @@ export default function NewPaperForm() {
   return (
     <form className="submit-paper" onSubmit={e => {
       e.preventDefault()
-      if (!composing.current) void submit(false, !(e.nativeEvent as SubmitEvent).submitter)
+      if (keys.canSubmit()) void submit(false, true)
     }}>
       <div className="layout-choice">
         <div role="group" aria-label="排版方式">
@@ -88,7 +128,7 @@ export default function NewPaperForm() {
       {test && <div role="status" className={'test-result ' + (test === 'running' ? 'testing' : test.status)}>
         {test === 'running' ? '正在本机试编译中文、公式和图表，不调用翻译服务。' : <>
           {test.status === 'pass' && <Icon name="check" size={17} />}
-          <span>{test.message}</span>
+          <span style={{ overflowWrap: 'anywhere' }}>{test.message}</span>
           <button type="button" className="test-close" onClick={() => setTest(undefined)} aria-label="收起自检结果">
             <Icon name="close" size={16} />
           </button>
@@ -97,23 +137,30 @@ export default function NewPaperForm() {
       <div className="input-card">
         <label className="paper-input">
           <Icon name="link" size={21} />
-          <input ref={input} value={value} disabled={blocked} onChange={e => { setValue(e.target.value); setError('') }}
-            onCompositionStart={() => { composing.current = true }}
-            onCompositionEnd={() => { composing.current = false }}
+          {/* Edge drops a cut surrogate pair. Reserve two UTF-16 units so a
+              pasted version or second ID cannot truncate to a valid prefix. */}
+          <input ref={input} value={value} disabled={blocked} onChange={e => {
+            setValue(e.target.value)
+            setError(e.target.value.length > MAX_INPUT ? TOO_LONG : '')
+          }}
+            onCompositionStart={keys.onCompositionStart} onCompositionEnd={keys.onCompositionEnd}
+            onKeyUp={keys.onKeyUp} onBlur={keys.onBlur}
             onKeyDown={e => {
-              if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+              if (keys.keyDown(e.nativeEvent) || e.key !== 'Enter') return
               e.preventDefault()
               if (!e.repeat) void submit(false, true)
             }}
-            placeholder="粘贴 arXiv 链接或输入论文编号" aria-label="arXiv 链接或编号" maxLength={1024}
+            placeholder="粘贴 arXiv 链接或输入论文编号" aria-label="arXiv 链接或编号" maxLength={MAX_INPUT + 2}
             spellCheck={false} autoComplete="off" />
         </label>
-        <div className="submit-actions">
-          <button type="button" className="btn btn-ghost" disabled={blocked} onClick={() => void submit(true)}
+        {/* A native submit button also gets a click on implicit Enter.
+            Only direct activation of these buttons can bypass the prompt. */}
+        <div className="submit-actions" onKeyDown={e => { if (e.repeat && e.key === 'Enter') e.preventDefault() }}>
+          <button type="button" className="btn btn-ghost" disabled={blocked} onClick={e => { if (e.detail < 2) void submit(true) }}
             title="用中文占位文字生成排版样张，无需密钥，不调用 DeepSeek">
             {busy === 'preview' ? <><span className="spin" />试排中</> : '免费试排'}
           </button>
-          <button type="submit" className="btn" disabled={blocked}>
+          <button type="button" className="btn" disabled={blocked} onClick={e => { if (e.detail < 2) void submit() }}>
             {busy === 'translate' ? <><span className="spin" />提交中</> : <>开始翻译 <Icon name="arrow" /></>}
           </button>
         </div>
@@ -124,7 +171,7 @@ export default function NewPaperForm() {
           onClick={() => { setValue(ex); setError(''); input.current?.focus() }}>{ex}</button>)}
         <span className="billing">试排使用占位文字，正式翻译按 DeepSeek 用量计费</span>
       </div>
-      {error && <div role="alert" className="notice err">{error}</div>}
+      {error && <div role="alert" className="notice err" style={{ overflowWrap: 'anywhere' }}>{error}</div>}
     </form>
   )
 }

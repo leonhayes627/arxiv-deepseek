@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { normalizeGlossary } from './glossary'
 import { CACHE_ROOT } from './paths'
 import { readJson, writeJson } from './fsx'
+import { acquireSettingsWriter } from './library-writer'
 import { DEEPSEEK_MODELS, DEFAULT_DEEPSEEK_MODEL, DEFAULT_CONCURRENCY } from './models'
 import { checkKey, testDeepSeek } from './deepseek'
 import type { PublicSettings, TranslationSettings } from './types'
@@ -88,7 +89,7 @@ function publicSettings(stored: StoredSettings): PublicSettings {
   if (keySource) {
     const credential = environmentKey() || store.__arxivSessionKey || protectedKey
     const fingerprint = createHash('sha256')
-      .update(JSON.stringify([keySource, credential, revision, model, concurrency, glossary])).digest('hex')
+      .update(JSON.stringify([keySource, credential, protectedKey, revision, model, concurrency, glossary])).digest('hex')
     if (store.__arxivSessionRevision?.fingerprint !== fingerprint) {
       store.__arxivSessionRevision = { fingerprint, id: randomUUID() }
     }
@@ -96,7 +97,8 @@ function publicSettings(stored: StoredSettings): PublicSettings {
   } else {
     delete store.__arxivSessionRevision
   }
-  return { provider, model, concurrency, keySource, canRemember, revision, ...(glossary && { glossary }) }
+  return { provider, model, concurrency, keySource, canRemember, revision, ...(glossary && { glossary }),
+    ...(keySource === 'memory' && protectedKey && { hasSeparateSavedKey: true }) }
 }
 
 export async function getSettings(): Promise<PublicSettings> {
@@ -137,25 +139,35 @@ export async function changeSettings(body: Record<string, unknown>, signal: Abor
   checkCachePath()
   const revision = store.__arxivSettingsRevision ?? 0
   const current = await readStored(true)
-  const session = publicSettings(current).revision
+  const { revision: session, hasSeparateSavedKey } = publicSettings(current)
   if (body.revision !== undefined && body.revision !== session) throw new SettingsChanged()
+
+  async function verifyCurrent() {
+    const latest = await readStored(true)
+    if (JSON.stringify(latest) !== JSON.stringify(current) ||
+        publicSettings(latest).revision !== session ||
+        revision !== (store.__arxivSettingsRevision ?? 0)) throw new SettingsChanged()
+    signal.throwIfAborted()
+    checkCachePath()
+    return publicSettings(latest)
+  }
 
   async function commit(next: StoredSettings, memoryKey?: string) {
     // An earlier, slow model-list check must not put a deleted key back
     // or overwrite a newer save made in another window.
     if (store.__arxivSettingsWriting || revision !== (store.__arxivSettingsRevision ?? 0)) throw new SettingsChanged()
     store.__arxivSettingsWriting = true
+    let release: (() => Promise<void>) | undefined
     try {
-      const latest = await readStored(true)
-      if (JSON.stringify(latest) !== JSON.stringify(current) ||
-          publicSettings(latest).revision !== session) throw new SettingsChanged()
-      signal.throwIfAborted()
-      checkCachePath()
-      await writeJson(file, { ...next, revision: randomUUID() })
+      release = await acquireSettingsWriter(new SettingsChanged())
+      await verifyCurrent()
+      const saved = { ...next, revision: randomUUID() }
+      await writeJson(file, saved)
       store.__arxivSessionKey = memoryKey
       store.__arxivSettingsRevision = revision + 1
-      return getSettings()
+      return publicSettings(saved)
     } finally {
+      await release?.()
       store.__arxivSettingsWriting = false
     }
   }
@@ -166,7 +178,7 @@ export async function changeSettings(body: Record<string, unknown>, signal: Abor
   }
   if (body.action === 'forget') {
     if (environmentKey()) throw new Error('密钥来自环境变量，请在 .env.local 或系统环境中移除。')
-    return commit({ ...current, protectedKey: undefined })
+    return commit(hasSeparateSavedKey ? current : { ...current, protectedKey: undefined })
   }
   if (body.action !== 'save' && body.action !== 'test') throw new Error('未知的设置操作。')
   const settings = parseSettings(body)
@@ -178,13 +190,24 @@ export async function changeSettings(body: Record<string, unknown>, signal: Abor
   if (!environmentKey() && protectedKey && body.action === 'save' && typeof body.remember !== 'boolean') {
     throw new Error('请明确选择是否继续加密保存已有密钥。')
   }
-  const key = typed || await getDeepSeekKey()
+  if (body.action === 'save' && body.remember === true && hasSeparateSavedKey && body.replaceSavedKey !== true) {
+    throw new Error('另一个窗口已经保存了密钥。请确认是否要用当前密钥替换。')
+  }
+  // Use the credential from the revision the user confirmed. A second
+  // independent disk read could select a key just saved in another process.
+  const key = typed || environmentKey() || sessionKey || (protectedKey ? await windowsKey(protectedKey, false) : '')
   checkKey(key)
+  if (!typed && !sessionKey && protectedKey && !environmentKey()) await verifyCurrent()
   await testDeepSeek(key, settings.model, signal)
-  if (body.action === 'test') return getSettings()
+  if (body.action === 'test') return verifyCurrent()
   if (!environmentKey()) {
-    protectedKey = body.remember === true ? (!typed && protectedKey ? protectedKey : await windowsKey(key, true)) : undefined
-    sessionKey = protectedKey ? undefined : key
+    if (body.remember === true) {
+      if (typed || sessionKey || !protectedKey) protectedKey = await windowsKey(key, true)
+      sessionKey = undefined
+    } else {
+      if (!hasSeparateSavedKey) protectedKey = undefined
+      sessionKey = key
+    }
   }
   return commit({ ...settings, protectedKey, glossary }, sessionKey)
 }

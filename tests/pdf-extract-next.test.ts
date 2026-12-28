@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test'
 import { resolveBin } from '../src/lib/latex/compile'
 import { prepareSegments } from '../src/lib/latex/segments'
 import { createPdfSource } from '../src/lib/pdf-source'
+import { breakSpelling, printedWords, restoreWrappedWords } from '../src/lib/pdf-words'
 import { needsTranslation, shortProse } from '../src/lib/translation-selection'
 
 const poppler = { skip: !resolveBin('pdftotext') && '未安装 pdftotext' }
@@ -53,6 +54,43 @@ async function extract(t: TestContext, pages: Row[][]) {
   assert.equal(tex.match(/\\includegraphics\[page=/g)?.length, pages.length)
   return tex
 }
+
+test('依据同篇正文区分折行和连字符，跨页只还原断词，不移动中间的图注', poppler, async t => {
+  const tex = await extract(t, [[
+    [56, 82, 'Consistent Learning with Limited Data', 16],
+    [56, 115, 'Abstract', 13],
+    [56, 145, 'We characterize the original semi-supervised image classification task.'],
+    [56, 158, 'In particular we consider a semi-'],
+    [56, 171, 'supervised model for our experiments with the original images.'],
+    [56, 688, 'We present additional experiments that are designed to char-'],
+  ], [
+    [56, 142, 'Figure 2: This diagram shows the results for both new methods.'],
+    [56, 215, 'acterize the full impact of the training procedure on our results.'],
+    [56, 228, 'These observations show considerable gains across all settings.'],
+  ]])
+  assert.match(tex, /consider a semi-supervised model/)
+  assert.match(tex, /designed to\s+\\clearpage/)
+  assert.match(tex, /原文第 2 页\\quad 正文译读\}[\s\S]*Figure 2: This diagram[\s\S]*characterize the full impact/)
+  assert.doesNotMatch(tex, /char-\\|semisupervised|\nacterize/)
+})
+
+test('没有完整拼写、两种拼写均出现、跨越标题或其他正文时不猜断词', () => {
+  const common = printedWords(['These networks characterize our data with pre-training and pretraining.'])
+  assert.equal(breakSpelling('We used pre-', 'training for each case.', common), undefined)
+  assert.equal(breakSpelling('The mag-', 'netic field', common), undefined)
+  assert.equal(breakSpelling('We char-', 'acterize2', common), undefined)
+  const part = (text: string, heading = false, right = 490) =>
+    ({ text, heading, x: 56, right, y: 100, bottom: 180 })
+  const begin = 'We give further results from these experiments to char-'
+  const end = 'acterize the efficiency of the method in a difficult setting.'
+  for (const rest of [[part('Discussion', true), part(end)], [part(end, true)],
+    [part(end, false, 186)], [part('We also consider these results.'), part(end)]]) {
+    const pages = [[part(begin)], rest]
+    const before = structuredClone(pages)
+    restoreWrappedWords(pages, common, /^Figure \d+:/)
+    assert.deepEqual(pages, before)
+  }
+})
 
 test('双栏交错绘制的图表标题先归栏再接回断词，保留独立表号和短证明', poppler, async t => {
   const tex = await extract(t, [[

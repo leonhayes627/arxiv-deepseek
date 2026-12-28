@@ -1,6 +1,6 @@
 {
   "name": "arxiv-translator",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "engines": {
     "node": ">=22"
@@ -10,7 +10,7 @@
     "build": "next build",
     "build:desktop": "node desktop/build.mjs",
     "start": "next start -H 127.0.0.1 -p 3000",
-    "test": "tsx scripts/test-quality.ts && tsx --test tests/*.test.ts",
+    "test": "tsx scripts/test-quality.ts && tsx --test --test-concurrency=4 tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check:layout": "tsx scripts/check-layout.ts",
     "check:papers": "tsx scripts/check-papers.ts",

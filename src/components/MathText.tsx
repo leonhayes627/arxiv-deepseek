@@ -3,6 +3,7 @@
 import { memo, useMemo } from 'react'
 import { splitMath } from '../lib/latex/math-delimiters'
 import { renderFormula } from '../lib/latex/render-math'
+import { rememberDisplay } from './reader-print'
 
 function renderMath(tex: string, display: boolean): string {
   try {
@@ -27,7 +28,8 @@ function MathText({ text }: { text: string }) {
             </span>
           )
         }
-        return <span key={idx} dangerouslySetInnerHTML={{ __html: html }} />
+        return <span key={idx} ref={p.display ? node => rememberDisplay(node, p.value) : undefined}
+          dangerouslySetInnerHTML={{ __html: html }} />
       })}
     </>
   )

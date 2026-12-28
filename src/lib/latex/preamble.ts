@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
-import { readBraceGroup, skipSpaces, visibleSource } from './lex'
+import { documentStart, readBraceGroup, skipSpaces, visibleSource } from './lex'
 import { displayLayout } from './math-layout'
 import { legacyDisplayLayout } from './wide-equations'
 import { layoutSource } from './layout-source'
+import { graphicPixels, graphicPixelSupport } from './graphic-pixels'
 import { flowSmallPanels } from './gallery'
 import { readableMetricTables } from './metric-tables'
 import { responsiveLayout } from './responsive'
@@ -48,6 +49,27 @@ export function chineseFontset(platform = process.platform, windowsRoot = proces
   return files.every(name => existsSync(path.join(windowsRoot, 'Fonts', name))) ? 'windows' : 'fandol'
 }
 
+// soul's letter-by-letter reconstruction fails on Chinese. Restrict the
+// replacement to translated plain spans and preserve the active highlight
+// colour. Without the optional XeTeX effect, keep readable breakable text.
+export function withChineseHighlight(input: string) {
+  const begin = documentStart(input)
+  if (begin < 0) return input
+  const support = [
+    '\\ifdefined\\xeCJKsetup',
+    '\\IfFileExists{xeCJKfntef.sty}{\\IfFileExists{ulem.sty}{\\usepackage{xeCJKfntef}}{}}{}',
+    '\\fi',
+    '\\makeatletter',
+    '\\providecommand{\\ArxivZhHighlight}[1]{{\\bfseries #1}}',
+    '\\ifdefined\\CJKunderanyline\\ifdefined\\SOUL@hlcolor\\ifdefined\\textcolor',
+    '\\renewcommand{\\ArxivZhHighlight}[1]{\\CJKunderanyline{0pt}{\\SOUL@hlcolor{\\rule[-.2em]{1pt}{1.05em}}}{#1}}',
+    '\\fi\\fi\\fi',
+    '\\ifdefined\\pdfstringdefDisableCommands\\pdfstringdefDisableCommands{\\let\\ArxivZhHighlight\\@firstofone}\\fi',
+    '\\makeatother',
+  ].join('\n')
+  return input.slice(0, begin) + support + '\n' + input.slice(begin)
+}
+
 export function injectChinese(input: string): PreambleResult {
   const sand = sanitizePreamble(input)
   const notes = [...sand.notes]
@@ -61,6 +83,11 @@ export function injectChinese(input: string): PreambleResult {
   // Preserve the exact conference class when available. These are
   // compatible successors, not a generic single-column article fallback.
   const oldClass = dcMatch[2].trim()
+  if (oldClass === 'siamart1116' && !/\bbakoma\b/.test(dcMatch[1] ?? '') &&
+      !visible.includes('\\ArxivZhSiamStep')) {
+    tex = tex.slice(0, dcMatch.index) + legacySiamPrefix + tex.slice(dcMatch.index)
+    dcMatch.index += legacySiamPrefix.length
+  }
   const fallback = oldClass === 'revtex4-1' ? ['revtex4-2', 'AZREV42']
     : oldClass === 'mn2e' ? ['mnras', 'AZMNRAS'] : undefined
   const test = '\\IfFileExists{' + oldClass + '.cls}'
@@ -89,11 +116,29 @@ export function injectChinese(input: string): PreambleResult {
     dcMatch[0] = selected
   }
 
+  // A child file can set pixel-based crop dimensions even when the
+  // document itself only contains \input. Define the helper before any
+  // image in the preamble, including in documents that load their own ctex.
+  if (!visible.includes('\\providecommand{\\ArxivZhGraphicPx}')) {
+    const afterClass = dcMatch.index + dcMatch[0].length
+    tex = tex.slice(0, afterClass) + graphicPixelSupport(visible) + tex.slice(afterClass)
+  }
+
   // 已有 ctex 就不重复注入
   const already = /^ctex(?:art|book|rep|beamer)$/i.test(dcMatch[2].trim()) || /\\usepackage\s*(\[[^\]]*\])?\s*\{[^}]*\bctex\b[^}]*\}/.test(visible)
   if (already) {
     notes.push('源码已加载 ctex，跳过注入')
-    return { tex: withLayout(tex), injected: true, notes }
+    return { tex: withLayout(tex, oldClass), injected: true, notes }
+  }
+
+  if (oldClass === 'jss' && !visible.includes('\\ArxivZhJss')) {
+    // This branch always loads ctex and fontspec below. Leave manuscripts
+    // with their own Chinese setup or custom headings alone.
+    const prefix = legacyJssPrefix + (/\\(?:pagestyle|markboth|markright|@oddhead|@evenhead)\b/.test(visible)
+      ? '' : legacyJssHeaders)
+    tex = tex.slice(0, dcMatch.index) + prefix + tex.slice(dcMatch.index)
+    dcMatch.index += prefix.length
+    tex = fitJssNotes(tex)
   }
 
   const fontset = chineseFontset()
@@ -114,12 +159,21 @@ export function injectChinese(input: string): PreambleResult {
   // submissions written for 4.1 may use it as an author-defined macro.
   const declaresJmp = /^(?:aastex\d*|revtex4-[12])$/.test(oldClass) &&
     /\\newcommand\*?\s*\{?\s*\\jmp\b/.test(visible.split(/\\begin\s*\{document\}/, 1)[0])
+  // newtxtext sets a global .otf extension. Initialize xeCJK's lazy
+  // FangSong and optional sans family before fontspec starts looking
+  // exclusively for OpenType files. Do not require an extra Windows font.
+  const preloadFamilies = fontset === 'windows' && visible.includes('newtxtext') &&
+    /\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{\s*(?:[\w.-]+\s*,\s*)*newtxtext\s*[,}]/.test(visible.split(/\\begin\s*\{document\}/, 1)[0])
   const injectBlock = [
     ...(declaresJmp ? ['\\let\\jmp\\relax'] : []),
     ...(preserveMath ? ['\\PassOptionsToPackage{no-math}{fontspec}'] : []),
     '\\usepackage[UTF8,fontset=' + fontset + ',scheme=plain]{ctex}',
     ...(process.platform === 'win32' && !visible.includes('\\setmonofont') ?
       ['\\IfFontExistsTF{Consolas}{\\setmonofont{Consolas}[Scale=MatchLowercase]}{}'] : []),
+    ...(preloadFamilies ? [
+      '\\ifdefined\\XeTeXversion\\begingroup\\ttfamily\\endgroup\\fi',
+      '\\ifdefined\\XeTeXversion\\IfFontExistsTF{Microsoft YaHei}{\\begingroup\\sffamily\\endgroup}{}\\fi',
+    ] : []),
     '\\ctexset{linestretch=1.3}',
     // \xeCJKsetup 只在 xetex 引擎下存在；lualatex 回退时不能无条件调用
     '\\ifdefined\\xeCJKsetup\\xeCJKsetup{CJKmath=true,CJKecglue={\\hskip 0.25em plus 0.08em minus 0.05em}}\\fi',
@@ -215,6 +269,14 @@ export function injectChinese(input: string): PreambleResult {
     parts.push('\\@ifundefined{IEEEkeywordsname}{}{\\renewcommand{\\IEEEkeywordsname}{关键词}}')
   }
   if (hasHyperref) parts.push('\\hypersetup{unicode=true,bookmarksnumbered=true,pdfborder={0 0 0}}')
+  // An author may use U+223C in a URL. The Latin text font often lacks
+  // that glyph. Change only url.sty's rendering, never the link target.
+  if (visible.includes('∼') && !visible.includes('\\UrlSpecials') &&
+      /\\(?:url|nolinkurl)\s*\{[^{}\r\n]*∼[^{}\r\n]*\}/.test(visible)) {
+    parts.push('\\ifdefined\\XeTeXversion\\ifdefined\\UrlSpecials' +
+      '\\@ifpackageloaded{url}{\\@ifpackageloaded{unicode-math}{}{\\g@addto@macro\\UrlSpecials{\\do∼{\\mathord{\\sim}}}}}{}\\fi\\fi')
+    notes.push('网址中的数学波浪号 ∼ 保留原字符，链接地址不变。')
+  }
   // scheme=plain 下 ctex 不会重命名 abstractname，这里补上；用 \@ifundefined 防止类里没定义
   for (const [name, label] of Object.entries({
     abstractname: '摘要', figurename: '图', tablename: '表', refname: '参考文献', bibname: '参考文献',
@@ -264,33 +326,137 @@ export function injectChinese(input: string): PreambleResult {
     notes.push('源码没有 \\begin{document}，已追加')
   }
 
-  return { tex: withLayout(tex), injected: true, notes }
+  return { tex: withLayout(tex, oldClass), injected: true, notes }
 }
 
-/** Some submissions keep a separate document start in each publisher
- * branch. TeX must see the layout hooks regardless of the active branch.
- * Inserting definitions inside an argument also breaks parameter tokens. */
-function documentStart(tex: string) {
-  const masked = visibleSource(tex)
-  const begin = /\\begin\s*\{document\}/.exec(masked)
-  if (!begin) return -1
-  for (const c of masked.matchAll(/\\(?:ifthenelse|IfFileExists|IfBooleanTF)\b/g)) {
-    if (c.index >= begin.index) break
-    let pos = c.index + c[0].length
-    for (let n = 0; n < 3; n++) {
-      const group = readBraceGroup(masked, skipSpaces(masked, pos))
-      if (!group || masked[group.ce] !== '}') break
-      if (n > 0 && group.cs <= begin.index && begin.index < group.ce) return c.index
-      pos = group.end
-    }
+// The 2016 SIAM class bypasses modern counter hooks and takes a dvips
+// branch on XeTeX. Match its precise date and obsolete counter definition
+// before hyperref captures it. Keep the class and all label checks intact.
+const legacySiamPrefix = String.raw`\makeatletter
+\ifdefined\XeTeXversion\ifdefined\AddToHookNext\ifdefined\disable@package@load\ifdefined\@kernel@refstepcounter
+\let\ArxivZhSiamStep\refstepcounter
+\def\ArxivZhSiamLegacy#1{\stepcounter{#1}\protected@edef\@currentlabel{\csname p@#1\endcsname\csname the#1\endcsname}}
+\AddToHookNext{package/hyperref/before}{%
+  \@ifclasslater{siamart1116}{2016/11/15}{\@ifclasslater{siamart1116}{2016/11/16}{}{%
+    \ifx\ArxivZhSiamLegacy\refstepcounter
+      \let\refstepcounter\ArxivZhSiamStep
+      \ifdefined\@nohypdvipstrue\@nohypdvipstrue\fi
+      \@ifundefined{@pkg-disable@breakurl.sty}{%
+        \disable@package@load{breakurl}{}%
+        \AddToHookNext{class/siamart1116/after}{\reenable@package@load{breakurl}}}{}%
+      \AddToHookNext{package/graphicx/after}{\let\ArxivZhSiamExt\Gin@extensions}%
+      \AddToHookNext{class/siamart1116/after}{%
+        \def\ArxivZhSiamEps{.eps}%
+        \ifdefined\ArxivZhSiamExt\ifx\Gin@extensions\ArxivZhSiamEps\let\Gin@extensions\ArxivZhSiamExt\fi\fi}%
+    \fi}}{}}
+\fi\fi\fi\fi
+\makeatother
+`
+
+// JSS 3.0 requires ae in a fixed list immediately after loading article.
+// Intercept only that one request and restore the loader before it runs.
+// Keep fontenc and the author's subsequent font choices. XeTeX with
+// fontspec uses TU, so the old virtual T1 font package is unnecessary.
+const legacyJssPrefix = String.raw`\makeatletter
+\ifdefined\XeTeXversion\ifdefined\AddToHookNext
+\def\ArxivZhJssList{graphicx,color,ae,fancyvrb}
+\def\ArxivZhJssSelect#1{%
+  \def\ArxivZhJssArgs{#1}%
+  \ifx\ArxivZhJssArgs\ArxivZhJssList
+    \let\ArxivZhJssModern\@empty
+    \def\ArxivZhJssArgs{graphicx,color,fancyvrb}%
+  \fi
+  \expandafter\RequirePackage\expandafter{\ArxivZhJssArgs}}
+\def\ArxivZhJssOnce{%
+  \let\RequirePackage\ArxivZhJssPackage
+  \@ifnextchar\bgroup{\ArxivZhJssSelect}{\RequirePackage}}
+\AddToHookNext{class/article/after}{%
+  \@ifclasslater{jss}{2015/09/01}{\@ifclasslater{jss}{2015/09/02}{}{%
+    \let\ArxivZhJssPackage\RequirePackage\let\RequirePackage\ArxivZhJssOnce
+    \AddToHookNext{class/jss/after}{\ifx\RequirePackage\ArxivZhJssOnce\let\RequirePackage\ArxivZhJssPackage\fi}}}{}}
+\def\ArxivZhJssWidth{\def\TPT@hsize{\hsize\linewidth\@parboxrestore}}
+\def\ArxivZhJssNotes{%
+  \ifdefined\ArxivZhJssModern\ifdefined\TPT@hsize
+    \begingroup\edef\ArxivZhJssLimit{\the\linewidth}\TPT@hsize
+    \ifdim\hsize>\ArxivZhJssLimit\relax\aftergroup\ArxivZhJssWidth\fi\endgroup
+  \fi\fi}
+\fi\fi
+\makeatother
+`
+
+// A full-width \centerline inside myheadings leaves no room for the page
+// number. Reserve its actual width only in the original article headings.
+const legacyJssHeaders = String.raw`\makeatletter
+\ifdefined\AddToHook
+\def\ArxivZhJssHead#1{\begingroup\setbox\z@\hbox{\thepage}\advance\hsize-\wd\z@\relax#1\endgroup}
+\def\ArxivZhJssOdd{{\slshape\rightmark}\hfil\thepage}
+\def\ArxivZhJssEven{\thepage\hfil\slshape\leftmark}
+\AddToHook{begindocument/end}{%
+  \ifdefined\ArxivZhJssModern\ifx\@oddhead\ArxivZhJssOdd\ifx\@evenhead\ArxivZhJssEven
+    \def\@oddhead{\ArxivZhJssHead\ArxivZhJssOdd}\def\@evenhead{\ArxivZhJssHead\ArxivZhJssEven}%
+  \fi\fi\fi}
+\fi
+\makeatother
+`
+
+// threeparttable measures tabular before resizebox scales it. Adjust
+// only the immediately following notes, never a narrower or custom width.
+function fitJssNotes(source: string) {
+  if (!source.includes('tablenotes')) return source
+  const visible = visibleSource(source)
+  const start = /\\begin\s*\{threeparttable\}\s*\\resizebox\s*\{\s*\\linewidth\s*\}\s*\{\s*!\s*\}\s*(?=\{)/g
+  let output = '', last = 0, examined = 0
+  for (const m of visible.matchAll(start)) {
+    if (m.index < examined) continue
+    const box = readBraceGroup(visible, m.index + m[0].length)
+    if (!box || visible[box.ce] !== '}') break
+    examined = box.end
+    const body = visible.slice(box.cs, box.ce).trim()
+    if (!/^\\begin\s*\{tabular\}/.test(body) || !/\\end\s*\{tabular\}$/.test(body) ||
+        body.match(/\\(?:begin|end)\b/g)?.length !== 2) continue
+    const notes = skipSpaces(visible, box.end)
+    if (!visible.startsWith('\\begin{tablenotes}', notes)) continue
+    const end = visible.indexOf('\\end{tablenotes}', notes)
+    if (end < 0) break
+    examined = end + '\\end{tablenotes}'.length
+    if (visible.slice(notes, end).includes('\\begin{threeparttable}') ||
+        !visible.startsWith('\\end{threeparttable}', skipSpaces(visible, examined))) continue
+    output += source.slice(last, notes) + '\\ifdefined\\ArxivZhJssNotes\\ArxivZhJssNotes\\fi'
+    last = notes
   }
-  return begin.index
+  return last ? output + source.slice(last) : source
 }
 
-function withLayout(tex: string) {
+// Older A&A classes override \enddocument and skip natbib's end hook.
+// On the *second* aux read use natbib's comparison routine instead of
+// defining the same bibliography again. Keep the first read unchanged
+// so a duplicate key in the actual bibliography still raises a warning.
+const aaAuxCheck = String.raw`\makeatletter
+\@ifclassloaded{aa}{%
+  \@ifpackageloaded{natbib}{%
+    \@ifundefined{NAT@testdef}{}{\@ifundefined{ifpatchable}{}{%
+      \ifpatchable{\enddocument}{\@enddocumenthook}{%
+        \ifpatchable{\enddocument}{\input\jobname.aux}{%
+          \patchcmd{\enddocument}{\let\@newl@bel\@testdef}%
+            {\let\@newl@bel\@testdef\let\bibcite\NAT@testdef}%
+            {\typeout{AZAA-AUX: checking citations on the second aux read}}{}%
+        }{}%
+      }{}%
+    }}%
+  }{}%
+}{}%
+\makeatother
+`
+
+function withLayout(tex: string, docClass: string) {
   const begin = documentStart(tex)
   if (begin < 0 || tex.includes('% arxiv-zh: float layout')) return tex
-  return tex.slice(0, begin) + floatLayout + '\n' + responsiveLayout + '\n' + displayLayout + '\n' + legacyDisplayLayout + '\n' + tex.slice(begin)
+  // Some authors rename their local A&A class. Keep both the actual
+  // class-loaded guard and the checks for its specific aux-reading code.
+  const citations = /^aa(?:[_-][a-zA-Z0-9_-]+)?$/.test(docClass)
+    ? aaAuxCheck.replace('{aa}', '{' + docClass + '}') : ''
+  return tex.slice(0, begin) + floatLayout + '\n' + responsiveLayout + '\n' + displayLayout + '\n' + legacyDisplayLayout + '\n' +
+    citations + tex.slice(begin)
 }
 
 /** Some local conference styles typeset this heading directly in the abstract environment. */
@@ -426,6 +592,23 @@ export function localizeStyle(tex: string): string {
   return balanceHeader(style)
 }
 
+// microtype's "activate" also enables font expansion, which XeTeX
+// rejects. Forward the original static options first: passing the override
+// before an explicit [activate=...] lets the later option turn it back on.
+const disableXeExpansion = '\\ifdefined\\XeTeXversion\\PassOptionsToPackage{expansion=false}{microtype}\\fi'
+
+function asksForExpansion(options: string) {
+  if (!/^[a-zA-Z0-9=,_.{}\s-]+$/.test(options)) return false
+  const flat = options.replace(/\{([^{}]*)\}/g, (_, value: string) => value.replaceAll(',', ' '))
+  if (/[{}]/.test(flat)) return false
+  let active = false
+  for (const item of flat.split(',')) {
+    const explicit = /^(?:activate|expansion)(?:\s*=\s*(true|false)(?:\s+.*)?)?$/.exec(item.trim())
+    if (explicit) active = explicit[1] !== 'false'
+  }
+  return active
+}
+
 /**
  * 只做"让 xelatex 能跑"的清洗，不注入 ctex。
  * 需要对**所有** tex 文件执行 —— 不少论文把 \usepackage 和 \pdfminorversion
@@ -528,14 +711,15 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
         return raw.replace(/[^\n]/g, ' ')
       })
   }
-  // XeTeX does not implement pdfTeX's px unit. Only translate explicit
-  // spacing dimensions, never CSS snippets, prose or graphic dimensions.
+  // XeTeX does not implement pdfTeX's px unit. Restrict the conversion
+  // to explicit spacing and graphic dimensions, never CSS snippets or prose.
   if (tex.includes('px')) {
     const active = visibleSource(tex)
     const adjusted = tex.replace(/(?<!\\)\\(?:[hv]space\*?|addvspace)\s*\{\s*[+-]?(?:\d+\.?\d*|\.\d+)\s*px\s*\}/g,
       (raw, index) => active.startsWith(raw, index) ? raw.replace('px', 'bp') : raw)
     if (tex !== adjusted) notes.push('已将旧版 pdfTeX 的 px 间距转换为 XeTeX 可读取的 bp。')
-    tex = adjusted
+    tex = graphicPixels(adjusted)
+    if (tex !== adjusted) notes.push('已适配图片尺寸和裁剪参数中的 px 单位，保留 LuaTeX 的原始比例。')
   }
   // Two balance requests around the same bibliography can split a
   // non-final page prematurely. Keep the final request in the ACM layout.
@@ -548,11 +732,25 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
       notes.push('文献列表前后重复要求双栏平衡，已保留末次设置。')
     }
   }
+  if (tex.includes('microtype') && tex.includes('\\PassOptionsToPackage')) {
+    const active = visibleSource(tex)
+    tex = tex.replace(/\\PassOptionsToPackage\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*\{microtype\}/g, (raw, opts, i) => {
+      if (!active.startsWith(raw, i) || !asksForExpansion(opts) || tex.startsWith(disableXeExpansion, i + raw.length)) return raw
+      notes.push('XeLaTeX 不支持 microtype 字宽扩展，已在编译副本中关闭该选项。')
+      return raw + disableXeExpansion
+    })
+  }
   const packages = visibleSource(tex)
   // XeTeX cannot look up native glyphs in the legacy 8-bit Times fonts
   // loaded by older CVPR/ICCV styles. Keep microtype's other features.
-  const legacyTimes = /\\(?:usepackage|RequirePackage|documentclass)\s*(?:\[[^\]]*\]\s*)?\{(?:[^},]+,)*\s*(?:cvpr|iccv|times)\s*[,}]/.test(packages)
-  const passedProtrusion = /\\PassOptionsToPackage\s*\{[^{}]*\bprotrusion\b[^{}]*\}\s*\{microtype\}/.test(packages)
+  const beforeBody = packages.split(/\\begin\s*\{document\}/, 1)[0]
+  const legacyTimes = /\\(?:usepackage|RequirePackage|documentclass)\s*(?:\[[^\]]*\]\s*)?\{(?:[^},]+,)*\s*(?:cvpr|iccv|times)\s*[,}]/.test(beforeBody)
+  const classAt = beforeBody.search(/\\documentclass\b/)
+  const microtypeOptions = /\\(?:PassOptionsToPackage\s*\{((?:[^{}]|\{[^{}]*\})*)\}|(?:usepackage|RequirePackage)\s*\[([^\]]*)\])\s*\{(?:[^},]+,)*\s*microtype\s*[,}]/g
+  const passedProtrusion = legacyTimes && [...beforeBody.matchAll(microtypeOptions)].some(m =>
+    /\b(?:protrusion|activate)\b/.test(m[1] ?? m[2]))
+  const disableProtrusion = '\\PassOptionsToPackage{protrusion=false}{microtype}'
+  let earlyMicrotype = false
   const commentPackage = /\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{(?:[^},]+,)*\s*(?:verbatim|comment)\s*[,}]/.exec(packages)
   const explicitPrefix = /\\PassOptionsToPackage\s*\{[^{}]*\bcommandnameprefix\s*=[^{}]*\}\s*\{changes\}/.test(packages)
   const todo = /\\usepackage\s*\[([^\[\]{}]{1,360})\]\s*\{todonotes\}/.exec(packages)
@@ -612,8 +810,12 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
       // verbatim/comment declares a comment environment. Request the
       // changes package's own conditional prefix for conflicting names.
       let prefix = ''
-      if (legacyTimes && kept.includes('microtype') && !passedProtrusion && !/\bprotrusion\b/.test(o)) {
-        prefix = '\\PassOptionsToPackage{protrusion=false}{microtype}'
+      if (legacyTimes && index < beforeBody.length && kept.includes('microtype') && !passedProtrusion &&
+          !earlyMicrotype && !/\b(?:protrusion|activate)\b/.test(o)) {
+        // Another style or the class itself can require microtype first.
+        // A late option on the author's second import has no effect.
+        if (classAt >= 0 && index > classAt) earlyMicrotype = true
+        else prefix = disableProtrusion
         notes.push('旧版 Times 字体与 XeLaTeX 的字符悬挂功能不兼容，已关闭该功能。')
       }
       if (commentPackage && commentPackage.index <= index && kept.includes('changes') &&
@@ -627,10 +829,19 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
           !/\\PassOptionsToPackage\s*\{[^{}]*\}\s*\{todonotes\}/.test(packages)) {
         prefix += '\\PassOptionsToPackage{' + todo[1].trim() + '}{todonotes}'
       }
+      if (kept.length === 1 && kept[0] === 'microtype' && asksForExpansion(o.slice(1, -1))) {
+        notes.push('XeLaTeX 不支持 microtype 字宽扩展，已保留其他设置及 LuaLaTeX 原选项。')
+        return prefix + '\\PassOptionsToPackage{' + o.slice(1, -1) + '}{microtype}' +
+          disableXeExpansion + '\\' + command + '{microtype}'
+      }
       if (!changed) return prefix + whole
       return prefix + `\\${command}${o}{${kept.join(',')}}${cjkEnvironments}${code}`
     },
   )
+  if (earlyMicrotype) {
+    const at = visibleSource(tex).search(/\\documentclass\b/)
+    if (at >= 0) tex = tex.slice(0, at) + '\\ifdefined\\XeTeXversion' + disableProtrusion + '\\fi' + tex.slice(at)
+  }
 
   // 2) 注释掉 pdftex 专用原语赋值（\pdfminorversion=4 之类，xetex 里根本不存在）
   const primitives = visibleSource(tex)

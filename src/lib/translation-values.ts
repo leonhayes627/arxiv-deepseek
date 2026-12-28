@@ -1,4 +1,5 @@
 import type { ProtectedToken } from './types'
+import { permutedValues } from './translation-bindings'
 
 // Treat an explicit power and its written-out unit as the same notation.
 // Keep the exponent attached to its own measurement, not just in the bag
@@ -12,10 +13,15 @@ export function lengthPowers(text: string) {
       (_, prefix, braced, plain) => prefix + ((braced || plain) === '2' ? '²' : '³'))
 }
 
+// In TeX prose "layers---8" reads "layers—8". Keep the dash outside
+// any numeric placeholder. Do not consume "-5---2" (a negative endpoint)
+// or the explicit sign following a dash, as in "loss--- -8".
+export const proseNumberDash = /(?<=[A-Za-z\u4e00-\u9fff]{2}[ \t]?)---?(?=[ \t~]*\.?\d)/g
+
 // Equality is textual after a small set of unambiguous presentation changes.
 // Never round, convert units or coerce measured values to floating point.
 function decimalText(text: string) {
-  return lengthPowers(text).replace(/[０-９＋－]/g, ch => ch.normalize('NFKC'))
+  return lengthPowers(text).replace(proseNumberDash, ' ').replace(/[０-９＋－]/g, ch => ch.normalize('NFKC'))
     .replace(/(?<=[A-Za-z0-9米里⟧)])[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, power => '^' + power.normalize('NFKC'))
     .replace(/[−﹣]/g, '-').replace(/．(?=\d)/g, '.')
     .replace(/(?<![\d.])\d{1,3}(?:[,\u00a0\u2009\u202f]\d{3})+(?!\d|,\d)/g,
@@ -94,9 +100,35 @@ function numbers(s: string, tokens: ProtectedToken[]) {
   return dates.sort().join('|') + ':' + (withoutRanges(text).match(numberPattern) ?? []).map(n => n.toLowerCase()).sort().join('|')
 }
 
+// Keep the operation distinct from its scale and the time denominator.
+// Named magnitudes here never change digits or the user's saved wording.
+// Uppercase FLOPS also occurs as a rate abbreviation. Preserve the case
+// rather than inferring a missing "/s" from the surrounding prose.
+const computePrefixes = new Map<string, string>()
+export const operationUnits: Array<[string, number]> = []
+for (const [exp, names] of [
+  [0, ''], [3, 'k K thousand 千'], [4, '万'], [6, 'M million 百万'], [7, '千万'],
+  [8, '亿'], [9, 'G B billion 十亿'], [12, 'T trillion 万亿'], [15, 'P quadrillion'], [18, 'E quintillion'],
+] as const) {
+  const [prefix, ...aliases] = names.split(' ')
+  for (const alias of [prefix, ...aliases]) computePrefixes.set(alias, prefix)
+  operationUnits.push([prefix + 'FLOPs', exp], [prefix + 'FLOPS', exp])
+}
+
+const computeScale = [...computePrefixes.keys()].filter(Boolean).sort((a, b) => b.length - a.length).join('|')
+const computation = new RegExp('(?<=[0-9⟧])[ ~\\t]*(?:(' + computeScale +
+  ')[ ~\\t]*)?(?:次[ ~\\t]*)?(FLOPS|FLOPs?|floating[- ]point operations?|浮点运算|浮点操作)(?![a-zA-Z0-9_])', 'g')
+
+export function operationText(text: string) {
+  if (!/FLOP|floating[- ]point|浮点/.test(text)) return text
+  return text.replace(computation, (_, scale, noun) =>
+    ' ' + computePrefixes.get(scale ?? '') + (noun === 'FLOPS' ? 'FLOPS' : 'FLOPs'))
+}
+
 // English and Chinese spellings of the *same* unit share one code.
 // Distinguish e.g. MB from Mb, seconds from milliseconds and 万 from 亿.
 const unitGroups = [
+  ...operationUnits.map(([name]) => name),
   'ms msec millisecond milliseconds 毫秒', 'μs µs us microsecond microseconds 微秒', 'ns nanosecond nanoseconds 纳秒',
   's sec secs second seconds 秒 秒钟', 'min mins minute minutes 分钟', 'h hr hrs hour hours 小时', 'day days 天',
   'mm millimeter millimeters millimetre millimetres 毫米', 'cm centimeter centimeters centimetre centimetres 厘米 公分',
@@ -104,8 +136,8 @@ const unitGroups = [
   'μm µm micrometer micrometers 微米', 'nm nanometer nanometers 纳米',
   'kg kilogram kilograms 千克 公斤', 'mg milligram milligrams 毫克', 'g gram grams 克',
   'μg µg ug microgram micrograms 微克', 'ng nanogram nanograms 纳克',
-  'Hz hertz 赫兹', 'kHz KHz 千赫兹', 'MHz 兆赫兹', 'GHz 吉赫兹',
-  'THz 太赫兹', 'PHz 拍赫兹', 'fps FPS 帧/秒', 'px pixel pixels 像素',
+  'Hz hertz 赫兹', 'kHz KHz 千赫兹 千赫', 'MHz 兆赫兹 兆赫', 'GHz 吉赫兹 吉赫 千兆赫兹 千兆赫',
+  'THz 太赫兹 太赫', 'PHz 拍赫兹', 'fps FPS 帧/秒', 'px pixel pixels 像素',
   'KB kB 千字节', 'MB 兆字节', 'GB 吉字节', 'TB 太字节', 'KiB', 'MiB', 'GiB', 'TiB',
   'kb kbit kbits 千比特', 'Mb Mbit Mbits 兆比特', 'Gb Gbit Gbits 吉比特',
   'Mbps', 'Gbps', 'kbps Kbps', 'Tbps', 'bit bits 比特', 'byte bytes 字节',
@@ -131,13 +163,21 @@ const measured = new RegExp(boundary + '(' + atom + ')[\\s~]*(' + unitPattern + 
 const hyphenatedUnit = new RegExp('([\\d⟧])-(?=(?:' + unitPattern + ')(?![a-zA-Z0-9]))', 'gu')
 const timePattern = [...units].filter(([, code]) => /^(?:μs|ms|ns|s|min|h)$/.test(code))
   .map(([unit]) => unit).sort((a, b) => b.length - a.length).join('|')
-const perTime = new RegExp('^\\s*(?:/|／|(?:per|every|each)\\s+|每)\\s*(' + timePattern + ')(?![a-zA-Z])')
+const per = '\\s*(?:/|／|(?:per|every|each)\\s+|每)\\s*'
+const perTime = new RegExp('^' + per + '(' + timePattern + ')(?![a-zA-Z])')
+// Consume the denominator as part of the unit: "20 MB/s to 30 MB/s"
+// is a range just like "20 to 30 MB/s". Unit checks remain case sensitive.
+const denominator = per + '(?:' + timePattern + ')(?![a-zA-Z])'
+const rangeUnit = '(?:' + unitPattern + '|tokens?|samples?|frames?|个?(?:词元|令牌|样本)|帧)(?:' + denominator + ')?'
+const temperature = new RegExp('(摄氏|华氏)\\s*(' + atom + ')\\s*度', 'g')
 const eachTime = /每(微秒|毫秒|纳秒|秒钟?|分钟|小时)(?:[\u4e00-\u9fff]{0,6})\s*$/
 // 帧/秒 is already a complete unit in the main unit table.
 const throughputItem = new RegExp(boundary + '(' + atom + ')\\s*(?:个\\s*)?(tokens?|samples?|frames?|词元|令牌|样本|次|帧(?!/秒))(?![a-zA-Z])', 'gi')
 const dataRates: Record<string, string> = { 'kb/s': 'kbps', 'Mb/s': 'Mbps', 'Gb/s': 'Gbps', 'frame/s': 'fps' }
 const scorePoints = new RegExp(boundary + '(' + atom + ')[-\\s~]+points?\\b', 'gi')
-const listMember = new RegExp(boundary + '(' + atom + ')\\s*(?:,\\s*(?:and|or)?|and|or|to|和|与|、|，|以及|及|或|至|到|[-–—~～])\\s*$')
+const directional = '(?:增加|增长|增大|提高|提升|降低|减少|减小|上升|下降|下跌|缩短|延长|跌|降|升|增|减)'
+const listMember = new RegExp(boundary + '(' + atom + ')\\s*(?:,\\s*(?:and|or)?|and|or|to|和|与|、|，|以及|及|或|[至到]|变为|(' +
+  directional + ')[至到]|[-–—~～])\\s*$')
 const mathOperators: Record<string, string> = {
   '\\lt': '<', '\\gt': '>', '\\le': '≤', '\\ge': '≥', '\\leq': '≤', '\\geq': '≥', '\\neq': '≠', '\\pm': '±',
 }
@@ -152,7 +192,7 @@ function visibleText(text: string, tokens: ProtectedToken[]) {
       return Object.hasOwn(mathOperators, symbol) ? mathOperators[symbol] : marker
     }
     return t && /^\\(?:,|;| |thinspace)$/.test(t.raw) ? ' ' : '|'
-  })
+  }).replace(/\s+/g, ' ').replace(temperature, '$2$1度')
 }
 
 function rateUnit(text: string, m: RegExpExecArray, unit: string) {
@@ -160,7 +200,7 @@ function rateUnit(text: string, m: RegExpExecArray, unit: string) {
   const power = /^[nμmck]?m$/.test(unit) && /^\s*\^\s*\{?([23])(?!\d)\}?/.exec(text.slice(end, end + 12))
   if (power) { unit += '^' + power[1]; end += power[0].length }
   const before = text.slice(Math.max(0, m.index - 52), m.index)
-    .replace(/\d+(?:\.\d+)?\s*[a-zA-Z\u4e00-\u9fff]{1,5}\s*(?:和|与|及|、)\s*$/, '')
+    .replace(/\d+(?:\.\d+)?\s*[a-zA-Z\u4e00-\u9fff]{0,5}\s*(?:和|与|及|、|至|到)\s*$/, '')
   const duration = perTime.exec(text.slice(end, end + 28))?.[1] ??
     eachTime.exec(before)?.[1] ?? (/^(?:km|m)$/.test(unit) && /时速(?:为|是)?\s*$/.test(before) ? 'h' : '')
   if (!duration || unit === 'fps') return unit
@@ -176,7 +216,7 @@ export function disambiguateD(text: string) {
     .replace(/(\d)-d(?=\s+(?:outputs?|inputs?|vectors?|embeddings?|features?|representations?|descriptors?|poses?|spaces?)\b)/gi, '$1D')
 }
 
-function explicitUnits(text: string, kelvin: Set<string>) {
+function explicitUnits(text: string, kelvin: Set<string>, moves: ReturnType<typeof sourceMovements> = []) {
   const required: string[] = [], implied: string[] = []
   const visible = disambiguateD(text)
     .replace(/(\d)\s*(?:--?|[–—])\s*(?=\d)/g, '$1至')
@@ -186,6 +226,18 @@ function explicitUnits(text: string, kelvin: Set<string>) {
     .replace(/([\d⟧])\s*个\s*(像素|维度|小时|字节|比特)/g, '$1$2')
     .replace(/(\d)\s*位(?=模型|精度|整数|浮点|量化|编码|数据|宽)/g, '$1比特')
     .replace(/像素数(大于|小于|少于|超过|多于|为|不超过)\s*(\d+)/g, '$1$2像素')
+  // A list may share a unit ("30 and 60 frames/s"). A directional verb
+  // may share it only when both endpoints and the source movement agree.
+  function implyList(index: number, suffix: string, value: string) {
+    let prefix = visible.slice(Math.max(0, index - 180), index)
+    for (let prev = listMember.exec(prefix); prev; prev = listMember.exec(prefix)) {
+      const [, previous, verb] = prev
+      if (verb && !moves.some(m => m.from === previous && m.n === value && m.up === upward.test(verb))) break
+      value = previous
+      implied.push(value.toLowerCase() + suffix)
+      prefix = prefix.slice(0, prev.index)
+    }
+  }
   for (const m of visible.matchAll(measured)) {
     const value = m[1]
     if (m[2] === 's' && /^(?:19|20)\d{2}$/.test(value)) continue
@@ -200,19 +252,16 @@ function explicitUnits(text: string, kelvin: Set<string>) {
       const extra = /^\s*[(（]\s*(\d+(?:\.\d+)?)\s+(?:in|during|for|on)\s+\S/i.exec(visible.slice(end, end + 64))
       if (extra) implied.push(extra[1] + suffix)
     }
-    // A list may have a single suffix, e.g. "93, 73 and 91 percent".
-    // Bind it to its neighbours only, never to unrelated numbers.
-    let prefix = visible.slice(Math.max(0, m.index - 180), m.index)
-    for (let prev = listMember.exec(prefix); prev; prev = listMember.exec(prefix)) {
-      implied.push(prev[1].toLowerCase() + suffix)
-      prefix = prefix.slice(0, prev.index)
-    }
+    implyList(m.index, suffix, value)
   }
   for (const m of visible.matchAll(throughputItem)) {
     if (m[2] === '次' && !/采样\s*$/.test(visible.slice(Math.max(0, m.index - 8), m.index))) continue
     const unit = /^(?:samples?|样本|次)$/i.test(m[2]) ? 'sample' : /^(?:frames?|帧)$/i.test(m[2]) ? 'frame' : 'token'
     const rate = rateUnit(visible, m, unit)
-    if (rate !== unit) required.push(m[1].toLowerCase() + ':' + rate)
+    if (rate !== unit) {
+      required.push(m[1].toLowerCase() + ':' + rate)
+      implyList(m.index, ':' + rate, m[1])
+    }
   }
   // A success rate may be reported in "points". This permits an explicit
   // 百分点 in translation without inferring percentages from geometric points.
@@ -255,6 +304,51 @@ function percentages(text: string, tokens: ProtectedToken[]) {
     .map(m => m[2] + ':' + m[1]).sort().join('|')
 }
 
+// A TeX dollar sign is an independent protected token. Checking the bag of
+// digits alone would allow a price to trade places with a quantity or date.
+const priced = new RegExp('⟦(\\d+)⟧[ ~]*(' + numeric.source + ')', 'g')
+function dollarAmounts(text: string, tokens: ProtectedToken[]) {
+  return [...text.matchAll(priced)].filter(m => tokens[Number(m[1])]?.raw === '\\$')
+    .map(m => m[1] + ':' + m[2].toLowerCase()).sort().join('|')
+}
+
+// Accept the currency before or after a price. Do not infer a currency
+// from an unqualified $, ¥, 元 or "dollar", which have regional meanings.
+const denominations = [
+  ['USD', 'US$', 'US dollars', 'US dollar', 'U.S. dollars', 'U.S. dollar', '美元', '美金'],
+  ['EUR', 'euros', 'euro', '€', '欧元'], ['GBP', 'British pounds', 'British pound', '£', '英镑'],
+  ['CNY', 'RMB', '人民币'], ['JPY', '日元'], ['CAD', '加元'], ['AUD', '澳元'],
+]
+const currency = new Map(denominations.flatMap(names => names.map(n => [n, names[0]] as const)))
+const currencyNames = [...currency.keys()].map(name => name.replace(/[.$]/g, '\\$&')).join('|')
+const denomination = '(?<![A-Za-z])(' + currencyNames + ')(?![A-Za-z])'
+const pricedBefore = new RegExp(denomination + '[ ~]*(' + numeric.source + ')', 'g')
+const pricedAfter = new RegExp(boundary + '(' + numeric.source + ')[ ~]*' + denomination, 'g')
+function currencies(text: string) {
+  const amounts = new Map<string, Set<string>>()
+  function add(value: string, name: string) {
+    const code = currency.get(name)!
+    const group = amounts.get(value) ?? new Set<string>()
+    group.add(code)
+    amounts.set(value, group)
+  }
+  for (const [, name, value] of text.matchAll(pricedBefore)) add(value, name)
+  for (const [, value, name] of text.matchAll(pricedAfter)) add(value, name)
+  return amounts
+}
+function changedCost(source: string, target: string, tokens: ProtectedToken[]) {
+  if (tokens.some(t => t.raw === '\\$') && dollarAmounts(source, tokens) !== dollarAmounts(target, tokens)) return true
+  if (!/\d/.test(source) || !/(?:USD|US\$|U\.?S\.? dollar|EUR|euro|GBP|British pound|CNY|RMB|JPY|CAD|AUD|€|£)/.test(source)) return false
+  const original = currencies(source)
+  if (!original.size) return false
+  const translated = currencies(target)
+  for (const [value, codes] of original) {
+    const after = translated.get(value)
+    if (codes.size === 1 && after?.size === 1 && !after.has([...codes][0])) return true
+  }
+  return false
+}
+
 const dataPair = new RegExp(boundary + '(' + atom + ')\\s*(±|[x×*]\\s*10\\s*\\^)\\s*\\{?(' + atom + ')', 'g')
 function coupledValues(text: string) {
   // The same two numbers have a different meaning if the uncertainty
@@ -262,10 +356,10 @@ function coupledValues(text: string) {
   return [...text.matchAll(dataPair)].map(([, a, op, b]) => a + (op === '±' ? op : 'e') + b).sort().join('|')
 }
 
-const pairedValues = new RegExp(boundary + '(' + atom + ')\\s*(?:(?:' + unitPattern + ')\\s*)?' +
-  '(--?|[–—~～]|to\\b|(?:增加|增长|增大|提高|提升|降低|减少|减小|上升|下降|缩短|延长|跌|降|升|增|减)?[至到]|[和与、，,])\\s*(?=(' + atom + '))', 'g')
-const betweenValues = new RegExp('\\bbetween\\s+(' + atom + ')\\s+and\\s+', 'gi')
-const initialValue = new RegExp('^\\s*(?:' + unitPattern + ')?\\s*则?[是为](?:原始|原先|原来|初始|先前|旧)')
+const pairedValues = new RegExp(boundary + '(' + atom + ')\\s*(?:' + rangeUnit + '\\s*)?' +
+  '(--?|[–—~～]|to\\b|' + directional + '?[至到]|变为|[和与、，,])\\s*(?=(' + atom + '))', 'g')
+const betweenValues = new RegExp('\\bbetween\\s+(' + atom + ')\\s*(?:' + rangeUnit + '\\s+)?and\\s+', 'gi')
+const initialValue = new RegExp('^\\s*(?:' + rangeUnit + ')?\\s*则?[是为](?:原始|原先|原来|初始|先前|旧)')
 
 function changedRange(source: string, target: string) {
   // Only flag direct contradictions. A translation may expand a range into
@@ -449,18 +543,20 @@ const movement = new RegExp('\\b(increas(?:e[ds]?|ing)|decreas(?:e[ds]?|ing)|rai
   'reduc(?:e[ds]?|ing|tion)|ris(?:e[ns]?|ing)|rose|grew|grow(?:s|n|ing|th)?|fell|fall(?:s|en|ing)?|' +
   'drop(?:s|ped|ping)?|declin(?:e[ds]?|ing))\\b(?:\\s+(?!by\\b|of\\b|to\\b|from\\b|and\\b|or\\b)[a-z-]+){0,5}' +
   '\\s+(by|of|to|from)\\s+(' + atom + ')', 'gi')
-const destination = new RegExp('^\\s*(?:' + unitPattern + ')?\\s+to\\s+(' + atom + ')', 'i')
-const translatedMovement = new RegExp('(增加|增长|增大|上升|提高|提升|延长|增幅|增|升|下降|降低|减少|减小|下跌|缩短|降幅|降|减)' +
-  '(了|至|到|为)?\\s*(' + atom + ')', 'g')
-function changedMovement(source: string, target: string) {
-  const changes = [...source.matchAll(movement)].flatMap(m => {
+const destination = new RegExp('^\\s*(?:' + rangeUnit + ')?\\s+to\\s+(' + atom + ')', 'i')
+const translatedMovement = new RegExp('(增幅|降幅|' + directional + ')(了|至|到|为)?\\s*(' + atom + ')', 'g')
+const upward = /^(?:增|升|上|提|延长)/
+function sourceMovements(source: string) {
+  return [...source.matchAll(movement)].flatMap(m => {
     const mode = m[2].toLowerCase()
     const n = mode === 'from' ? destination.exec(source.slice(m.index + m[0].length))?.[1] : m[3]
-    return n ? [{ n, up: /^(?:inc|rai|ris|rose|gr)/i.test(m[1]), delta: mode === 'by' || mode === 'of' }] : []
+    return n ? [{ n, from: mode === 'from' ? m[3] : '', up: /^(?:inc|rai|ris|rose|gr)/i.test(m[1]), delta: mode === 'by' || mode === 'of' }] : []
   })
+}
+function changedMovement(changes: ReturnType<typeof sourceMovements>, target: string) {
   if (!changes.length) return false
   return [...target.matchAll(translatedMovement)].some(([, verb, word, n]) => {
-    const up = /^(?:增|升|上|提|延长)/.test(verb)
+    const up = upward.test(verb)
     const candidates = changes.filter(c => c.n === n)
     return candidates.length > 0 && !candidates.some(c => c.up === up && (!word || verb.endsWith('幅') || c.delta === (word === '了')))
   })
@@ -494,7 +590,7 @@ function reversedOutcomes(source: string, target: string) {
 }
 
 // The digits may all be present but assigned to the wrong dimensions,
-// metrics or references. Require a reciprocal swap of two distinct labels.
+// metrics or references. Require a swap or a closed permutation of labels.
 // A missing label or a paraphrase is insufficient evidence on its own.
 const namedValues = [
   'height 高度', 'width 宽度', 'mean 均值 平均值', 'median 中位数',
@@ -540,9 +636,37 @@ function swappedAssignments(source: string, target: string) {
   if (!/\d/.test(source)) return false
   const a = assignments(source)
   if (a.size < 2) return false
-  const b = assignments(target)
-  const changed = [...a].filter(([name, n]) => n && b.get(name) && b.get(name) !== n)
-  return changed.some(([name, n]) => changed.some(([other, v]) => v === b.get(name) && b.get(other) === n))
+  return permutedValues(a, assignments(target))
+}
+
+// "2M" establishes a scale, not what was counted. Only compare unique
+// amounts followed by explicit objects. Images, frames and samples may
+// describe the same data. A parameter or duration is a different quantity.
+const countAmount = /(?<![\w.\/+⟦-])(\d+(?:\.\d+)?)(?:[ ~]*([kKMBT])(?![A-Za-z])|[ ~]+(thousand|million|billion|trillion)\b)?/g
+const countedEnglish = /^[ ~]+(?:(training|testing|test|validation) )?(parameters|images|photos|samples|videos|tokens|sentences|frames)\b/
+const countedChinese = /^[ ~]*(?:[个张幅条段份][ ~]*)?(?:(训练|测试|验证)(?:集的?)?[ ~]*)?(参数|样本|图像|图片|照片|视频|词元|句子|语句|帧|小时|分钟|毫秒|秒钟?)(?!参数|样本|图片|图像|特征|大小|化|模型|值|设置|量|数量|率|级|集)/
+const splitNames = new Map([['training', '训练'], ['test', '测试'], ['testing', '测试'], ['validation', '验证']])
+function countedObjects(text: string, pattern: RegExp) {
+  const objects = new Map<string, { role?: string; parameter: boolean; duration: boolean } | null>()
+  for (const m of text.matchAll(countAmount)) {
+    const id = m[1] + (units.get(m[2] || m[3]) ?? '')
+    const end = m.index! + m[0].length
+    const noun = pattern.exec(text.slice(end, end + 48))
+    if (!noun || objects.has(id)) { objects.set(id, null); continue }
+    objects.set(id, { role: splitNames.get(noun[1]) ?? noun[1],
+      parameter: /^(?:parameters|参数)$/.test(noun[2]), duration: /^(?:小时|分钟|毫秒|秒)/.test(noun[2]) })
+  }
+  return objects
+}
+
+function changedCountObject(source: string, target: string) {
+  if (!/\d/.test(source) || !/\b(?:parameters|images|photos|samples|videos|tokens|sentences|frames)\b/.test(source)) return false
+  const translated = countedObjects(target, countedChinese)
+  for (const [id, a] of countedObjects(source, countedEnglish)) {
+    const b = translated.get(id)
+    if (a && b && (b.duration || b.parameter !== a.parameter || (a.role && b.role && a.role !== b.role))) return true
+  }
+  return false
 }
 
 const productPair = new RegExp(boundary + '(' + atom + ')\\s*(?:×|[xX*^]|乘以?)\\s*\\{?(' + atom + ')', 'g')
@@ -602,19 +726,25 @@ export function valueProblem(source: string, target: string, tokens: ProtectedTo
   if ((/[%％]\s*[%％]/.test(b) && !/[%％]\s*[%％]/.test(a)) ||
       (!/\bpercent\b/i.test(a) && (a.match(/[%％]/g) ?? []).length !== (b.match(/[%％]/g) ?? []).length) ||
       percentages(a, tokens) !== percentages(b, tokens)) return '百分比与数值不匹配，请勿重复百分号或对调数值'
-  const x = visibleText(a, tokens).replace(/\s+/g, ' '), y = visibleText(b, tokens).replace(/\s+/g, ' ')
+  if (changedCost(a, b, tokens)) return '币种或金额与原文不一致，请保留货币标记及其对应的数值'
+  const x = operationText(visibleText(a, tokens)), y = operationText(visibleText(b, tokens))
   if (coupledValues(x) !== coupledValues(y)) return '误差范围或科学计数法与原文不一致'
   const kelvin = new Set([
     ...[...x.matchAll(/\btemperature\s+(?:(?:of|is|was)\s+)?(\d+(?:\.\d+)?)\s*K\b/gi)].map(m => m[1]),
     ...[...y.matchAll(/(\d+(?:\.\d+)?)\s*开尔文/g)].map(m => m[1]),
   ])
-  const from = explicitUnits(x, kelvin), to = explicitUnits(y, kelvin)
+  const moves = sourceMovements(x)
+  const from = explicitUnits(x, kelvin), to = explicitUnits(y, kelvin, moves)
   if (!covers(from, to) || !covers(to, from)) return '单位或数量级与原文不一致，请保留数值及其单位'
-  if (changedRange(x, y)) return '范围的起止值顺序或连接方式与原文不一致'
+  // The denominator has been checked. A prefix such as 每秒 before the
+  // destination must not mask a reversed pair.
+  const rangeTarget = y.replace(/每(?:微秒|毫秒|秒钟?|分钟|小时)\s*(?=[+\d⟦-])/g, '')
+  if (changedRange(x, rangeTarget)) return '范围的起止值顺序或连接方式与原文不一致'
   if (changedComparison(x, y)) return '比较方向或公式两侧的标记与原文不一致'
-  if (changedMovement(x, y)) return '增减方向或变化量与最终数值的含义不一致'
+  if (changedMovement(moves, rangeTarget)) return '增减方向或变化量与最终数值的含义不一致'
   if (reversedOutcomes(x, y)) return '成功与失败两个转换方向对应的数量被对调'
   if (swappedAssignments(x, y)) return '数值与对应的指标、对象或图表编号发生了对调'
+  if (changedCountObject(x, y)) return '数值对应的参数、数据对象、用途或时长与原文不一致'
   if (brokenProduct(x, y)) return '乘法或幂次被改成了区间或并列数值'
   if (contradictoryCounts(a, b)) return '英文数量词与译文的对象数量不匹配'
 }
@@ -623,7 +753,7 @@ export function valueProblem(source: string, target: string, tokens: ProtectedTo
 // They exist only in the prompt. Cache entries always use the source token IDs.
 const identifier = /[A-Za-z][A-Za-z0-9]*(?:[._-](?!(?:based|generated|enabled|powered|driven|guided|derived|trained|related|specific|assisted)\b)[A-Za-z0-9]+)*/
 const measurement = /[+−-]?(?:(?:\d{1,3}(?:[,\u00a0\u2009\u202f]\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+−-]?\d+)?(?:(?!(?:st|nd|rd|th)\b)[A-Za-z][A-Za-z0-9]*|(?:--?|[–—])\d+(?:\.\d+)?)?/
-export const dataOrMarker = new RegExp('(⟦\\d+⟧|' + identifier.source + '|' + measurement.source + ')')
+export const dataOrMarker = new RegExp('(⟦\\d+⟧|' + identifier.source + '|' + proseNumberDash.source + '|' + measurement.source + ')')
 
 // Distinguish product codes (GPT-6, Qwen2, Llama-3) from ordinary labels.
 const translatableLabel = /^(?:Stage|Step|Top|Phase|Part|Level|Group|Task|Test|Trial|Case|Type|Class|Model|Method|Fig|Figure|Tab|Table|Eq|Equation|Sec|Section|Chapter|Appendix|Theorem|Lemma|Algorithm|Example|Experiment|Layer|Block|Rank|Order|Version)[-._]?\d/i

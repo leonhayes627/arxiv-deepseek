@@ -17,7 +17,7 @@ async function owner(dir: string) {
   })
   if (!files.length) return
   const match = /^([1-9]\d{0,9})-[a-f0-9-]{36}$/.exec(files[0])
-  if (!match || files.length !== 1 || Number(match[1]) > 0x7fffffff) throw new Error('无法核实论文的写入状态，请先关闭其他实例。')
+  if (!match || files.length !== 1 || Number(match[1]) > 0x7fffffff) throw new Error('无法核实写入状态，请先关闭其他实例。')
   const pid = Number(match[1])
   let active = true
   try { process.kill(pid, 0) }
@@ -46,8 +46,23 @@ async function release(dir: string, token: string) {
   await fs.rmdir(dir).catch(() => {})
 }
 
-export async function acquireWriter(id: string) {
-  const dir = lockDir(id)
+export function acquireWriter(id: string) {
+  return claim(lockDir(id), new Error(busy))
+}
+
+// Paper directories are hexadecimal. Settings have a separate, short-lived
+// lock for the final revision check and atomic save, never for network I/O.
+export function acquireSettingsWriter(conflict: Error) {
+  return claim(path.join(root, 'settings'), conflict)
+}
+
+// The automatic and explicit original-page jobs have different state
+// directories. Serialize only identical source bytes of the same edition.
+export function acquirePdfWriter(edition: string, digest: string, conflict: Error) {
+  return claim(path.join(root, 'pdf-' + paperKey(edition + ':' + digest)), conflict)
+}
+
+async function claim(dir: string, conflict: Error) {
   const token = process.pid + '-' + randomUUID()
   await fs.mkdir(root, { recursive: true })
   // Publish a nonempty directory as one rename. A crash cannot strand an
@@ -58,7 +73,7 @@ export async function acquireWriter(id: string) {
     await fs.writeFile(path.join(staging, token), '', { flag: 'wx' })
     for (let attempt = 0; attempt < 5; attempt++) {
       const current = await owner(dir)
-      if (current?.active) throw new Error(busy)
+      if (current?.active) throw conflict
       if (current) await release(dir, current.token)
       else await fs.rmdir(dir).catch(() => {})
       try {
@@ -71,7 +86,7 @@ export async function acquireWriter(id: string) {
         await delay(10 * (attempt + 1))
       }
     }
-    throw new Error('无法取得论文写入权限，请关闭其他窗口并检查缓存目录。')
+    throw new Error('无法取得写入权限，请关闭其他窗口并检查缓存目录。')
   } finally {
     if (!held) {
       await fs.unlink(path.join(staging, token)).catch(() => {})

@@ -66,11 +66,16 @@ test('容器内只读取真实表题，框内 minipage 保留代码和宽度并�
   for (let i = 1; i < rows.length; i++) assert.ok(rows[i - 1].end <= rows[i].start)
 })
 
-test('显式 px 间距仅转换有效的排版长度，保留注释、样例及网页片段', () => {
+test('显式 px 间距和图片尺寸仅转换有效的排版长度，保留注释、样例及网页片段', () => {
   const text = tex`\vspace{-10px} \hspace*{ .2 px }
   % \vspace{-15px}
   \begin{verbatim}\vspace{12px}\end{verbatim}
   \includegraphics[width=42px]{source.png}
+  % \includegraphics[width=55px]{comment.png}
+  \verb|\includegraphics[width=18px]{example.png}|
+  \includegraphics[width=\linewidth]{source-42px.png}
+  \newcommand{\csslength}{18px}
   width: 16px`
-  assert.equal(sanitizePreamble(text).tex, text.replace('-10px', '-10bp').replace('.2 px', '.2 bp'))
+  assert.equal(sanitizePreamble(text).tex, text.replace('-10px', '-10bp').replace('.2 px', '.2 bp')
+    .replace('width=42px', tex`width=\ArxivZhGraphicPx{42}`))
 })

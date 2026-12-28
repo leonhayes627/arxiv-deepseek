@@ -21,6 +21,7 @@ function numbers(line: string, offset: number, count: number) {
  * Do not infer a page from the source line of a still-floating object. */
 export function inspectLog(log: string) {
   const frames: PageFrame[] = []
+  const centered: Rectangle[] = []
   const issues: LayoutIssue[] = []
   let frame: PageFrame | undefined
   let boxes = 0, malformed = false, wrapRisk = false
@@ -34,6 +35,7 @@ export function inspectLog(log: string) {
   for (const line of log.split(/\r?\n/)) {
     if (line.startsWith('AZP:')) {
       frame = undefined
+      centered.length = 0
       const dims = numbers(line, 4, 5)
       if (!dims || dims[1] < 1 || dims[2] < 1 || frames.length >= 10000) { malformed = true; continue }
       const [, paperWidth, paperHeight, left, top] = dims
@@ -48,7 +50,8 @@ export function inspectLog(log: string) {
       frame.gap = dims[3]
     } else if (line.startsWith('AZB:')) {
       const dims = numbers(line, 6, 6)
-      if (!frame || !dims || !/^AZB:[FW]:/.test(line) || frame.floats.length >= 256) {
+      if (!frame || !dims || !/^AZB:[FWI]:/.test(line) ||
+          (line[4] === 'I' ? centered : frame.floats).length >= 256) {
         malformed = true
         continue
       }
@@ -59,6 +62,19 @@ export function inspectLog(log: string) {
       const right = left + width
       const top = frame.paperHeight - y - height
       const bottom = top + height + depth
+      const overlaps = (b: Rectangle) => Math.min(right, b.right) - Math.max(left, b.left) > 2 &&
+        Math.min(bottom, b.bottom) - Math.max(top, b.top) > 2
+      // The independent image can ship before or after the wrapping box.
+      // It is only evidence for this conflict, never a second float.
+      if ((line[4] === 'I' && frame.floats.some(b => b.wrap && overlaps(b))) ||
+          (line[4] === 'W' && centered.some(overlaps))) {
+        wrapRisk = true
+        add({ kind: 'collision', page, message: '居中图片与环绕图表重叠，请检查图片位置。' })
+      }
+      if (line[4] === 'I') {
+        centered.push({ left, top, right, bottom })
+        continue
+      }
       const dx = Math.max(frame.left - left, right - frame.right)
       const dy = Math.max(frame.top - top, bottom - frame.bottom)
       const gutter = frame.left + frame.column
@@ -73,10 +89,8 @@ export function inspectLog(log: string) {
         add({ kind: 'overflow', page, message: label + '进入双栏间隙，请检查相邻栏。' })
       }
       if (line[4] === 'W' && (left || y) && (dx > 2 || dy > 3)) wrapRisk = true
-      if (frame.floats.some(b =>
-        Math.min(right, b.right) - Math.max(left, b.left) > 2 &&
-        Math.min(bottom, b.bottom) - Math.max(top, b.top) > 2)) {
-        if (line[4] === 'W' || frame.floats.some(b => b.wrap)) wrapRisk = true
+      if (frame.floats.some(overlaps)) {
+        if (line[4] === 'W' || frame.floats.some(b => b.wrap && overlaps(b))) wrapRisk = true
         add({ kind: 'collision', page, message: '图表区域相互重叠，请检查图片与图注。' })
       }
       frame.floats.push({ left, top, right, bottom, wrap: line[4] === 'W' })
@@ -117,6 +131,25 @@ export function inspectLog(log: string) {
   return { issues, frames, boxes, pages, malformed, wrapRisk }
 }
 
+const repeatedKey = /^(?:LaTeX Warning: Label|Package natbib Warning: Citation) [`']([^\r\n]{1,200})' multiply defined\.\s*$/
+const missingLink = /^LaTeX Warning: Hyper reference [`']([^\r\n]{1,200})' on page \S{1,64} undefined on input line \d{1,10}\.\s*$/
+
+/** TeX hard-wraps the log at max_print_line (usually 79), including
+ * mid-key, mid-word and just after a space. Require a complete warning
+ * and never splice another diagnostic or a paragraph into the key. */
+function warningKey(lines: string[], index: number, pattern: RegExp) {
+  let text = lines[index]
+  const width = text.length
+  for (let n = 0; n <= 5 && text.length <= 400; n++) {
+    const key = pattern.exec(text)?.[1]
+    if (key) return key
+    const next = lines[index + n + 1]
+    if (width < 60 || lines[index + n].length !== width || !next || next.length > width ||
+        /^(?:!|LaTeX |Package |Class |AZ[A-Z]+:)/.test(next)) break
+    text += next
+  }
+}
+
 /** Explicit \hyperref[key]{text} links can lose their destination even
  * when their printed text is intact. Never classify mixed or truncated
  * warnings, ordinary references or citations as just missing links. */
@@ -125,28 +158,48 @@ export function unlinkedTargets(log: string) {
       !log.includes('There were undefined references.') ||
       /There were (?:undefined citations|unresolved references)|(?:LaTeX|Package \S+) Warning: (?:Reference\b|Citation\b|[^\r\n]*undefined (?:references|citations)(?!\.))/i.test(log)) return []
   const labels = new Set<string>()
-  for (const line of log.split(/\r?\n/)) {
-    if (!line.startsWith('LaTeX Warning: Hyper reference ')) continue
-    const m = /^LaTeX Warning: Hyper reference .([A-Za-z0-9._+-]{3,64})' on page \S+ undefined on input line \d+\.\s*$/.exec(line)
-    if (!m || labels.size >= 128) return []
-    labels.add(m[1])
+  const lines = log.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('LaTeX Warning: Hyper reference')) continue
+    const key = warningKey(lines, i, missingLink)
+    if (!key || !/^[A-Za-z0-9._+-]{3,64}$/.test(key) || labels.size >= 128) return []
+    labels.add(key)
   }
   return [...labels]
 }
 
 export function referenceWarnings(log: string) {
-  // Preserve references from the author. Guessing which of multiple
-  // destinations the author intended could silently change the paper.
+  // A broken link can be reported even alongside an unresolved citation.
+  // Only unlinkedTargets(), with independent PDF verification, can clear
+  // a reference issue. Do not guess or rewrite the author's destinations.
+  const raw = new Set<string>(), citations = new Set<string>(), links = new Set<string>()
+  const lines = log.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const bucket = line.startsWith('LaTeX Warning: Label ') ? raw
+      : line.startsWith('LaTeX Warning: Hyper reference ') ? links
+      : line.startsWith('Package natbib Warning: Citation ') ? citations : undefined
+    if (!bucket) continue
+    const key = warningKey(lines, i, bucket === links ? missingLink : repeatedKey)
+    if (key) bucket.add(key)
+  }
+  // Collapse generated subfigure and cleveref aliases only when the
+  // corresponding base key is present. An author may use @ in a name.
   const labels = new Set<string>()
-  for (const match of log.matchAll(/LaTeX Warning: Label .([^'\r\n]{1,120})' multiply defined/g)) {
-    const label = match[1].replace(/^sub@/, '').replace(/@cref$/, '')
-    if (label) labels.add(label)
+  for (const key of raw) {
+    const base = key.replace(/^sub@/, '').replace(/@cref$/, '')
+    labels.add(raw.has(base) ? base : key)
   }
   const warnings: string[] = []
-  if (labels.size) warnings.push('原稿中有 ' + labels.size + ' 个重复的引用标签，跳转目标可能有误（' +
+  if (labels.size) warnings.push('有 ' + labels.size + ' 个重复的引用标签，跳转目标可能有误（' +
     [...labels].slice(0, 3).join('、') + (labels.size > 3 ? ' 等' : '') + '）。')
-  const links = unlinkedTargets(log)
-  if (links.length) warnings.push('有 ' + links.length + ' 个内部链接缺少跳转目标（' +
-    links.slice(0, 5).join('、') + (links.length > 5 ? ' 等' : '') + '）。请按原文核对。')
+  else if (/^LaTeX Warning: There were multiply-defined labels\./m.test(log))
+    warnings.push('有重复的引用标签，跳转目标可能有误，请按原文核对。')
+  if (citations.size) warnings.push('有 ' + citations.size + ' 个重复的文献引用键，引用编号可能有误（' +
+    [...citations].slice(0, 3).join('、') + (citations.size > 3 ? ' 等' : '') + '）。')
+  else if (/^Package natbib Warning: There were multiply defined citations\./m.test(log))
+    warnings.push('有重复的文献引用键，引用编号可能有误，请按原文核对。')
+  if (links.size) warnings.push('有 ' + links.size + ' 个内部链接缺少跳转目标（' +
+    [...links].slice(0, 5).join('、') + (links.size > 5 ? ' 等' : '') + '）。请按原文核对。')
   return warnings
 }

@@ -11,6 +11,7 @@ const pt = 72.27 / 72
 export class FootnoteCheck {
   private rules: Rule[] = []
   private ranges: Range[] = []
+  private notes: number[] = []
 
   constructor(private frame: PageFrame) {}
 
@@ -47,6 +48,9 @@ export class FootnoteCheck {
       const marker = height < 8.5 && mark.test(m[5])
       if (!marker && +m[3] - left < height * 2) continue
       const body = height >= 7 && /[\u3400-\u9fff]{4}/.test(m[5])
+      const indent = left - this.frame.left / pt
+      if (height <= 9.5 && height >= 5.5 && indent >= -2 && indent <= 28 &&
+          top >= .7 * this.frame.paperHeight / pt && /[\u3400-\u9fff]{4}/.test(m[5])) this.notes.push(top)
       words.push({ left, top, height, body, mark: marker })
       if (words.length > 1000) return
     }
@@ -67,6 +71,14 @@ export class FootnoteCheck {
         if (this.ranges.length >= 32) return
       }
     }
+  }
+
+  bottomNote() {
+    const width = (this.frame.right - this.frame.left) / pt
+    return this.rules.some(r => Math.abs(r.left - this.frame.left / pt) < 3 &&
+      r.right - r.left >= .15 * width && r.right - r.left <= .60 * width &&
+      r.y >= this.frame.bottom / pt - 85 && r.y < this.frame.bottom / pt &&
+      this.notes.some(top => top >= r.y && top < r.y + 15))
   }
 
   collision() {

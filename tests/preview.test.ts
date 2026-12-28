@@ -44,10 +44,23 @@ test('样张和论文使用互斥的缓存编号，标签插入真实正文前',
   const marked = markLayoutSample('% \\begin{document}\n\\documentclass{article}\n\\begin{document}\n')
   assert.ok(marked.indexOf('LAYOUT SAMPLE') > marked.indexOf('documentclass'))
   assert.ok(marked.includes('\\sbox{\\ArxivZhLayoutStamp}'))
-  assert.ok(marked.includes('\\put(18,-18){\\usebox{\\ArxivZhLayoutStamp}}'))
+  assert.ok(marked.includes('\\put(\\dimexpr14pt-\\hoffset\\relax,\\dimexpr14pt-\\paperheight+\\voffset\\relax){\\usebox{\\ArxivZhLayoutStamp}}'))
+  assert.ok(marked.includes('\\rmfamily\\fontsize{6}{7}\\selectfont 排版样张'))
+  assert.ok(!marked.includes('\\sffamily'))
+  assert.ok(marked.includes('\\ifdim\\paperheight>100pt\\relax'))
+  assert.ok(marked.includes('\\else\\put(\\dimexpr14pt-\\hoffset\\relax,\\dimexpr-18pt+\\voffset\\relax){\\usebox{\\ArxivZhLayoutStamp}}\\fi'))
   assert.ok(marked.indexOf('LAYOUT SAMPLE') < marked.indexOf('shipout/foreground'))
   assert.ok(marked.indexOf('LAYOUT SAMPLE') < marked.lastIndexOf('\\begin'))
   assert.throws(() => markLayoutSample('% \\begin{document}'), /起点/)
+})
+
+test('多种投稿模板共用一份源码时，样张标记在分支外注册', () => {
+  for (const cmd of ['ifthenelse', 'IfFileExists', 'IfBooleanTF']) {
+    const branch = '\\' + cmd + '{flag}{\\begin{document} A}{\\begin{document} B}'
+    const marked = markLayoutSample('\\documentclass{article}\n' + branch)
+    assert.ok(marked.endsWith(branch))
+    assert.equal(marked.split('LAYOUT SAMPLE').length, 2)
+  }
 })
 
 test('免费试排不读模型配置、不混用译文、禁止把样张导出成双语译文', { timeout: 35_000 }, async t => {
@@ -132,7 +145,7 @@ test('免费试排不读模型配置、不混用译文、禁止把样张导出�
   const pdfId = 'pdf-' + id
   await fs.mkdir(srcDir(pdfId), { recursive: true })
   await fs.writeFile(path.join(srcDir(pdfId), 'main.tex'), '% arxiv-reader-pdf-v1\n' + main)
-  await fs.writeFile(path.join(srcDir(pdfId), 'original.pdf'), 'test only')
+  await fs.writeFile(path.join(srcDir(pdfId), 'original.pdf'), '%PDF-1.4\ntest only\n%%EOF')
   await fs.writeFile(path.join(srcDir(pdfId), 'pdf-source.json'), JSON.stringify({ pages: 3, textPages: 2 }))
   const alternate = await enqueue(id, true, true)
   assert.equal(alternate.id, 'preview-' + pdfId)

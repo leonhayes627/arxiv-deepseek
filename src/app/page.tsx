@@ -1,6 +1,6 @@
 import NewPaperForm from '@/components/NewPaperForm'
 import PaperHistory from '@/components/PaperHistory'
-import { listPapers } from '@/lib/pipeline'
+import { listPaperHistory } from '@/lib/pipeline'
 import { existsSync } from 'node:fs'
 import { resolveBin } from '@/lib/latex/compile'
 
@@ -25,7 +25,7 @@ function SignalPlot() {
 }
 
 export default async function HomePage() {
-  const papers = await listPapers()
+  const history = await listPaperHistory()
   const installed = (tool: string) => existsSync(resolveBin(tool))
   const tex = installed('xelatex') || installed('lualatex')
   const text = installed('pdftotext')
@@ -43,7 +43,7 @@ export default async function HomePage() {
         </div>}
         <NewPaperForm />
       </section>
-      <PaperHistory initial={papers} />
+      <PaperHistory initial={history.papers} initialUnreadable={history.unreadable} initialUnavailable={history.unavailable} />
     </main>
   )
 }

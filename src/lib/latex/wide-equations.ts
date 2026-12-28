@@ -131,6 +131,68 @@ export const legacyDisplayLayout = String.raw`\makeatletter
 \az@leghooks{equation}{\az@legequation}
 \az@leghooks{eqnarray}{\az@legarray}
 \az@leghooks{eqnarray*}{\az@legarray}
+% The kernel's unnumbered display has no equation environment. Hook
+% the robust implementation only after recognizing both native math
+% guards. Keep the original open/close (including fleqn) and scope the
+% fitted closing command and math flag to the open display.
+\ifdefined\ifpatchable\ifcsname [ \endcsname\ifcsname ] \endcsname
+  \expandafter\let\expandafter\az@plainopen\csname [ \endcsname
+  \expandafter\let\expandafter\az@plainclose\csname ] \endcsname
+  \def\az@endplain{\az@plainclose\typeout{AZEQEND}\ignorespaces}
+  \def\az@endplainfit{$\egroup\az@legfit\box\az@legbox\az@endplain}
+  \def\az@plain{%
+    \ifdefined\az@wrappeddisplay\az@wrappeddisplay\fi
+    \az@plainopen
+    \expandafter\let\csname ] \endcsname\az@endplain
+    \az@legbegin{%
+      \expandafter\let\csname ] \endcsname\az@endplainfit
+      \az@legwidth=\dimexpr\displaywidth-.25pt\relax
+      \ifdefined\mathindent\az@legwidth=\dimexpr\linewidth-\mathindent-.25pt\relax\fi
+      \setbox\az@legbox\hbox\bgroup$\m@th\displaystyle}}
+  \ifpatchable{\az@plainopen}{\@badmath}{%
+    \ifpatchable{\az@plainclose}{\@badmath}{%
+      \expandafter\let\csname [ \endcsname\az@plain}{}}{}
+\fi\fi\fi
 \fi
+% A wrapfig paragraph started inside a math environment loses its
+% parshape on exit. Start it outside the group, so even a short display
+% leaves the following prose beside the figure. Only a measured overflow
+% should finish the wrap. Count the preceding lines before reserving
+% the remaining height, then keep the formula at full column width.
+\ifdefined\WF@fudgeparshape\ifdefined\WFclear
+  \ifdefined\az@eqserial\let\az@displayserial\az@eqserial
+    \else\let\az@displayserial\az@legserial\fi
+  \def\az@wrappeddisplay{%
+    \ifinner\else
+      \ifvmode
+        \ifvoid\WF@box\else\ifx\everypar\WF@everypar\noindent\fi\fi
+        % TeX counts three lines even for a compact one-line display.
+        % Leave one line of clearance for the bottom of the caption.
+        \ifx\parshape\WF@fudgeparshape
+          \ifcsname azm:\number\numexpr\az@displayserial+1\relax\endcsname\else
+            \global\advance\c@WF@wrappedlines\@ne
+            \ifhmode\WF@wraphand\fi
+          \fi
+        \fi
+      \fi
+      \ifvoid\WF@box\ifx\parshape\WF@fudgeparshape
+        \ifnum\c@WF@wrappedlines>\@ne
+          \ifcsname azm:\number\numexpr\az@displayserial+1\relax\endcsname
+            \par
+            \ifnum\c@WF@wrappedlines>\@ne
+              \typeout{arxiv-zh-fit: wrap math line \the\inputlineno}%
+              \edef\az@mathskip{\the\dimexpr\baselineskip*(\c@WF@wrappedlines-1)\relax}%
+              \WFclear\vskip\az@mathskip\relax
+            \fi
+          \else\ifvmode\noindent\fi\fi
+        \fi
+      \fi\fi
+    \fi}
+  \def\az@wrapbefore#1{\AddToHook{env/#1/before}{\az@wrappeddisplay}}
+  \@for\az@env:=equation,displaymath,eqnarray,eqnarray*\do{\expandafter\az@wrapbefore\expandafter{\az@env}}
+  \ifdefined\az@eqserial
+    \@for\az@env:=equation*,align,align*,alignat,alignat*,flalign,flalign*,multline,multline*,gather,gather*\do{\expandafter\az@wrapbefore\expandafter{\az@env}}
+  \fi
+\fi\fi
 \AddToHook{env/eqnarray/begin}{\az@measuretag}}
 \makeatother`

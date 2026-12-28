@@ -1,6 +1,7 @@
 import type { Segment } from '../types'
+import { plainTaskAction } from '../translation-selection'
 import { preserveIdentifiers, restorePayload } from './restore'
-import { visibleSource } from './lex'
+import { documentStart } from './lex'
 import { isExplanatoryCell } from './table-content'
 
 type Profile = 'normal' | 'long'
@@ -13,11 +14,27 @@ const headings: Record<string, string> = {
   appendix: '附录', references: '参考文献', background: '背景', overview: '概述', methods: '方法',
 }
 
+// Direct cells have already been separated from the table layout. In a
+// questionnaire, prose can end in '?' or list actions separated by '/'.
+// This only changes placeholder lengths, never paid translation selection.
+function sampleCell(text: string) {
+  if (isExplanatoryCell(text)) return true
+  const question = text.trim()
+  if (!question.endsWith('?') || question.length > 6144) return false
+  if (/^(?:Any|What|Which|How) [a-z]{2,} [a-z]{2,}\?$/.test(question)) return true
+  const prose = question.replace(/\?/g, '.')
+    .replace(/\b[A-Za-z]{3,}(?:\/[A-Za-z]{3,}){2,4}\b/g, group => group.replaceAll('/', ' '))
+  return isExplanatoryCell(prose)
+}
+
 // Keep the actual numbers, common acronyms, short table entries, and
 // protected TeX tokens. Length factors are workload settings, not a
 // prediction of any particular model's output.
 function placeholder(s: Segment, profile: Profile) {
-  if (s.kind === 'cell' && !isExplanatoryCell(s.origLatex ?? s.payload)) return s.zhPayload ?? s.payload
+  // A second scan treats an untranslated action as a missed sentence.
+  // Exercise its real cell width and any highlighted prose in the sample too.
+  if (s.kind === 'cell' && !plainTaskAction(s) && !s.tokens.some(t => t.raw === '\\hl{') &&
+      !sampleCell(s.origLatex ?? s.payload)) return s.zhPayload ?? s.payload
   const continuation = s.kind === 'cell' && /^\s*(?:\.{3}|…)\s/.test(s.payload)
   const title = s.payload.trim().toLowerCase()
   if (Object.hasOwn(headings, title)) return headings[title]
@@ -56,13 +73,20 @@ export function fillLayoutSample(rows: Segment[], profile: Profile) {
 
 // An out-of-flow label travels with each page, even after downloading it.
 export function markLayoutSample(tex: string) {
-  const at = visibleSource(tex).search(/\\begin\s*\{document\}/)
+  const at = documentStart(tex)
   if (at < 0) throw new Error('未找到正文起点，无法标记排版样张。')
   // A listing may be mid-token when TeX ships a page. Typesetting CJK
   // inside that hook can flush pending code into the margin. Prepare
-  // the stamp once in normal document mode and only copy its box.
+  // the stamp once in normal document mode and only copy its box. Use
+  // the body family without loading an extra CJK font. Anchor it to the
+  // lower margin, clear of running heads on cropped camera-ready pages.
   const mark = '\\newsavebox{\\ArxivZhLayoutStamp}\n' +
-    '\\AddToHook{begindocument/end}{\\sbox{\\ArxivZhLayoutStamp}{\\normalfont\\sffamily\\scriptsize 排版样张 / LAYOUT SAMPLE}}\n' +
-    '\\AddToHook{shipout/foreground}{\\put(18,-18){\\usebox{\\ArxivZhLayoutStamp}}}\n'
+    '\\AddToHook{begindocument/end}{\\sbox{\\ArxivZhLayoutStamp}{\\normalfont\\rmfamily\\fontsize{6}{7}\\selectfont 排版样张 / LAYOUT SAMPLE}}\n' +
+    // Older REVTeX leaves both paper dimensions at zero and relies on
+    // the driver default. In that case use the known top edge. Both
+    // anchors must also cancel the physical offsets used by AASTeX.
+    '\\AddToHook{shipout/foreground}{\\ifdim\\paperheight>100pt\\relax' +
+    '\\put(\\dimexpr14pt-\\hoffset\\relax,\\dimexpr14pt-\\paperheight+\\voffset\\relax){\\usebox{\\ArxivZhLayoutStamp}}' +
+    '\\else\\put(\\dimexpr14pt-\\hoffset\\relax,\\dimexpr-18pt+\\voffset\\relax){\\usebox{\\ArxivZhLayoutStamp}}\\fi}\n'
   return tex.slice(0, at) + mark + tex.slice(at)
 }

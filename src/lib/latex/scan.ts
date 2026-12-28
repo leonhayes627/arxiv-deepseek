@@ -7,7 +7,8 @@ import { extendedTables, readTableArguments, tableDirectiveEnd } from './table-a
 import { argumentStart, readBraceGroup, readCode, readOptional, skipSpaces } from './lex'
 import { activeSource, collectFileInputs, inactiveRanges, readInput, type FileExists } from './inputs'
 import { texExtension } from './document'
-import { listingAlias, listingRanges, type ListingAlias } from './listings'
+import { listingAlias, listingRanges, literalEnvironments, type ListingAlias } from './listings'
+import { answerMark, hasRevisionProse, highlightProse, prosePackages } from './inline-prose'
 export { readBraceGroup } from './lex'
 import type { ProtectedToken, Segment } from '../types'
 
@@ -116,6 +117,7 @@ const PROTECT_COMMANDS = new Set([
   'correspondingauthor', 'shortauthors', 'shorttitle', 'facilities', 'facility', 'software',
   'RequirePackage', 'newcommand', 'renewcommand', 'providecommand', 'DeclareRobustCommand',
   'def', 'gdef', 'edef', 'xdef', 'newenvironment', 'renewenvironment',
+  'DefineVerbatimEnvironment', 'RecustomVerbatimEnvironment',
   'DeclareMathOperator', 'newtheorem', 'setlength', 'addtolength', 'setcounter',
   'addtocounter', 'vspace', 'hspace', 'vskip', 'hskip', 'rule', 'color', 'definecolor',
   'textcolor', 'pagestyle', 'thispagestyle', 'markboth', 'markright', 'index',
@@ -155,6 +157,19 @@ const DIM_REGISTERS = new Set([
 const lengthPart = String.raw`[+-]?[ \t]*(?:(?:\d+(?:[.,]\d*)?|[.,]\d+)[ \t]*(?:(?:true[ \t]*)?(?:pt|bp|pc|in|cm|mm|dd|cc|em|ex|sp|mu|fil{1,3})\b|\\[A-Za-z@]+)|\\(?:dimexpr|glueexpr)[^\n%]{1,160}?\\relax|\\(?:baselineskip|linewidth|textwidth|textheight|columnwidth|parskip|tabcolsep|z@|p@)(?![A-Za-z@]))`
 const bareLength = new RegExp(String.raw`[ \t]*(?:=[ \t]*)?${lengthPart}(?:[ \t]*plus[ \t]*${lengthPart})?(?:[ \t]*minus[ \t]*${lengthPart})?`, 'iy')
 
+// TeX boxes take "to 5pt" or "spread -2pt" before the opening brace.
+// Confirm the brace (or a following box for \raise etc.) before protecting
+// the prefix. The contents, including footnotes, are still ordinary text.
+const boxNumber = String.raw`(?:\d+(?:[.,]\d*)?|[.,]\d+)[ \t]*`
+const boxRegister = String.raw`\\(?:parindent|hsize|vsize|baselineskip|linewidth|textwidth|textheight|columnwidth|z@|p@)(?![A-Za-z@])`
+const boxLength = String.raw`[+-]?[ \t]*(?:${boxNumber}(?:true[ \t]*)?(?:pt|bp|pc|in|cm|mm|dd|cc|em|ex|sp)\b|(?:${boxNumber})?${boxRegister})`
+const boxSize = String.raw`(?:to|spread)\s*${boxLength}\s*`
+const boxStart = String.raw`\\(?:vbox|vtop|hbox)(?![A-Za-z@])\s*(?:${boxSize})?`
+const sizedBox = new RegExp(String.raw`^\s*${boxSize}\{`, 'i')
+const boxShift = new RegExp(String.raw`^\s*${boxLength}\s*(?:${boxStart}\{|\\(?:box|copy)\s*\d+|\\lastbox(?![A-Za-z@]))`)
+const hangingIndent = new RegExp(String.raw`^\s*(?:=[ \t]*)?${boxLength}`, 'i')
+const boxAssignment = new RegExp(String.raw`^[ \t]*(?:\\[A-Za-z@]+|\d+)\s*=?\s*${boxStart}(?=\{)`)
+
 /**
  * 宏定义命令：整条定义（命令名 + 参数文本 #1#2 + 定义体）必须原样保护。
  * 特别要处理 `\def\foo#1{...}` 这种命令名用控制序列给出的写法 ——
@@ -163,6 +178,7 @@ const bareLength = new RegExp(String.raw`[ \t]*(?:=[ \t]*)?${lengthPart}(?:[ \t]
 const DEF_COMMANDS = new Set([
   'def', 'gdef', 'edef', 'xdef', 'newcommand', 'renewcommand', 'providecommand',
   'DeclareRobustCommand', 'newenvironment', 'renewenvironment', 'DeclareMathOperator',
+  'NewDocumentCommand', 'RenewDocumentCommand', 'ProvideDocumentCommand', 'DeclareDocumentCommand',
 ])
 
 function buildLineStarts(src: string): number[] {
@@ -212,12 +228,15 @@ function blockEnd(source: string, env: string, start: number, literal: boolean) 
   return { close: -1, end: source.length }
 }
 
-type MacroSpec = ListingAlias | MathEdge | {
+type MacroSpec = ListingAlias | MathEdge | CommandSpec
+type CommandSpec = {
   required: number
   optional: boolean
-  mode: 'display' | 'inline-math' | 'protect' | 'last' | 'captions' | 'replacement' | 'format'
+  mode: 'display' | 'inline-math' | 'protect' | 'last' | 'captions' | 'replacement' | 'format' | 'highlight'
   captions?: number[]
   panelText?: number[]
+  checklist?: boolean
+  opaque?: Set<string>
 }
 
 // Image macros often print a heading and a short observation as separate
@@ -294,6 +313,44 @@ function captionParameters(body: string, count: number, optional: boolean) {
   return indexes.sort((a, b) => a - b)
 }
 
+/** Accept only braced mandatory arguments, with at most one leading
+ * optional argument. Delimited primitives, argument processors and
+ * computed xparse signatures require a TeX engine. */
+function* graphicDeclarations(source: string, uncertain: Set<string>) {
+  const pattern = /\\(?:(?:New|Renew|Declare|Provide)DocumentCommand\s*(?:\{\s*\\([a-zA-Z@]+)\s*\}|\\([a-zA-Z@]+))\s*(?=\{)|g?def\s*\\([a-zA-Z@]+)\s*((?:#[1-9]){1,9})(?=\{))/g
+  for (const m of source.matchAll(pattern)) {
+    const name = m[1] || m[2] || m[3]
+    let pos = m.index + m[0].length, optional = false, count = 0
+    if (m[3]) {
+      count = m[4].length / 2
+      if (m[4] !== '#1#2#3#4#5#6#7#8#9'.slice(0, count * 2)) { uncertain.add(name); continue }
+    } else {
+      const rest = source.slice(pos, pos + 1024)
+      const signature = readBraceGroup(rest, 0)
+      if (!signature || rest[signature.ce] !== '}') { uncertain.add(name); continue }
+      pos = skipSpaces(source, pos + signature.end)
+      let args = rest.slice(signature.cs, signature.ce).trim()
+      if (args.startsWith('O')) {
+        const value = readBraceGroup(args, skipSpaces(args, 1))
+        if (!value || args[value.ce] !== '}') { uncertain.add(name); continue }
+        args = args.slice(value.end)
+        optional = true
+      } else if (args.startsWith('o')) {
+        args = args.slice(1)
+        optional = true
+      }
+      args = args.replace(/\s/g, '')
+      if (!/^(?:\+?m){1,9}$/.test(args)) { uncertain.add(name); continue }
+      count = args.replace(/\+/g, '').length + Number(optional)
+      if (count > 9) { uncertain.add(name); continue }
+    }
+    const rest = source.slice(pos, pos + 8194)
+    const group = readBraceGroup(rest, 0)
+    if (!group || rest[group.ce] !== '}') { uncertain.add(name); continue }
+    yield { name, body: rest.slice(group.cs, group.ce).trim(), count, optional }
+  }
+}
+
 /** Recognize explicit signatures only. Do not expand arbitrary TeX or
  * guess what a package macro might do from its name. A declaration in
  * the main file is often used in a separate chapter via \input. */
@@ -303,14 +360,34 @@ export function collectMacroSpecs(files: Iterable<string>) {
   const ambiguous = new Set<string>()
   const known = new Map<string, string>()
   const callers = new Map<string, Set<string>>()
-  const wrappers = new Map<string, MacroSpec>()
+  const wrappers = new Map<string, CommandSpec>()
+  const additional = new Map<string, CommandSpec | null>()
+  const uncertain = new Set<string>()
+  const forwards = new Map<string, { child: string; indexes: number[] } | null>()
+  function recordCalls(name: string, body: string) {
+    for (const call of body.matchAll(/\\([A-Za-z@]+)\*?\s*(?=\[|\{)/g)) {
+      const child = call[1]
+      if (!callers.has(child)) callers.set(child, new Set())
+      callers.get(child)!.add(name)
+    }
+    // Only a whole-body pass-through is safe. A token reused for
+    // a filename, label or option must never become caption text.
+    const call = !forwards.has(name) && body.length < 512 &&
+      /^\\([A-Za-z@]+)\s*(?:\{\s*#[1-9]\s*\}\s*){1,9}$/.exec(body)
+    const indexes = call ? Array.from(body.matchAll(/#([1-9])/g), m => Number(m[1]) - 1) : []
+    forwards.set(name, call && new Set(indexes).size === indexes.length ? { child: call[1], indexes } : null)
+  }
   const captionAliases = new Map<string, boolean>()
-  const colourAliases = new Map<string, boolean>()
+  const formatAliases = new Map<string, boolean>()
+  const packages = prosePackages()
   const listingAliases = new Map<string, ListingAlias | undefined>()
+  const literals = literalEnvironments()
   let finalChanges = false
   for (const source of files) {
-    if (!/\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand|usepackage|RequirePackage|[gex]?def|let)\b/.test(source)) continue
+    if (!/\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand|(?:New|Renew|Provide|Declare)Document(?:Command|Environment)|usepackage|RequirePackage|[gex]?def|let|documentclass|(?:Define|Recustom)VerbatimEnvironment|(?:re)?newenvironment)\b/.test(source)) continue
     const clean = activeSource(source)
+    literals.read(clean)
+    packages.read(clean)
     collectMathEdges(clean, edges)
     if (/\\(?:usepackage|RequirePackage)\s*\[[^\]]*\bfinal\b[^\]]*\]\s*\{\s*changes\s*\}/.test(clean) &&
         !/commandnameprefix\s*=\s*always/.test(clean)) finalChanges = true
@@ -325,13 +402,25 @@ export function collectMacroSpecs(files: Iterable<string>) {
       const matches = !!body && prefix[body.ce] === '}' && body.ce - body.cs < 120 &&
         /^\s*(?:\\def\s*\\@captype\s*\{\s*(?:figure|table)\s*\}\s*)?\\caption\s*$/.test(prefix.slice(body.cs, body.ce))
       captionAliases.set(name, matches && captionAliases.get(name) !== false)
-      const colour = !!body && prefix[body.ce] === '}' &&
-        /^\s*\\textcolor\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*$/.test(prefix.slice(body.cs, body.ce))
-      colourAliases.set(name, colour && colourAliases.get(name) !== false)
+      const format = !!body && prefix[body.ce] === '}' &&
+        /^\s*\\(?:textcolor\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}|textbf|textit|textsl|textsf|textrm|emph|underline|textsc)\s*$/.test(prefix.slice(body.cs, body.ce))
+      formatAliases.set(name, format && formatAliases.get(name) !== false)
       const listing = body && prefix[body.ce] === '}' ? listingAlias(prefix.slice(body.cs, body.ce)) : undefined
       const prior = listingAliases.get(name)
       listingAliases.set(name, !listingAliases.has(name) ||
         prior && prior.open === listing?.open && prior.close === listing?.close ? listing : undefined)
+    }
+    for (const m of clean.matchAll(/\\let\s*\\([A-Za-z@]+)/g)) uncertain.add(m[1])
+    for (const { name, body, count, optional } of graphicDeclarations(clean, uncertain)) {
+      recordCalls(name, body)
+      const required = count - Number(optional)
+      const previous = additional.get(name)
+      if (previous === null || previous && (previous.required !== required || previous.optional !== optional)) {
+        additional.set(name, null)
+        continue
+      }
+      const captions = captionParameters(body, count, optional).filter(n => !previous || previous.captions?.includes(n))
+      additional.set(name, { required, optional, mode: captions.length ? 'captions' : 'protect', captions })
     }
     const pattern = /\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand)\*?\s*(?:\{\s*\\([A-Za-z@]+)\s*\}|\\([A-Za-z@]+))\s*\[([1-9])\]\s*/g
     for (const m of clean.matchAll(pattern)) {
@@ -346,11 +435,7 @@ export function collectMacroSpecs(files: Iterable<string>) {
       // Translate only arguments used exclusively as captions. A parameter
       // that also supplies a filename, width or label must stay byte-exact.
       const captions = captionParameters(body, count, !!option)
-      for (const call of body.matchAll(/\\([A-Za-z@]+)\*?\s*(?=\[|\{)/g)) {
-        const child = call[1]
-        if (!callers.has(child)) callers.set(child, new Set())
-        callers.get(child)!.add(name)
-      }
+      recordCalls(name, body)
       const mode = /^\\(?:begin\s*\{(?:equation|align|alignat|flalign|eqnarray|gather|multline|displaymath)\*?\}|\[)/.test(body)
         ? 'display'
         : count === 1 && !option && /^(?:\\(?:mbox|hbox)\s*\{\s*\$\s*#1\s*\$\s*\}|\\ensuremath\s*\{\s*#1\s*\}|\$\s*#1\s*\$|\\\(\s*#1\s*\\\))$/.test(body)
@@ -376,7 +461,7 @@ export function collectMacroSpecs(files: Iterable<string>) {
         const previous = specs.get(name) ?? wrappers.get(name)
         const panelText = panelTextParameters(body, count, !!option).filter(n =>
           !previous || ('panelText' in previous && previous.panelText?.includes(n)))
-        const spec: MacroSpec = {
+        const spec: CommandSpec = {
           mode: mode ?? (panelText.length ? 'captions' : 'protect'),
           captions, panelText, optional: !!option, required: count - Number(!!option),
         }
@@ -394,8 +479,37 @@ export function collectMacroSpecs(files: Iterable<string>) {
     for (const parent of callers.get(child) ?? []) {
       if (ambiguous.has(parent)) continue
       graphics.add(parent)
-      const spec = wrappers.get(parent)
-      if (spec && !specs.has(parent)) specs.set(parent, spec)
+      // xparse and primitive signatures affect only chains ending in
+      // graphics. Leave unrelated math, format and revision aliases alone.
+      const extra = additional.get(parent)
+      const spec = extra ?? wrappers.get(parent)
+      if (uncertain.has(parent)) {
+        // A later \let or unsupported declaration can change the caption
+        // position. Avoid forwarding through that name in either direction.
+        const prior = specs.get(parent) ?? spec
+        if (prior?.mode === 'captions' || prior?.mode === 'protect') {
+          specs.set(parent, { mode: 'protect', required: prior.required, optional: prior.optional })
+        }
+        continue
+      }
+      if (extra === null || (extra && known.has(parent))) {
+        // A mixed newcommand / xparse redefinition can swap a caption
+        // with a filename. Retain a common arity without guessing roles.
+        const prior = specs.get(parent) ?? wrappers.get(parent)
+        if (extra && prior && 'required' in prior && prior.required === extra.required && prior.optional === extra.optional) {
+          specs.set(parent, { mode: 'protect', required: extra.required, optional: extra.optional })
+        } else specs.delete(parent)
+        continue
+      }
+      if (!spec || specs.has(parent)) continue
+      const pass = forwards.get(parent)
+      const target = specs.get(child)
+      if (pass?.child === child && !spec.optional && spec.mode === 'protect' &&
+          target?.mode === 'captions' && target.captions?.length && pass.indexes.length === target.required &&
+          pass.indexes.every(i => i < spec.required)) {
+        const captions = target.captions.map(i => pass.indexes[i])
+        specs.set(parent, { ...spec, mode: 'captions', captions })
+      } else specs.set(parent, spec)
     }
   }
   if (finalChanges) {
@@ -412,13 +526,25 @@ export function collectMacroSpecs(files: Iterable<string>) {
       specs.set(name, { mode: 'captions', required: 1, optional: true, captions: [0] })
     }
   }
-  for (const [name, forwards] of colourAliases) {
+  for (const [name, forwards] of formatAliases) {
     if (forwards && !known.has(name) && !ambiguous.has(name)) {
       specs.set(name, { mode: 'format', required: 1, optional: false })
     }
   }
+  for (const name of packages.names()) {
+    if (!known.has(name) && !specs.has(name) && !ambiguous.has(name)) {
+      specs.set(name, { mode: 'format', required: 1, optional: false, checklist: true })
+    }
+  }
+  if (packages.highlight() && !specs.has('hl')) {
+    specs.set('hl', { mode: 'highlight', required: 1, optional: false })
+  }
   for (const [name, listing] of listingAliases) {
     if (listing && !known.has(name) && !ambiguous.has(name)) specs.set(name, listing)
+  }
+  for (const literal of literals.names()) {
+    // Environment names must not shadow a same-named inline command.
+    specs.set('\\begin{' + literal + '}', { mode: 'listing', literal, required: 0, optional: false })
   }
   for (const [name, edge] of edges) {
     if (edge && !known.has(name) && !specs.has(name) && !ambiguous.has(name)) specs.set(name, edge)
@@ -685,6 +811,21 @@ export function scanLatex(src: string, titleField = false,
         continue
       }
 
+      const boxPrefix = name === 'hangindent' ? hangingIndent :
+        /^(?:hbox|vbox|vtop)$/.test(name) ? sizedBox :
+        /^(?:raise|lower|moveleft|moveright)$/.test(name) ? boxShift : undefined
+      if (boxPrefix) {
+        const match = boxPrefix.exec(src.slice(end, end + 190))
+        if (match) {
+          const stop = end + match[0].length
+          if (active) {
+            pushProtected(src.slice(i, stop), 'cmd', '')
+            if (src[stop - 1] === '{') braceStack.push('inline')
+          }
+          i = stop
+          continue
+        }
+      }
       if (SKIP_PRIMITIVES.has(name) || DIM_REGISTERS.has(name) ||
           (/^[a-zA-Z@]+$/.test(name) && /^[ \t]*=/.test(src.slice(end, end + 16)))) {
         bareLength.lastIndex = end
@@ -699,7 +840,7 @@ export function scanLatex(src: string, titleField = false,
       // register. Its catcodes, alignment tabs and dimensions are code.
       if (name === 'setbox' || name === 'halign' || name === 'valign') {
         const prefix = name === 'setbox'
-          ? /^[ \t]*(?:\\[A-Za-z@]+|\d+)\s*=?\s*\\(?:vbox|vtop|hbox)\s*(?=\{)/
+          ? boxAssignment
           : /^\s*(?:(?:to|spread)\s*[^{}\n]{1,50})?(?=\{)/
         const m = prefix.exec(src.slice(end, end + 190))
         if (m) {
@@ -1149,7 +1290,7 @@ export function scanLatex(src: string, titleField = false,
         }
         let k = end
         if (src[k] === '*') k++
-        k = skipSpaces(src, k)
+        k = name.endsWith('DocumentCommand') ? argumentStart(src, k) : skipSpaces(src, k)
         // 命令名：\newcommand{\foo} 或 \def\foo
         if (src[k] === '\\') {
           k = readCommand(src, k).end
@@ -1191,8 +1332,8 @@ export function scanLatex(src: string, titleField = false,
           }
           break
         }
-        // 定义体（newenvironment 有两个）
-        const bodies = name.endsWith('environment') ? 2 : 1
+        // xparse supplies the argument signature followed by the body.
+        const bodies = name.endsWith('environment') || name.endsWith('DocumentCommand') ? 2 : 1
         for (let guard = 0; guard < bodies; guard++) {
           const at = argumentStart(src, k)
           if (src[at] === '{') {
@@ -1383,18 +1524,31 @@ export function scanLatex(src: string, titleField = false,
       }
 
       // 行内文本命令：保护 `\cmd{`，内容继续当散文
-      if (INLINE_COMMANDS.has(name) || macros.get(name)?.mode === 'format' || captionFont(name, end)) {
+      const inline = macros.get(name)
+      if (INLINE_COMMANDS.has(name) || inline?.mode === 'format' || captionFont(name, end)) {
         let k = end
         const opt = readOptional(src, k)
         if (opt !== null) k = opt
+        const answer = inline?.mode === 'format' && inline.checklist ? answerMark(name) : undefined
+        if (answer && src[k] === '{') {
+          const group = readBraceGroup(src, k)
+          const raw = group && src.slice(i, group.end)
+          // Empty answers are immutable marks. Retain the entire old token
+          // when reopening a translation that already paid for this row.
+          if (group && raw && (opt !== null || group.ce === group.cs || inline?.mode === 'format' && inline.opaque?.has(raw))) {
+            if (active) pushProtected(raw, 'cmd', '')
+            i = group.end
+            continue
+          }
+        }
         if (src[k] === '{') {
           if (!active) beginSpan(i, inAbstract ? 'abstract' : 'para')
-          pushProtected(src.slice(i, k + 1), 'cmd', '')
+          pushProtected(src.slice(i, k + 1), 'cmd', answer ? answer.en + ' ' : '')
           braceStack.push('inline')
           i = k + 1
           continue
         }
-        if (active) pushProtected(src.slice(i, k), 'cmd', '')
+        if (active) pushProtected(src.slice(i, k), 'cmd', answer && opt === null ? answer.en : '')
         i = k
         continue
       }
@@ -1451,7 +1605,8 @@ export function scanLatex(src: string, titleField = false,
           ['label', 'input', 'include', 'url', 'path', 'nolinkurl', 'includegraphics', 'includesvg', 'lstinputlisting',
             'plotone', 'pdfinfo', 'tablehead', 'colhead', 'tablewidth', 'tablecolumns', 'correspondingauthor'].includes(name)
         const limit = oneArgument ? 1 : name === 'markboth' || name === 'plottwo' || name === 'scalebox' ? 2 :
-          name === 'rowcolors' || name === 'multirow' || name === 'multicolumn' || name === 'resizebox' ? 3 :
+          name === 'rowcolors' || name === 'multirow' || name === 'multicolumn' || name === 'resizebox' ||
+            name === 'DefineVerbatimEnvironment' || name === 'RecustomVerbatimEnvironment' ? 3 :
             name === 'plotfiddle' ? 7 : 0
         let groups = 0
         for (let guard = 0; guard < Math.max(name === 'multirow' ? 6 : 5, limit); guard++) {
@@ -1496,6 +1651,22 @@ export function scanLatex(src: string, titleField = false,
             if (!active) beginSpan(i, inAbstract ? 'abstract' : 'para')
             pushProtected(src.slice(i, args.end), 'math', '\\(' + formula + '\\)')
             i = args.end
+          } else if (spec.mode === 'highlight') {
+            // The soul package cannot process ordinary CJK with XeLaTeX.
+            // Only unpack plain explanations that can be typeset safely.
+            const raw = src.slice(i, args.end)
+            if (src[end] === '{' && highlightProse(src.slice(args.last, args.end - 1)) && !spec.opaque?.has(raw)) {
+              if (!active) beginSpan(i, inAbstract ? 'abstract' : 'para')
+              pushProtected(src.slice(i, args.last), 'cmd', '')
+              braceStack.push('inline')
+              i = args.last
+            } else {
+              if (active || titleField) {
+                if (!active) beginSpan(i, 'title')
+                pushProtected(raw, 'cmd', '')
+              }
+              i = args.end
+            }
           } else if (spec.mode === 'replacement') {
             const shown = args.captions[0]
             // Protect the original revision suffix together with the
@@ -1516,7 +1687,8 @@ export function scanLatex(src: string, titleField = false,
             // Inline one-argument wrappers around cross-references often
             // carry template-specific keys and a cached reference phrase.
             if (active && spec.required === 1 && args.end - args.last < 140 &&
-                /\\[A-Za-z@]*(?:ref|cite)\b/.test(src.slice(args.last, args.end))) {
+                /\\[A-Za-z@]*(?:ref|cite)\b/.test(src.slice(args.last, args.end)) &&
+                (spec.opaque?.has(src.slice(i, args.end)) || !hasRevisionProse(src.slice(args.last, args.end - 1)))) {
               pushProtected(src.slice(i, args.end), 'cmd', '')
               i = args.end
               continue

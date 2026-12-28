@@ -10,6 +10,8 @@ test('self-test explains missing dependencies without returning a log, a user di
   assert.ok(text.includes('ctex.sty'))
   assert.doesNotMatch(text, /Users|example|private/)
   assert.match(explainTestFailure('untrusted path', true), /超时/)
+  assert.match(explainTestFailure('dvipdfmx:fatal: Cannot proceed without .vf or "physical" font for PDF output...\nNo output PDF file written.', false), /刷新字体映射/)
+  assert.match(explainTestFailure('The disk is full.', false), /磁盘空间不足/)
   assert.match(explainTestFailure('! Package fontspec Error: The font is missing.', false), /字体/)
   assert.doesNotMatch(explainTestFailure('private-source.tex', false), /private-source/)
 })

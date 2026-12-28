@@ -1,6 +1,8 @@
 import type { Segment } from '../types'
-import { strayCodeText } from './identifiers'
-import { activeSource } from './inputs'
+import { cachedCallPayload, strayCodeText, withoutNameEcho } from './identifiers'
+import { restorePayload, toReadable } from './restore'
+import { activeSource, inactiveRanges } from './inputs'
+import { documentOrder } from './document'
 import { argumentStart, readBraceGroup } from './lex'
 import { extendedTables, readTableArguments } from './table-arguments'
 import { boxedParagraph } from './table-content'
@@ -11,6 +13,27 @@ export function sameSource(old: Segment, row: Segment | undefined, allowReclassi
     old.payload === row.payload && old.origLatex === row.origLatex &&
     Array.isArray(old.tokens) && old.tokens.length === row.tokens.length &&
     old.tokens.every((token, i) => token?.raw === row.tokens[i].raw)
+}
+
+// Only an explicit local rebuild (or its read-only preview) can invoke
+// this. Normal loading, paid retries and draft checks keep their signatures.
+export function repairCachedCalls(cached: Segment[], scanned: Segment[]) {
+  const saved = new Map(cached.map(row => [row.file + ':' + row.start, row]))
+  let count = 0
+  for (const row of scanned) {
+    if (row.reviewed || !row.zhPayload || !row.tokens.length) continue
+    const old = saved.get(row.file + ':' + row.start)
+    if (!old || old.status !== 'done' || old.reviewed || old.zhPayload !== row.zhPayload || !sameSource(old, row, true)) continue
+    const fixed = cachedCallPayload(row) ?? withoutNameEcho(row, row.zhPayload, old)
+    if (!fixed || fixed === row.zhPayload) continue
+    const restored = restorePayload(fixed, row.tokens, row.origLatex)
+    if (!restored.ok) continue
+    row.zhPayload = fixed
+    row.zhLatex = fixed === row.payload ? row.origLatex : restored.latex
+    row.zhText = toReadable(fixed, row.tokens, 'zh')
+    count++
+  }
+  return count
 }
 
 // Only the offline migration accepts newly visible paragraphs inside
@@ -62,7 +85,8 @@ function oldColour(row: Segment, text?: string) {
  * captions and cells. Match the retained rows in order using their source
  * offsets, tokens and text, never by numeric ID. Paid retries use the
  * stricter, one-to-one check in the pipeline. */
-export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: Map<string, string>, afterCleanup = false) {
+export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: Map<string, string>,
+  afterCleanup = false, legacyMain?: string) {
   let at = 0, added = 0, removed = 0
   const changes = new Map<string, ReturnType<typeof changedRegions>>()
   const within = (row: Segment, setup: boolean) => {
@@ -74,11 +98,43 @@ export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: M
     if (!ranges) changes.set(row.file, ranges = changedRegions(text))
     return ranges.some(r => r.setup === setup && r.start <= row.start && row.end <= r.end)
   }
+  // A literal filename continued through a comment or resolved with
+  // Windows casing could conceal a whole chapter in the old scan. Accept
+  // only files unreachable using the old rules, never a new paragraph in
+  // a known file. Paid resume still requires one-to-one matching.
+  let newlyReached: Set<string> | undefined
+  const newFile = (row: Segment) => {
+    if (!legacyMain || !cached.length || row.file === legacyMain || !sources.has(legacyMain)) return false
+    if (!newlyReached) {
+      const oldOrder = documentOrder(legacyMain, sources, scanned, { legacyPaths: true })
+      newlyReached = new Set(documentOrder(legacyMain, sources, scanned).map(r => r.file))
+      for (const r of oldOrder) newlyReached.delete(r.file)
+      for (const r of cached) newlyReached.delete(r.file)
+    }
+    return newlyReached.has(row.file) && !!row.origLatex &&
+      sources.get(row.file)?.slice(row.start, row.end) === row.origLatex
+  }
+  // Only unedited, untranslated rows strictly inside a disabled literal
+  // branch can disappear in the older scanner's free rescan. Preserve paid
+  // and reviewed content behind the normal changed-source/backup checks.
+  const disabled = new Map<string, ReturnType<typeof inactiveRanges>>()
+  const hiddenDraft = (row: Segment) => {
+    if (!legacyMain || row.reviewed || row.zhPayload || !row.origLatex ||
+        (row.zhLatex && row.zhLatex !== row.origLatex) || (row.zhText && row.zhText !== row.enText)) return false
+    const text = sources.get(row.file)
+    if (!text || text.slice(row.start, row.end) !== row.origLatex) return false
+    let ranges = disabled.get(row.file)
+    if (!ranges) {
+      ranges = inactiveRanges(text).filter(r => /^\\ifx?[ \t]*\d[ \t]*\d/.test(text.slice(r.start, r.start + 160)))
+      disabled.set(row.file, ranges)
+    }
+    return ranges.some(r => r.start < row.start && row.end < r.end)
+  }
   const addedRow = (row: Segment) => row.kind === 'keywords' || row.kind === 'caption' || row.kind === 'cell' ||
-    (row.kind === 'heading' && row.optionalCaption) || within(row, false)
+    (row.kind === 'heading' && row.optionalCaption) || within(row, false) || newFile(row)
   for (const old of cached) {
     if (!sameSource(old, scanned[at], true)) {
-      if (oldColour(old, sources.get(old.file)) || within(old, true)) {
+      if (oldColour(old, sources.get(old.file)) || within(old, true) || hiddenDraft(old)) {
         removed++
         continue
       }
@@ -91,6 +147,8 @@ export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: M
     const next = scanned[at]
     if (old.zhPayload && old.zhPayload !== next.zhPayload &&
         !(afterCleanup && ((next.reviewed && next.zhPayload) ||
+          (next.zhPayload && (cachedCallPayload(old) === next.zhPayload ||
+            withoutNameEcho(next, old.zhPayload, old) === next.zhPayload)) ||
           (strayCodeText(old) && !next.zhPayload && next.zhLatex === old.origLatex)))) return
     at++
   }

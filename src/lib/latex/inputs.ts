@@ -134,6 +134,18 @@ function skipLiteral(text: string, name: string, at: number) {
   return p + (/^\\(?:[A-Za-z@]+|.)/.exec(text.slice(p, p + 160))?.[0].length ?? 0)
 }
 
+// Two different literal digits can never compare equal. If separated
+// by spaces, TeX actually compares the first digit to a space, also false.
+// Never decide equal digits, computed tokens, or inline constructions.
+const numericGuard = /\\ifx?[ \t]*\d[ \t]*\d/
+function disabledDigitLine(text: string, start: number, end: number) {
+  const pair = /^[ \t]*(\d)[ \t]*(\d)[ \t]*\r?\n/.exec(text.slice(end, end + 160))
+  if (!pair || pair[1] === pair[2]) return false
+  const line = text.lastIndexOf('\n', start - 1) + 1
+  return !text.slice(line, start).trim() &&
+    !/\\(?:unless|expandafter|noexpand)\s*$/.test(text.slice(Math.max(0, line - 256), line))
+}
+
 /** Preserve source offsets. Only a balanced, unambiguous conditional may
  * hide prose. A scanner must break a segment at each hidden range. */
 function ranges(text: string, exists?: FileExists) {
@@ -142,6 +154,9 @@ function ranges(text: string, exists?: FileExists) {
   const stack: Array<{ start: number; end: number; yes?: boolean; other?: Range; uncertain?: boolean }> = []
   const commands = /\\([A-Za-z@]+|.)/g
   const skippedBranches: Range[] = []
+  const digits = numericGuard.test(text) &&
+    !/\\(?:catcode\b|(?:[egx]?def|let|(?:re)?newcommand)\s*\{?\s*\\ifx?(?![A-Za-z@]))/.test(text)
+  let unless: Range | undefined
   for (let m; (m = commands.exec(text));) {
     const name = m[1]
     const start = m.index, end = commands.lastIndex
@@ -150,6 +165,8 @@ function ranges(text: string, exists?: FileExists) {
       if (start < skipped.end) { commands.lastIndex = skipped.end; break }
     }
     if (commands.lastIndex !== end) continue
+    const invert = unless && !text.slice(unless.end, start).trim() ? unless : undefined
+    unless = name === 'unless' ? { start, end } : undefined
     const def = definition(text, name, end, groupAt)
     commands.lastIndex = def?.end ?? skipLiteral(text, name, end)
     if (commands.lastIndex !== end) continue
@@ -176,9 +193,12 @@ function ranges(text: string, exists?: FileExists) {
       commands.lastIndex = chosen.cs
       skippedBranches.push({ start: chosen.ce, end: no.end })
     } else if (/^if/.test(name) && !/^(?:ifthenelse|ifboolexpr|ifstrequal|ifblank|ifstrempty)$/.test(name)) {
-      const yes = name === 'iftrue' ? true : name === 'iffalse' ? false : undefined
+      let yes = name === 'iftrue' ? true : name === 'iffalse' ? false : undefined
+      if (invert && yes !== undefined) yes = !yes
+      else if (!invert && !stack.length && digits && (name === 'ifx' || name === 'if') &&
+               disabledDigitLine(text, start, end)) yes = false
       if (yes === undefined && stack.length) stack[stack.length - 1].uncertain = true
-      stack.push({ start, end, yes })
+      stack.push({ start: invert?.start ?? start, end, yes })
     } else if (name === 'else' && stack.length) {
       const top = stack.at(-1)!
       if (top.other) top.uncertain = true
@@ -224,14 +244,14 @@ function ranges(text: string, exists?: FileExists) {
 
 export function inactiveRanges(source: string, exists?: FileExists) {
   if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(source) &&
-      !(exists?.toggles?.size && source.includes('\\iftoggle'))) return []
+      !numericGuard.test(source) && !(exists?.toggles?.size && source.includes('\\iftoggle'))) return []
   return ranges(visibleSource(source), exists)
 }
 
 export function activeSource(source: string, exists?: FileExists) {
   const text = visibleSource(source)
   if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(text) &&
-      !(exists?.toggles?.size && text.includes('\\iftoggle'))) return text
+      !numericGuard.test(text) && !(exists?.toggles?.size && text.includes('\\iftoggle'))) return text
   let pos = 0, result = ''
   for (const r of ranges(text, exists)) {
     result += text.slice(pos, r.start) + text.slice(r.start, r.end).replace(/[^\r\n]/g, ' ')

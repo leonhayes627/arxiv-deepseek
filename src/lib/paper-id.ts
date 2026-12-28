@@ -1,4 +1,6 @@
 const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const arxivPage = /^(?:https?:\/\/)?(?:www\.|export\.|browse\.|ar5iv\.labs\.)?arxiv\.org\/(?:abs|pdf|html|src|e-print)\/([^?#\s]+)(?:[?#]\S*)?$/i
+const arxivDoi = /^(?:(?:https?:\/\/)?(?:dx\.)?doi\.org\/|doi\s*[:：]\s*)?10\.48550\/arxiv\.([^?#\s]+)(?:[?#]\S*)?$/i
 
 /** 现代编号、旧分类编号、版本号以及 arXiv 的常用链接。 */
 export function parseArxivId(input: string): { id: string; version?: string } | null {
@@ -15,14 +17,23 @@ export function parseArxivId(input: string): { id: string; version?: string } | 
     }
     value = sidebar[1]
   } else {
-    const url = /^(?:https?:\/\/)?(?:www\.|export\.|browse\.|ar5iv\.labs\.)?arxiv\.org\/(?:abs|pdf|html|src|e-print)\/([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
-    const doi = /^(?:(?:https?:\/\/)?(?:dx\.)?doi\.org\/|doi\s*[:：]\s*)?10\.48550\/arxiv\.([^?#\s]+)(?:[?#]\S*)?$/i.exec(value)
-    if (url || doi) value = (url ?? doi)![1].replace(/\/$/, '').replace(/%2f/i, '/')
+    const url = arxivPage.exec(value) ?? arxivDoi.exec(value)
+    if (url) {
+      // Two pasted links can run together after a page anchor or query.
+      // Keep ordinary URL-valued parameters (e.g. ?ref=https://...).
+      const suffix = value.search(/[?#]/)
+      const extra = suffix < 0 ? undefined : /[^=?#&](https?:\/\/.+)$/i.exec(value.slice(suffix))?.[1]
+      if (extra && (arxivPage.test(extra) || arxivDoi.test(extra))) return null
+      value = url[1].replace(/\/$/, '').replace(/%2f/i, '/')
+    }
     value = value.replace(/\.pdf$/i, '')
   }
   const match = /^([a-z][a-z.-]{0,39}\/\d{7}|\d{4}\.\d{4,5})(?:v([1-9]\d{0,4}))?$/i.exec(value)
   if (!match) return null
   const base = match[1]
+  // These are record flags, never arXiv archives. parseRecordId strips
+  // them before parsing the stored ID, including old subject/number IDs.
+  if (/^(?:pdf|preview)-/i.test(base)) return null
   const month = Number(base.includes('/') ? base.split('/')[1].slice(2, 4) : base.slice(2, 4))
   if (month < 1 || month > 12) return null
   return { id: base.toLowerCase(), version: match[2] }

@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("arXiv 译读")]
 [assembly: AssemblyProduct("arXiv 译读")]
 [assembly: AssemblyDescription("DeepSeek 论文翻译与中英对照阅读")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 internal static class Program {
     internal const string Title = "arXiv 译读";
@@ -54,16 +54,26 @@ internal static class Program {
     internal static string Library() {
         string configured = Environment.GetEnvironmentVariable("ARXIV_CACHE_ROOT");
         string file = Path.Combine(Home, "library.txt");
-        if (String.IsNullOrWhiteSpace(configured) && File.Exists(file)) {
-            configured = File.ReadAllText(file, Utf8).Trim();
-            if (!String.IsNullOrEmpty(configured) && !Directory.Exists(configured)) {
-                throw new IOException("找不到之前的论文目录。请检查 " + file + " 中记录的路径。");
-            }
+        bool saved = String.IsNullOrWhiteSpace(configured) && File.Exists(file);
+        if (saved) configured = File.ReadAllText(file, Utf8).Trim();
+        if (String.IsNullOrWhiteSpace(configured)) {
+            saved = false;
+            configured = Path.Combine(Home, "papers");
         }
-        if (String.IsNullOrWhiteSpace(configured)) configured = Path.Combine(Home, "papers");
-        string full = Path.GetFullPath(configured);
-        Directory.CreateDirectory(full);
-        return full;
+        // Explorer's Copy as path includes a pair of quotes. It is still
+        // one literal directory, never a command or a list of arguments.
+        configured = configured.Trim();
+        if (configured.Length > 2 && configured[0] == '"' && configured[configured.Length - 1] == '"')
+            configured = configured.Substring(1, configured.Length - 2);
+        try {
+            string full = Path.GetFullPath(configured);
+            if (saved && !Directory.Exists(full))
+                throw new IOException("找不到之前的论文目录。请检查 " + file + " 中记录的路径。");
+            Directory.CreateDirectory(full);
+            return full;
+        } catch (PathTooLongException) {
+            throw new IOException("论文目录路径过长。请检查 ARXIV_CACHE_ROOT 或 " + file + "，使用较短的目录路径。原有论文未移动。");
+        }
     }
 
     static string Hash(Stream input) {
@@ -136,7 +146,7 @@ internal sealed class ReaderForm : Form {
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly LocalServer server = new LocalServer();
     FormWindowState previous = FormWindowState.Normal;
-    bool ready, allowClose, checking;
+    bool ready, allowClose, checking, serviceNotice;
 
     [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr handle);
@@ -186,11 +196,7 @@ internal sealed class ReaderForm : Form {
                 if (WindowState == FormWindowState.Minimized) WindowState = previous;
                 Show(); Activate(); SetForegroundWindow(Handle);
             }
-            if (ready && !closing && server.Exited) {
-                ready = false;
-                MessageBox.Show(this, "本地服务意外停止。已保存的译文仍在论文库中，请重新打开应用并按需继续。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                Close();
-            }
+            if (ready && !closing && !checking && !serviceNotice && server.Exited) ServiceStopped();
         };
         timer.Start();
     }
@@ -216,7 +222,8 @@ internal sealed class ReaderForm : Form {
         } catch (Exception e) {
             if (closing) return;
             string error = e.GetBaseException().Message;
-            if (openingBrowser || error.IndexOf("WebView2", StringComparison.OrdinalIgnoreCase) >= 0) {
+            if ((openingBrowser && !(e.GetBaseException() is IOException)) ||
+                error.IndexOf("WebView2", StringComparison.OrdinalIgnoreCase) >= 0) {
                 error += "\n请确认已安装 Microsoft Edge WebView2 运行时。";
             }
             MessageBox.Show(this, error, "无法启动 " + Program.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -224,20 +231,51 @@ internal sealed class ReaderForm : Form {
         }
     }
 
+    async void ServiceStopped() {
+        serviceNotice = checking = true;
+        try {
+            string warning = await Browser.CloseWarning(this, server.Origin);
+            if (closing) return;
+            string text = "本地服务意外停止。已保存的译文仍在论文库中。";
+            if (warning.Length != 0) {
+                // Local TXT export still works without the Node service.
+                MessageBox.Show(this, text + "\n" + warning + "\n窗口暂时保留。请核对内容后关闭并重新打开应用。",
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            MessageBox.Show(this, text + "请重新打开应用并按需继续。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!closing) { allowClose = true; Close(); }
+        } finally { checking = false; }
+    }
+
     async void BeforeClose(object sender, FormClosingEventArgs e) {
-        if (allowClose || !ready || server.Exited || e.CloseReason != CloseReason.UserClosing) return;
+        if (allowClose || !ready || e.CloseReason != CloseReason.UserClosing) return;
         e.Cancel = true;
         if (checking) return;
         checking = true;
         try {
-            int jobs = await Task.Run(() => server.Active(1800));
+            // Prevent a new submission between inspecting the WebView and
+            // reading the native queue. Neither operation submits any work.
+            int jobs;
+            string warning;
+            Enabled = false;
+            try {
+                warning = await Browser.CloseWarning(this, server.Origin);
+                if (closing) return;
+                jobs = server.Exited ? 0 : await Task.Run(() => server.Active(1800));
+            } finally { if (!closing) Enabled = true; }
             if (closing) return;
             if (jobs != 0) {
                 string text = jobs > 0 ? "仍有 " + jobs + " 篇论文正在处理或排队。" : "暂时无法确认是否有正在处理的论文。";
+                if (warning.Length != 0) text += "\n" + warning;
                 var choice = MessageBox.Show(this, text + "\n\n是　最小化并继续运行\n否　退出程序，未完成的进度可能丢失\n取消　返回窗口",
                     "关闭 " + Program.Title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1);
                 if (choice == DialogResult.Yes) WindowState = FormWindowState.Minimized;
                 if (choice != DialogResult.No) return;
+            } else if (warning.Length != 0) {
+                if (MessageBox.Show(this, warning + "\n\n确定退出并放弃未保存的内容吗？",
+                    "关闭 " + Program.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             }
             allowClose = true;
             BeginInvoke(new Action(Close));

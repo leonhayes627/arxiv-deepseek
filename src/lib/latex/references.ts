@@ -49,10 +49,21 @@ export function readReferences(aux: string, parentheticalCite = false, language:
         if (cmd === 'citet' && c.author) return c.author + ' [' + c.number + ']'
         return c.number
       }).join(authorYear ? '; ' : ', ')
-      if (['citeauthor', 'citeyear', 'citenum', 'citet', 'citealp', 'citealt'].includes(cmd) || (authorYear && cmd === 'cite')) return values
-      const notes = [...opts.matchAll(/\[([^\]]*)\]/g)].map((v) => v[1])
-      const prefix = notes.length > 1 ? notes.shift() : ''
-      return (authorYear ? '(' : '[') + [prefix, values, ...notes].filter(Boolean).join(', ') + (authorYear ? ')' : ']')
+      // A single optional argument is a postnote. With two arguments,
+      // authors often supply the separator themselves, e.g. [e.g.,][].
+      const notes = [...opts.matchAll(/\[([^\]]*)\]/g)].map(v => {
+        const note = v[1].trim()
+        return /[\\${}]|:\/\//.test(note) ? note : note.replace(/~/g, ' ')
+      })
+      const prefix = notes.length > 1 ? notes.shift() : undefined
+      let citation = ''
+      for (const part of [prefix, values, ...notes]) {
+        if (!part) continue
+        if (citation && !/^[,;:，；：]/.test(part)) citation += /[,;:，；：]$/.test(citation) ? ' ' : ', '
+        citation += part
+      }
+      if (['citeauthor', 'citeyear', 'citenum', 'citet', 'citealp', 'citealt'].includes(cmd) || (authorYear && cmd === 'cite')) return citation
+      return (authorYear ? '(' : '[') + citation + (authorYear ? ')' : ']')
     }
     if (token.kind === 'ref') {
       const value = keys.map((k) => {

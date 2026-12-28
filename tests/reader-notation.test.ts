@@ -17,6 +17,42 @@ function render(math: string) {
   })
 }
 
+test('天文期刊的角度、角秒和时分秒保留正负号及小数精度，其他定义不套用天文单位', () => {
+  const convert = mathNotation([String.raw`\DeclareRobustCommand\timeform[1]{\@timeform\timeform{#1}}`])
+  const samples = [
+    ["0.76''", '0.76^{\\prime\\prime}'],
+    ['17h37m08.88s', '17^{\\mathrm{h}}37^{\\mathrm{m}}08.88^{\\mathrm{s}}'],
+    ["+72D27'20.86''", '+72^{\\circ}27^{\\prime}20.86^{\\prime\\prime}'],
+    ['-06D', '-06^{\\circ}'],
+  ]
+  for (const [raw, value] of samples) {
+    const out = convert('\\timeform{' + raw + '}')
+    assert.equal(out, '{' + value + '}')
+    assert.doesNotThrow(() => katex.renderToString(out))
+  }
+  for (const raw of ['-5D3h', "1''1D", 'n5', '\\input{x}', '22s4m', "22'''"]) {
+    const command = '\\timeform{' + raw + '}'
+    assert.equal(convert(command), command)
+  }
+  const input = '\\timeform{8h}'
+  assert.equal(mathNotation([])(input), input)
+  assert.equal(mathNotation(['\\newcommand{\\timeform}[1]{\\mathbf{#1}}'])(input), '{\\mathbf{8h}}')
+})
+
+test('数学表达式的文字上下标可渲染，未识别的复杂内容仍保持原样', () => {
+  const convert = mathNotation([])
+  for (const [src, result] of [
+    ['n\\textsuperscript{th}', 'n{}^{\\text{th}}'],
+    ['C\\textsubscript{12}', 'C{}_{\\text{12}}'],
+  ]) {
+    const out = convert(src)
+    assert.equal(out, result)
+    assert.doesNotThrow(() => katex.renderToString(out))
+  }
+  const unsafe = 'n\\textsuperscript{\\input{a}}'
+  assert.equal(convert(unsafe), unsafe)
+})
+
 test('旧物理模板的粗体向量和可断行乘号在阅读器中保留数学含义', () => {
   const expand = mathNotation([String.raw`\newcommand{\vectorbox}[1]{\mbox{\boldmath$#1$\unboldmath}}`])
   const raw = expand(String.raw`$A \* \vectorbox{\sigma}_{n} + \star$`)
