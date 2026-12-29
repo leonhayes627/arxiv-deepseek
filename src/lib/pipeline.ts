@@ -14,12 +14,14 @@ import { referenceWarnings } from './latex/layout-log'
 import { layoutDiagnostics } from './latex/float-layout'
 import { graphicResolver } from './latex/graphics'
 import { localFonts } from './latex/local-fonts'
-import { canOmitNiceMatrix, niceMatrixVersionError, omitNiceMatrixDeclaration } from './latex/optional-package'
+import {
+  canOmitNiceMatrix, canOmitSecondaryLatin, niceMatrixVersionError, omitNiceMatrixDeclaration, omitSecondaryLatin,
+} from './latex/optional-package'
 import { usesAmsMath } from './latex/layout-source'
 import { injectChinese, localizeStyle, sanitizePreamble, withChineseHighlight } from './latex/preamble'
 import { repairTranslations } from './latex/repair'
 import { prepareSegments } from './latex/segments'
-import { codeLabel, strayCodeText } from './latex/identifiers'
+import { codeLabel, modelSettingLabel, strayCodeText } from './latex/identifiers'
 import { sameSource, matchLocalScan, repairCachedCalls } from './latex/cache-match'
 import { fillLayoutSample, markLayoutSample } from './latex/sample'
 import { documentOrder } from './latex/document'
@@ -434,6 +436,14 @@ function hasTranslation(row: Segment) {
   return row.kind !== 'cell' && row.status === 'done' && !!row.zhPayload?.trim()
 }
 
+// Offline builds leave pending passages in English. Use the same test before
+// replacing a resumable draft and when deciding whether to assemble the PDF.
+function canAssembleTranslation(rows: Segment[]) {
+  if (!rows.some(row => row.kind !== 'cell' && row.zhPayload)) return false
+  const body = rows.filter(row => row.kind === 'para' || row.kind === 'abstract')
+  return body.some(row => row.zhPayload) || !body.some(row => row.status === 'pending' || row.status === 'fallback')
+}
+
 // Only inspect the other mode. A missing or damaged sibling record must
 // neither block a valid task nor supply cached rows to its compilation.
 async function translatedPdf(id: string, original?: string, digest?: string) {
@@ -603,8 +613,9 @@ async function restoreSnapshot(current: SavedState) {
         const old = prior.get(row.file + ':' + row.start)
         if (row.reviewed) return !old?.reviewed || row.zhPayload !== old.zhPayload || !sameSource(old, row, true)
         // A free rebuild can expose missing text, followed by a paid retry.
-        // Do not discard those translations when reopening the partial draft.
-        return row.status === 'done' && row.attempts > 0 && !old?.zhPayload && (!old || sameSource(old, row, true))
+        // A PDF-only fallback still has the paid reply in zhPayload.
+        return (row.status === 'done' || row.status === 'fallback') && row.attempts > 0 &&
+          !old?.zhPayload && (!old || sameSource(old, row, true))
       })
       // Identical pending rows can point to different sets of paid replies.
       // Restoring another edition must not strand the newer sentence file.
@@ -755,7 +766,7 @@ export async function retryPlan(id: string, updatedAt: unknown): Promise<RetryPl
     const prior = old.get(row.file + ':' + row.start)
     if (row.status === 'pending') remaining++
     if (strayCodeText(row) || (prior && prior.status !== 'done' && !row.zhPayload &&
-        row.status === 'done' && codeLabel(row.origLatex ?? ''))) preserved++
+        row.status === 'done' && (codeLabel(row.origLatex ?? '') || row.kind === 'cell' && modelSettingLabel(row.origLatex ?? '')))) preserved++
     if (row.zhPayload && !prior?.zhPayload) localized++
   }
   const refresh = !!(preserved || localized || delta.added || delta.removed ||
@@ -908,9 +919,12 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
     const { sources } = await readSources(dir)
     requireChapters(requiredSources, sources)
     await checkedOriginal(state, dir, sources.get(main.rel))
-    if (resume || review) {
+    if (resume || review || partialCompile) {
       const byFile = prepareSegments(sources, firstScan ? [] : rows, { ...state.meta }, main.rel)
       const scanned = documentOrder(main.rel, sources, [...byFile.values()].flat())
+      if (partialCompile && !canAssembleTranslation(scanned)) {
+        throw new Error('还没有可排版的中文正文。已保留原进度，请先继续翻译。')
+      }
       if (firstScan && resume?.digest !== segmentDigest(id, scanned)) {
         throw new Error('任务重置或首次切段时中断，已有缓存与初始段落不符。已保留原文件，请恢复旧译本或重新翻译。')
       }
@@ -1098,7 +1112,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       row.zhText = row.enText
       delete row.error
     }
-    if (artifacts.length) state.notes?.push('已清除 ' + artifacts.length + ' 个代码标识符旁的零碎译文，保留原始拼写。')
+    if (artifacts.length) state.notes?.push('已清除 ' + artifacts.length + ' 处模型设置或代码标识符中的误译，保留原始拼写。')
     const identifiers = all.filter(row => !row.zhPayload && row.status === 'done' && codeLabel(row.origLatex ?? '')).length
     if (identifiers) state.notes?.push(identifiers + ' 处独立代码标识符保留原名，不调用翻译接口。')
     // Source-first may have resolved to the same PDF only after download.
@@ -1205,9 +1219,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
 
     const fallbackCount = all.filter(s => s.status === 'fallback' || s.status === 'failed').length
     if (!state.compileOnly) state.fallbackCount = fallbackCount
-    const body = all.filter(s => s.kind === 'para' || s.kind === 'abstract')
-    if (!state.preview && (!all.some(s => s.zhPayload && s.kind !== 'cell') ||
-        (body.some(s => s.status === 'fallback') && !body.some(s => s.zhPayload)))) {
+    if (!state.preview && !canAssembleTranslation(all)) {
       throw new TranslationError('NO_TRANSLATION', '未能生成有效的中文正文，请检查翻译服务后重试。')
     }
     if (state.compileOnly) {
@@ -1255,7 +1267,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     const highlight = buildMacros.get('hl')?.mode === 'highlight' && all.some(row =>
       row.status === 'done' && row.tokens.some(t => t.raw === '\\hl{') && row.zhLatex && /\p{Script=Han}/u.test(row.zhLatex))
     let unsupported: string | undefined
-    let omitUnusedMatrix = false
+    const adjustments = new Set<(source: string) => string>()
     const assemble = (rel: string) => {
       const source = sources.get(rel)
       if (source !== undefined) return assembleWithMap(source, byFile.get(rel) ?? [], highlight).text
@@ -1290,7 +1302,8 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
             if (!state.notes.includes(n)) state.notes.push(n)
           }
         }
-        await fs.writeFile(path.join(buildDir, rel), omitUnusedMatrix ? omitNiceMatrixDeclaration(finalText) : finalText, 'utf8')
+        for (const adjust of adjustments) finalText = adjust(finalText)
+        await fs.writeFile(path.join(buildDir, rel), finalText, 'utf8')
       }
       if (recovered) {
         const message = '已根据源码包修正 ' + recovered + ' 处图片路径的大小写或 EPS 转 PDF 后的文件名。'
@@ -1336,21 +1349,31 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     const firstPassFailure = new Set<TexEngine>()
     let selected: TexEngine = engines[0]
     let result = await compileNow(selected)
-    if (!result.ok && niceMatrixVersionError(result.log)) {
+    // One missing optional dependency can hide the next one. Only patch
+    // a dependency named by the compiler, at most once per transformation.
+    while (!result.ok) {
+      const latin = missingDependency(result.errors) === 'babel-latin'
+      if (!latin && !niceMatrixVersionError(result.log)) break
+      const omit = latin ? omitSecondaryLatin : omitNiceMatrixDeclaration
+      if (adjustments.has(omit)) break
+      signal.throwIfAborted()
       const styles = new Map<string, string>()
       for (const file of files.filter(f => /\.(?:sty|cls|def|clo|cfg|bbl|tikz|pgf|inc)$/i.test(f))) {
         styles.set(file, await fs.readFile(path.join(buildDir, file), 'utf8'))
       }
-      if (canOmitNiceMatrix([...sources.values(), ...styles.values()])) {
-        omitUnusedMatrix = true
-        for (const [file, original] of styles) {
-          const patched = omitNiceMatrixDeclaration(original)
-          if (patched !== original) await fs.writeFile(path.join(buildDir, file), patched, 'utf8')
-        }
-        await writeBuild()
-        state.notes?.push('本机 LaTeX 与 nicematrix 版本不兼容，已在编译副本中跳过未使用的宏包。')
-        result = await compileNow(selected)
+      const canOmit = latin ? canOmitSecondaryLatin : canOmitNiceMatrix
+      if (!canOmit([...sources.values(), ...styles.values()])) break
+      adjustments.add(omit)
+      for (const [file, original] of styles) {
+        const patched = omit(original)
+        if (patched !== original) await fs.writeFile(path.join(buildDir, file), patched, 'utf8')
       }
+      await writeBuild()
+      state.notes ??= []
+      state.notes.push(latin
+        ? '本机缺少拉丁语支持，已在编译副本中跳过未使用的 babel 拉丁语选项，保留英语。'
+        : '本机 LaTeX 与 nicematrix 版本不兼容，已在编译副本中跳过未使用的宏包。')
+      result = await compileNow(selected)
     }
     const firstDependency = !result.ok && result.rounds === 1 ? missingDependency(result.errors) : undefined
     // Switching engines can recover a missing XeTeX font map. Removing

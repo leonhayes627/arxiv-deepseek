@@ -10,7 +10,8 @@ import { objectLabels } from './latex/reader-objects'
 import { algorithmRows, algorithmToken } from './latex/reader-algorithm'
 import { answerMark, printedArgument } from './latex/inline-prose'
 import { readableMath, toReadable } from './latex/restore'
-import { codeLabel } from './latex/identifiers'
+import { codeLabel, modelSettingLabel } from './latex/identifiers'
+import { displayPayloads } from './latex/table-label'
 import { buildDir, srcDir } from './paths'
 import { conservativeReview } from './translation-review'
 import type { ProtectedToken, Segment } from './types'
@@ -354,15 +355,16 @@ export async function readerSegments(id: string, segments: Segment[]) {
       }
       return t
     })
-    const en = withReference(prefix('en'), toReadable(s.payload, tokens, 'en', reference, names))
-    const translated = !!s.zhPayload && (s.status === 'done' || s.status === 'fallback')
+    const visible = displayPayloads(s, source?.sources.get(s.file))
+    const en = withReference(prefix('en'), toReadable(visible.payload, tokens, 'en', reference, names))
+    const translated = !!visible.zhPayload && (s.status === 'done' || s.status === 'fallback')
     let zh: string | null = en
     if (translated) {
       const zhTokens = localized ? tokens.map((t, i) => {
         const display = localized?.get(i)
         return display ? { ...t, display } : t
       }) : tokens
-      const text = toReadable(s.zhPayload!, zhTokens, 'zh', referenceZh, names)
+      const text = toReadable(visible.zhPayload!, zhTokens, 'zh', referenceZh, names)
       const lead = prefix('zh')
       // Some translations already repeat a leading system name in prose.
       zh = subject && lead && text.startsWith(lead) && !/[A-Za-z0-9]/.test(text.charAt(lead.length))
@@ -371,7 +373,8 @@ export async function readerSegments(id: string, segments: Segment[]) {
     else if (s.status === 'done' && s.zhText && s.zhText !== s.enText) zh = s.zhText
     const equation = s.id < 0 ? equationNumbers(s, reference.numberOf) : undefined
     const review = translated ? conservativeReview(s) : undefined
-    const verbatim = s.status === 'done' && !s.zhPayload && codeLabel(s.origLatex ?? '') || undefined
+    const verbatim = s.status === 'done' && !s.zhPayload && (codeLabel(s.origLatex ?? '') ||
+      s.kind === 'cell' && modelSettingLabel(s.origLatex ?? '')) || undefined
     return { id: s.id, kind: s.kind, en, zh, equation, review, status: s.status, reviewed: s.reviewed, verbatim,
       missingSource: source === null && index === 0 ? true : undefined,
       reason: s.error, pdfFallback: translated && s.status === 'fallback' }

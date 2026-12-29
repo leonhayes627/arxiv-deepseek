@@ -4,7 +4,9 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { compilerEnv, resolveBin } from './latex/compile'
 import { PageStream } from './latex/pdf-audit'
+import { textTables } from './pdf-text-table'
 import { joinCompounds, typesetCompounds } from './pdf-compounds'
+import { joinIndexedRadicals, stitchRadicalLines, typesetRadicals } from './pdf-radicals'
 import { indexMark, joinOffsetOperators, joinStackedComparisons, joinUncertainties, joinVariableIndices, legacyMath, scriptDigits } from './pdf-source-scripts'
 import { briefExplanation } from './translation-selection'
 import { breakSpelling, printedWords, restoreWrappedWords } from './pdf-words'
@@ -26,7 +28,7 @@ interface Line {
   raised?: { sign: string; right: number; digits: Line; unit?: string }
 }
 interface Page { width: number; height: number; blocks: Line[][]; legacy?: boolean }
-interface Paragraph extends Line { heading: boolean }
+interface Paragraph extends Line { heading: boolean; tableRow?: boolean }
 
 // Poppler emits a fixed XHTML vocabulary. Decode only text in its word
 // elements, never a DTD, an external resource or markup supplied by the PDF.
@@ -406,6 +408,26 @@ function* wordRows(block: string, width: number, height: number) {
   }
 }
 
+function* parsedBlocks(xml: string, width: number, height: number) {
+  const source = xml.matchAll(/<block\b[^>]*>([\s\S]*?)<\/block>/g)
+  if (xml.length >= 500_000 || !xml.includes('>√<')) {
+    for (const block of source) yield { block, words: wordRows(block[1], width, height) }
+    return
+  }
+  const parts = Array.from(source, block => ({ block, words: [...wordRows(block[1], width, height)] }))
+  stitchRadicalLines(parts.flatMap(p => p.words), wordBox)
+  for (const [i, part] of parts.entries()) {
+    if (part.block[1].includes('>√<')) {
+      const next = parts[i + 1]?.words
+      // A lowered index or denominator can form the next block. Consume
+      // its glyphs only if they match the preceding formula by geometry.
+      const tail = next?.length === 1 && next[0].content.length <= 2 ? next[0] : undefined
+      joinIndexedRadicals(part.words, wordBox, tail)
+    }
+    yield part
+  }
+}
+
 async function extract(file: string) {
   const binary = resolveBin('pdftotext')
   if (!binary) throw new Error('没有找到 pdftotext。请安装包含此工具的 Poppler 或 MiKTeX。')
@@ -438,10 +460,9 @@ async function extract(file: string) {
   let legacy = false
   for (const [index, page] of raw.entries()) {
     const { width, height, blocks } = pages[index]
-    for (const block of page[2].matchAll(/<block\b[^>]*>([\s\S]*?)<\/block>/g)) {
+    for (const { block, words } of parsedBlocks(page[2], width, height)) {
       const lines: Line[] = []
       const insets = />(?:fig(?:ure)?\.?|table)<\//i.test(block[1]) ? new Map<Line, [Line, Line]>() : undefined
-      const words = wordRows(block[1], width, height)
       const stacked = block[1].includes('>∼<')
       const operators = />[PJ]<\//.test(block[1])
       const errors = />[+þ]\d/.test(block[1]) && />[−-]\d/.test(block[1])
@@ -711,7 +732,8 @@ function joined(before: string, next: string, spellings?: ReadonlySet<string>) {
     if (term) return before.slice(0, -1) + (term.compound ? '-' : '') + next
     const compound = /\b(?:self|cross|real|well|non|high|low|fine|open|state|end|zero|few|large|small|long|short|one|two|three|part|full)-$/i
     const suffix = /^(?:[a-z]+-|(?:based|level|wise|related|free|driven|specific|trained|training|modal|scale|task|class|stage|view|label|resolution)\b)/
-    return (compound.test(before) || suffix.test(next) ? before : before.slice(0, -1)) + next
+    const longStem = /[a-z]{6,}-$/.test(before) && /^(?:dependent|specific|agnostic|aware)\b/.test(next)
+    return (longStem || compound.test(before) || suffix.test(next) ? before : before.slice(0, -1)) + next
   }
   return before + ' ' + next
 }
@@ -733,7 +755,7 @@ const acknowledgments = /^(?:(?:[A-Z]|\d{1,2})(?:\.\d+)*\.?\s+)?acknowledg(?:e)?
 const contact = /@\s*(?:[a-z\d_-]+\.)+[a-z]{2,}\b|orcid\.org\/|e-?mail:|correspondence to:|authors?[’']?\s+addresses:|ACM Reference Format:/i
 const author = /[∗†‡¶]|,\s*\d{1,2}\b.{0,50},\s*\d{1,2}\b|\b(?:university|department of|institute (?:of|for)|laborator(?:ies|y)|school of|affiliations|collaboration)\b/i
 const abstract = /^a\s*bstract\b/i
-const imprint = /^(?:selected for (?:a |an )?viewpoint\b|\(received \d{1,2} [a-z]+ \d{4}\b.*(?:published|revised|accepted)\b|draft version|published (?:as|in)|journal of|printed |submitted |arxiv:|mon\. not\.|preprint|IEEE transactions|astronomy & astrophysics|the date of receipt)/i
+const imprint = /^(?:selected for (?:a |an )?viewpoint\b|\(received \d{1,2} [a-z]+ \d{4}\b.*(?:published|revised|accepted)\b|draft version|published (?:as|in)|journal of|printed |submitted |arxiv:|mon\. not\.|preprint|IEEE transactions|astronomy & astrophysics|the date of receipt|(?:©|copyright)\s*(?:\(c\)\s*)?(?:19|20)\d{2}\b|permission to (?:make|copy|reproduce|use)\b|.{0,100}\bhereby grants? permission (?:to|for)\b)/i
 
 // A detached star is a footnote on some titles. Do not strip a symbol in
 // a name such as A* or use an author line to complete an unfinished title.
@@ -922,7 +944,7 @@ function compactBlocks(page: Page, body: number, spellings: ReadonlySet<string>)
 
 function paragraphs(page: Page, repeated: Set<string>, first: boolean, spellings: ReadonlySet<string>) {
   const parts: Paragraph[] = []
-  const all = page.blocks.flat()
+  let all = page.blocks.flat()
   const diagrams = all.some(line => diagramCommand(line.text))
   const indexPage = all.some(line => /\b(?:index|indices)\b/i.test(line.text)) &&
     all.filter(line => /\bkey\s*,\s*\d{1,3}$/.test(line.text)).length >= 2
@@ -935,6 +957,12 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean, spellings
   const bodyHeight = heights[Math.floor(heights.length / 2)] ?? page.height * 0.012
   const boxes = samples.map(l => l.bottom - l.y).sort((a, b) => a - b)
   const boxHeight = boxes[Math.floor(boxes.length / 2)] ?? bodyHeight
+  const tables = textTables(all, page.width, bodyHeight, (a, b) => joined(a, b, spellings))
+  if (tables.rows.length) {
+    parts.push(...tables.rows)
+    page = { ...page, blocks: page.blocks.map(b => b.filter(l => !tables.used.has(l))).filter(b => b.length) }
+    all = page.blocks.flat()
+  }
   const abstractY = first ? Math.min(...all.filter(l => abstract.test(l.text)).map(l => l.y)) : Infinity
   const title = first ? titleLines(page, bodyHeight, abstractY) : new Set<Line>()
   if (title.size) {
@@ -1119,7 +1147,7 @@ function paragraphs(page: Page, repeated: Set<string>, first: boolean, spellings
   const ordered: Paragraph[] = []
   for (const item of readingOrder(parts, page.width)) {
     const prev = ordered.at(-1)
-    if (prev && !item.heading && caption.test(prev.text) && /[a-zA-Z\-‐]$/.test(prev.text) &&
+    if (prev && !item.heading && !item.tableRow && caption.test(prev.text) && /[a-zA-Z\-‐]$/.test(prev.text) &&
         /^[a-z]/.test(item.text) && Math.abs(prev.x - item.x) < bodyHeight * .5 &&
         item.y > prev.y && item.y - prev.bottom > -bodyHeight * .25 && item.y - prev.bottom < bodyHeight * .85) {
       prev.text = joined(prev.text, item.text, spellings)
@@ -1259,14 +1287,17 @@ function escapeGlyph(ch: string): string {
   }
   // A private font code or a large delimiter fragment does not define a
   // recoverable mathematical value. Flag it instead of guessing its meaning.
-  if (/[\p{Co}\p{Cs}\u0338\u239b-\u23af\uFFFD]/u.test(ch) || (ch.charCodeAt(0) > 127 && /\p{Sm}/u.test(ch))) {
+  if (/[\p{Co}\p{Cs}\u0338\u239b-\u23af\u2500-\u257f\uFFFD]/u.test(ch) || (ch.charCodeAt(0) > 127 && /\p{Sm}/u.test(ch))) {
     return '\\nolinkurl{〔符号见原页〕}'
   }
   return ch
 }
 
 function latex(text: string) {
-  const plain = (s: string) => typesetCompounds(s, escapeProse)
+  // Some word processors use a box-drawing stroke as a list bullet.
+  // Normalize that one case only, never convert a diagram or a minus sign.
+  text = text.replace(/^[─━](?=\s+[A-Za-z])/, '—')
+  const plain = (s: string) => typesetRadicals(s, part => typesetCompounds(part, escapeProse))
   if (!text.includes(indexMark)) return plain(text)
   let out = '', cursor = 0
   const indexed = /(uu|d[xyztr]|∑[A-Za-z]|[A-Za-zα-ωΑ-Ω∆∑⊙])\ufdd0([A-Za-z0-9:+-]{1,8}|[α-ω]|[a-z]=\d{1,2}\.\.\.[a-z])\ufdd0/gu
@@ -1367,7 +1398,7 @@ function document(pages: Page[]) {
       else if (references && (appendix.test(p.text) || p.heading && (letterHeading.test(p.text) || acknowledgments.test(p.text)))) references = false
       return !references || plates || caption.test(p.text)
     })
-    const hasBody = content.some(p => (!p.heading || caption.test(p.text)) && (prose(p.text) || briefExplanation(p.text)))
+    const hasBody = content.some(p => p.tableRow || ((!p.heading || caption.test(p.text)) && (prose(p.text) || briefExplanation(p.text))))
     return hasBody ? content : []
   })
   restoreWrappedWords(sections, spellings, caption)
@@ -1388,6 +1419,9 @@ function document(pages: Page[]) {
       for (const p of content) {
         const text = page.legacy ? legacyMath(p.text) : p.text
         if (p.heading) out.push('\\subsection*{' + latex(text) + '}', '')
+        // The vertical delimiters are math tokens. They cannot be silently
+        // dropped during translation and are never sourced from the PDF.
+        else if (p.tableRow) out.push(text.split(' | ').map(latex).join(' \\(\\vert\\) '), '')
         else for (const chunk of splitLong(text)) out.push(latex(chunk), '')
       }
     }

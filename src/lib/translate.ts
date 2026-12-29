@@ -90,6 +90,14 @@ function buildUserPrompt(seg: Segment, ctx: SegmentContext, terms: string, sente
   }
   parts.push(`片段类型：${kindLabel[seg.kind] ?? '正文段落'}`)
   if (reason) parts.push(`上次问题：${reason}。请重新翻译。数值和型号标记也只写编号，不重复写出其内容，切勿遗漏、合并或改写。`)
+  if (reason && /标记|分句|部分句子/.test(reason)) {
+    const order = (sentences ?? [seg.payload]).map(s => markers(s).join(' '))
+    if (order.some(s => s.includes(' ')) && order.join('').length <= 800) {
+      parts.push('本次请按原文顺序分小句表达，保持结果、倍数和比较对象的先后次序，引用紧随原对象。' +
+        '不要把后面的设备、单位或从句移到前面。输出前核对各项标记顺序（无需输出清单）：\n' +
+        order.map((s, i) => '第' + (i + 1) + '项 ' + (s || '无标记')).join('\n'))
+    }
+  }
   parts.push(sentences ? '按顺序翻译以下数组：' + JSON.stringify(sentences) : `待译片段：\n${seg.payload}`)
   return parts.join('\n\n')
 }
@@ -422,19 +430,31 @@ function japaneseReply(source: string, raw: string, ctx: SegmentContext) {
   return raw.split(/[。！？.!?]/).every(s => !s.trim() || /(?:です|ます|ません|ください|ない|でした|ました|した|である)$/.test(s.trim()))
 }
 
+// Extra checks on plain running text must not turn examples, formulas or
+// intentional restatements into paid retries.
+function plainProse(source: string, kind: Segment['kind']) {
+  return (kind === 'para' || kind === 'abstract') &&
+    !/[⟦\d"“”‘’'«»「」『』《》]|[一-龯]|\b(?:same|equivalent|similar|identical|paraphras\w*|quot\w*|verbatim|again|repeat\w*|titles?|entitled|prompts?|examples?|utterances?|dialogue|literal|bilingual)\b|in other words|i\.e\./i.test(source)
+}
+
 // A preposition in a title or a variable inside an expression is weak
 // evidence. Require a complete, unchanged clause at a sentence boundary.
-function copiedClause(sentence: string, target: Set<string>) {
+function copiedClause(sentence: string, target: Set<string>, plain: boolean) {
   if (!/^[A-Z][A-Za-z' ,-]+[.!?]$/.test(sentence) ||
       !target.has(sentence.slice(0, -1).replace(/[ \t]+/g, ' ')) ||
       /^(?:Let|Given|Suppose|Assume|Define|Consider)\b|[ ,][b-z](?=[ ,.?!])/.test(sentence)) return false
   const words = sentence.match(/[A-Za-z]+(?:['-][A-Za-z]+)*/g) ?? []
+  // Longer statements can lack the usual articles and auxiliary verbs.
+  // The entire sentence still has to appear verbatim in the response.
+  if (plain && sentence.length >= 80 && words.length >= 10 && /^[A-Z][a-z]+[ ,]/.test(sentence) &&
+      words.slice(1).every(w => /^[a-z]+$/.test(w)) &&
+      /\b(?:by|during|across|throughout|using|between|within|among|before|after)\b/.test(sentence)) return true
   return words.length >= 3 && words.filter(w => /^[a-z]{2}/.test(w)).length >= 2 &&
     words.some(w => /^[a-z]{3}/.test(w) && !/^(?:for|the|and|with|are|but|from|without|over|under|into|all|how)$/.test(w)) &&
     /\b(?:is|are|was|were|has|have|had|does|did|do|can|could|would|will|should|we|our|they|this|these|their|the|all|no|in|for|of|to|with)\b/i.test(sentence)
 }
 
-function repeatsInput(source: string, raw: string, ctx: SegmentContext) {
+function repeatsInput(source: string, raw: string, ctx: SegmentContext, kind: Segment['kind']) {
   if (japaneseReply(source, raw, ctx)) return true
   // Avoid treating an algorithm name, bibliography entry or short quotation
   // as a copied sentence. Only whole chunks of ordinary prose qualify.
@@ -460,8 +480,9 @@ function repeatsInput(source: string, raw: string, ctx: SegmentContext) {
     const prose = normalized.replace(/"[^"]*"|“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》/g, '…')
     clauses = new Set(prose.split(/[。！？!?]|\.(?![\w./+-])/).map(s => s.trim()))
   }
+  const plain = !!clauses && plainProse(body, kind)
   return body.split(/(?<=[.!?])\s+/).some(s => {
-    if (clauses && copiedClause(s, clauses)) return true
+    if (clauses && copiedClause(s, clauses, plain)) return true
     // A copied sentence with just its final English stop localized is still
     // untranslated. Match the complete prose, never a quoted example or name.
     if (isProse(s) && /\b(?:is|was|were|are|can|will|has|have|we|our|they|this|the)\b/i.test(s)) {
@@ -494,7 +515,7 @@ function embeddedInstruction(source: string, reply: string, prompt: string) {
     const field = line.startsWith(termHeader) ||
       /^(?:片段类型|论文标题|论文摘要（供理解上下文，不要翻译）|当前章节（仅供理解）|前文末尾（仅供消解指代，禁止重复输出）)：/.test(line)
     if (!field && (example || line.length < 18 ||
-        !/^(?:2\. 只输出|3\. (?:每项|译文)|4\. 使用规范|5\. 不要翻译|6\. 不要输出|7\. 原文中的阿拉伯数字|你是专业的学术论文翻译引擎|本段出现在不同语境|这些标记会在排版时自动还原|保留实验数值、正负号|上次问题：)/.test(line))) continue
+        !/^(?:2\. 只输出|3\. (?:每项|译文)|4\. 使用规范|5\. 不要翻译|6\. 不要输出|7\. 原文中的阿拉伯数字|你是专业的学术论文翻译引擎|本段出现在不同语境|这些标记会在排版时自动还原|保留实验数值、正负号|本次请按原文顺序|上次问题：)/.test(line))) continue
     const literal = line.replace(/^[2-7]\. /, '')
     if (!reply.includes(literal) || source.includes(literal)) continue
     if (line.startsWith('论文标题') && /\btitle\b/i.test(source)) continue
@@ -622,6 +643,27 @@ function duplicateSentences(source: string[], accepted: Map<number, string>) {
     seen.set(key, earlier)
   }
   return [...retry]
+}
+
+// Most ordinary paragraphs arrive as one string. Require clear sentence
+// boundaries and never infer which copy to keep or delete.
+function duplicateProse(seg: Segment, raw: string) {
+  if (seg.payload.length < 160 || seg.tokens.length || !raw.endsWith('。') ||
+      !/^[\u4e00-\u9fff，。；、：\s]+$/.test(raw)) return false
+  const target = raw.replace(/\s/g, '').slice(0, -1).split('。')
+  if (target.length < 2 || target.length > 35 || new Set(target).size === target.length ||
+      !plainProse(seg.payload, seg.kind)) return false
+  const source = splitSentences(seg)
+  if (new Set(source).size !== source.length ||
+      !source.every(s => /^[A-Z][a-z ,\t-]+\.$/.test(s) && !/\b[b-z]\b/.test(s))) return false
+  // With just two source sentences, an extra adjacent copy has only one
+  // source pair to check. Longer mismatches cannot be aligned reliably.
+  if (source.length === 2 && target.length === 3) {
+    if (target[0] === target[1]) target.pop()
+    else if (target[1] === target[2]) target.shift()
+  }
+  if (source.length !== target.length) return false
+  return duplicateSentences(source, new Map(target.map((text, i) => [i, text]))).length > 0
 }
 
 // Some replies put an array in a single "translations" field. Never guess
@@ -782,7 +824,7 @@ function checkSentences(run: SentenceRun, plan: SentencePlan, instructions: stri
     if (!value) { report('的标识符包含了额外正文，请将标记紧贴原标识符'); continue }
     const problem = jsonExampleProblem(source, value, seg.tokens) ??
       bindingProblem(source, value, seg.tokens) ?? dataProblem(source, value, seg.tokens)
-    if (problem || repeatsInput(source, value, ctx)) {
+    if (problem || repeatsInput(source, value, ctx, seg.kind)) {
       report(problem || '重复了原句或上一段内容')
       continue
     }
@@ -866,9 +908,10 @@ function checkedTranslation(seg: Segment, raw: string, ctx: SegmentContext, term
   if (extraFormatting(seg.payload, raw)) {
     return '请去掉换行、额外说明与排版命令'
   }
-  if (repeatsInput(seg.payload, raw, ctx)) {
+  if (repeatsInput(seg.payload, raw, ctx, seg.kind)) {
     return '译文中包含未翻译的原句或上一段内容，请只翻译当前片段'
   }
+  if (!split && duplicateProse(seg, raw)) return '原文不同却返回了相同译文，请逐句核对并补全遗漏的内容'
   raw = withoutNameEcho(seg, raw) ?? raw
   const restored = restorePayload(raw, seg.tokens, seg.origLatex)
   if (!restored.ok) {

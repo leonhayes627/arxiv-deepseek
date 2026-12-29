@@ -218,6 +218,7 @@ export function toReadable(payload: string, tokens: ProtectedToken[], lang: 'en'
   function flushProse() {
     if (!out.length) return
     pieces.push(out.join('')
+      .replace(/(\d[–—])[ \t]+(?=\d)/g, '$1')
       .replace(/\\textasciicircum\{\}/g, '^')
       .replace(/\\textasciitilde\{\}/g, '~')
       .replace(/\\([%&#{}_])/g, '$1')
@@ -233,6 +234,8 @@ export function toReadable(payload: string, tokens: ProtectedToken[], lang: 'en'
       else if (t.kind === 'cite' || t.kind === 'ref') out.push(reference(t) ?? defaultReference(t) ?? '')
       else if (t.kind === 'align' || t.raw === '&') out.push(' ')
       else if (t.raw === '\\,') out.push('\u2009')
+      else if (/^\\textendash(?:\{\})?$/.test(t.raw)) out.push('–')
+      else if (/^\\textemdash(?:\{\})?$/.test(t.raw)) out.push('—')
       else if (/^\\graycircle\{[1-9]\}$/.test(t.raw)) out.push(String.fromCharCode(0x245f + Number(t.raw.at(-2))))
       else if (/^\\[%&#{}_ ]$/.test(t.raw)) out.push(t.raw.slice(1))
       else if (t.raw === '\\$') out.push('\\$')

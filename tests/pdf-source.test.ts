@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createPdfSource } from '../src/lib/pdf-source'
+import { textTables } from '../src/lib/pdf-text-table'
 import { copyCachedSource, downloadSource } from '../src/lib/arxiv'
 import { create } from 'tar'
 import { resolveBin } from '../src/lib/latex/compile'
@@ -26,6 +27,107 @@ async function workspace(t: TestContext) {
 
 type Row = [number, number, string, number?]
 
+test('正文列表中的横线转换为可排印破折号，不把图示连线猜成负号', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [60, 380, '\x09 Select an option from the menu to apply the current settings.'],
+    [60, 402, 'The adjacent boxes are linked by the symbol A\x09B in the diagram.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const tex = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(tex, /— Select an option/)
+  assert.match(tex, /A\\nolinkurl\{〔符号见原页〕\}B/)
+  assert.doesNotMatch(tex, /─/)
+})
+
+test('文字表需完整且对齐，不按说明文字的出现顺序猜测对应关系', () => {
+  const box = (text: string, cx: number, y: number, w = 52) =>
+    ({ x: cx - w / 2, right: cx + w / 2, y, bottom: y + 9, text })
+  const rows = [
+    box('Table II. Summary of field observations', 300, 20, 240),
+    box('Feature', 100, 36), box('Urban', 240, 36), box('Remote', 360, 36), box('Coastal', 500, 36),
+    box('Signal', 100, 60), box('Good', 240, 60), box('Weak', 360, 60), box('Medium', 500, 60),
+    box('Service', 100, 84), box('Mobile', 240, 84), box('Limited', 360, 78), box('access', 360, 90),
+    box('Several sites', 500, 84),
+  ]
+  const find = (lines: typeof rows) => textTables(lines, 600, 10, (a, b) => a + ' ' + b)
+  const recovered = find([...rows].reverse())
+  assert.equal(recovered.used.size, rows.length)
+  assert.deepEqual(recovered.rows.slice(1).map(row => row.text), [
+    'Feature | Urban | Remote | Coastal',
+    'Signal | Good | Weak | Medium',
+    'Service | Mobile | Limited access | Several sites',
+  ])
+  for (const lines of [
+    rows.slice(1), rows.slice(0, -1), rows.filter(r => r.text !== 'Weak'),
+    rows.map(r => r.text === 'Urban' ? box('Urban', 211, 36) : r),
+    rows.map(r => r.text === 'Mobile' ? { ...r, text: '24.03 ± 0.21' } : r),
+    rows.map(r => r.text === 'Limited' ? { ...r, text: 's = 0' } : r),
+    rows.map(r => r.text === 'Weak' ? box(r.text, 360, 65) : r),
+    rows.map(r => r.text === 'Coastal' ? box(r.text, 395, 36) : r),
+  ]) {
+    const result = find(lines)
+    assert.equal(result.rows.length, 0)
+    assert.equal(result.used.size, 0)
+  }
+})
+
+test('首页许可说明不占用题名，后文中的相似用词仍保留', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [100, 78, 'The association hereby grants permission to reproduce these illustrations.', 11],
+    [152, 139, 'Robust Design of a Small Telescope', 17],
+    [277, 226, 'Abstract', 12],
+    [92, 260, 'Our optical design results from careful comparisons of two existing systems.'],
+    [92, 278, 'We explain how visitors can request permission to use the instrument.'],
+  ]])
+  await createPdfSource(pdf, dir)
+  const tex = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  assert.match(tex, /\\subsection\*\{Robust Design of a Small Telescope\}/)
+  assert.doesNotMatch(tex, /association hereby/)
+  assert.match(tex, /visitors can request permission/)
+})
+
+test('带题注的文字表按完整行提取，换行释义和相邻栏都不会丢失', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const center = (x: number, y: number, text: string): Row => {
+    // Helvetica at 10pt. Place short labels within one tenth of an em
+    // of the desired center, independent of the order of PDF operators.
+    const width = [...text].reduce((w, c) => w + (
+      /[il. ]/.test(c) ? c === ' ' || c === '.' ? 2.78 : 2.22 :
+        /[rft]/.test(c) ? c === 'r' ? 3.33 : 2.78 :
+          /[vsxkcy]/.test(c) ? 5 : /[A-Z]/.test(c) ? (/[CDHNRU]/.test(c) ? 7.22 : 6.67) : 5.56
+    ), 0)
+    return [x - width / 2, y, text]
+  }
+  const pdf = fixture([[
+    [82, 90, 'Table 3. Outline of data processing'],
+    center(80, 108, 'Item'), center(210, 108, 'Description'),
+    center(80, 130, 'Input'), center(80, 154, 'Result'),
+    center(210, 124, 'Read the original records'),
+    center(210, 136, 'in the local file.'),
+    center(210, 148, 'Preserve the order'),
+    center(210, 160, 'of each batch.'),
+    [328, 121, 'This paragraph belongs only to the right column.'],
+    [328, 133, 'It must remain separate from the table on the left.'],
+    [54, 197, 'The following section contains a longer discussion.'],
+  ]])
+  const info = await createPdfSource(pdf, dir)
+  assert.equal(info.textPages, 1)
+  assert.deepEqual(await fs.readFile(path.join(dir, 'original.pdf')), pdf)
+  const tex = await fs.readFile(path.join(dir, 'main.tex'), 'utf8')
+  const rows = prepareSegments(new Map([['main.tex', tex]]), [], { id: '2601.00001' }, 'main.tex').get('main.tex')!
+  const table = rows.filter(row => row.origLatex?.includes('\\vert'))
+  assert.deepEqual(table.map(row => row.payload), [
+    'Item ⟦0⟧ Description',
+    'Input ⟦0⟧ Read the original records in the local file.',
+    'Result ⟦0⟧ Preserve the order of each batch.',
+  ])
+  assert.equal(tex.split('original records').length, 2)
+  assert.equal(tex.split('the right column').length, 2)
+  assert.equal(tex.split('following section').length, 2)
+})
+
 // Tiny local text-only fixture. Page drawing order is deliberately arbitrary.
 // The ToUnicode map also exercises a Greek letter, operators and a private code.
 function fixture(pages: Row[][]) {
@@ -38,7 +140,7 @@ function fixture(pages: Row[][]) {
       '/CIDInit /ProcSet findresource begin 12 dict begin begincmap',
       '/CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange',
       '1 beginbfrange <20> <7e> <0020> endbfrange',
-      '8 beginbfchar <01> <03b1> <02> <2208> <03> <2265> <04> <d835dc4e> <05> <f8ed> <06> <2082> <07> <0338> <08> <2217> endbfchar',
+      '9 beginbfchar <01> <03b1> <02> <2208> <03> <2265> <04> <d835dc4e> <05> <f8ed> <06> <2082> <07> <0338> <08> <2217> <09> <2500> endbfchar',
       'endcmap CMapName currentdict /CMap defineresource pop end end',
     ].join('\n')),
   ]

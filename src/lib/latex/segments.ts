@@ -1,8 +1,8 @@
 import { collectMacroSpecs, scanLatex, type RawSegment } from './scan'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
 import { inputExists, paperNames, sourceResolver } from './document'
-import { standaloneLabel, translateTableLabel } from './table-label'
-import { codeLabel, verifyPaperNames } from './identifiers'
+import { displayPayloads, standaloneLabel, translateTableLabel } from './table-label'
+import { codeLabel, modelSettingLabel, verifyPaperNames } from './identifiers'
 import { plainTaskAction, shortProse, symbolicHeading } from '../translation-selection'
 import { taskLabels } from '../translation-actions'
 import { localShortLabel } from '../translation-labels'
@@ -13,7 +13,7 @@ import type { PaperMeta, Segment } from '../types'
 export function literalLabel(kind: Segment['kind'], latex: string) {
   const text = latex.trim()
   if (kind === 'heading') return /^[A-Z][A-Za-z0-9.+-]*[a-z][A-Z][A-Za-z0-9.+-]*$/.test(text)
-  if (codeLabel(text)) return true
+  if (codeLabel(text) || (kind === 'cell' && modelSettingLabel(text))) return true
   if (kind !== 'cell' || !/[A-Za-z0-9_]\s*\(/.test(text)) return false
   return /^\\texttt\{[^{}\r\n]+\}(?:\s*[,;/]\s*\\texttt\{[^{}\r\n]+\})*$/.test(text)
 }
@@ -106,6 +106,19 @@ function uniqueOriginals(cached: Segment[]) {
   return byFile
 }
 
+// Legacy scans included the last hyphen penalty's numeric assignment
+// in the title. Preserve an exact saved span for draft and cache matching,
+// but never expose its typesetting instruction as text in the reader.
+function legacyTitle(raw: RawSegment, file: string, source: string, previous: Map<string, Segment>) {
+  if (raw.kind !== 'title') return raw
+  const prefix = /\\(?:ex)?hyphenpenalty(=[+-]?\d{1,6}[ \t]+)$/.exec(source.slice(Math.max(0, raw.start - 64), raw.start))?.[1]
+  if (!prefix) return raw
+  const start = raw.start - prefix.length, old = previous.get(file + ':' + start)
+  if (old?.kind !== 'title' || old.end !== raw.end || old.origLatex !== source.slice(start, raw.end) ||
+      old.payload !== prefix.trim() + ' ' + raw.payload || !old.zhPayload?.startsWith(prefix.trim() + ' ')) return raw
+  return { ...raw, start, payload: old.payload }
+}
+
 /** Rescan the live source. Byte ranges from an earlier scanner or paper revision are not reusable. */
 export function prepareSegments(sources: Map<string, string>, cached: Segment[], meta: PaperMeta, main: string) {
   const names = paperNames(sources.values())
@@ -157,6 +170,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     }
     let tasks: ReturnType<typeof taskLabels> | undefined
     const rows = scan.segments.map(raw => {
+      raw = legacyTitle(raw, file, source, previous)
       const origLatex = source.slice(raw.start, raw.end)
       const direct = previous.get(file + ':' + raw.start)
       const key = origLatex.trimEnd()
@@ -217,6 +231,15 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       }
       return row
     })
+    for (const row of rows) {
+      if (row.kind !== 'title' || !row.zhText || !row.enText || !row.payload.startsWith('=')) continue
+      const visible = displayPayloads(row, source)
+      if (visible.payload === row.payload || !visible.zhPayload) continue
+      const titleZh = toReadable(visible.zhPayload, row.tokens, 'zh')
+      if (!row.runningTitle && meta.titleZh === row.zhText) meta.titleZh = titleZh
+      row.enText = toReadable(visible.payload, row.tokens, 'en')
+      row.zhText = titleZh
+    }
     byFile.set(file, rows)
   }
   // A chapter file can be listed before the main document. Wait until

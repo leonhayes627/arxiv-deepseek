@@ -478,6 +478,21 @@ function balanceHeader(style: string): string {
   })
 }
 
+/** Local classes and packages are loaded before ctex. They may request
+ * pdfTeX primitives that neither XeTeX nor newer LuaTeX provides. Guard
+ * only literal standalone calls, without defining dummy primitives (which
+ * would change the result of engine detection in third-party packages). */
+export function guardEngineCommands(text: string) {
+  if (!/\\(?:pdf|DisableLigatures)/.test(text)) return text
+  const visible = visibleSource(text)
+  const instruction = /^([ \t]*)(\\(?:(pdf(?:output|minorversion|compresslevel|objcompresslevel|decimaldigits|gentounicode|suppresswarningpagegroup|inclusioncopyfonts))\b[ \t]*=?[ \t]*[+-]?\d{1,6}(?:[ \t]*\\relax)?|(pdfmap(?:line|file))[ \t]*\{[^\\{}#%\r\n]{0,512}\}|DisableLigatures(?:[ \t]*\[[^\[\]\\%#{}\r\n]{0,80}\])?[ \t]*\{[^\\{}#%\r\n]{0,180}\}))(?=[ \t]*(?:%[^\r\n]*)?\r?$)/gm
+  return text.replace(instruction, (raw, pad, call, assignment, map, index: number) => {
+    if (!visible.startsWith(raw, index)) return raw
+    const prefix = assignment || map ? '\\ifdefined\\' + (assignment || map) : '\\ifdefined\\XeTeXversion\\else'
+    return pad + prefix + call + (assignment ? '\\relax' : '') + '\\fi'
+  })
+}
+
 export function localizeStyle(tex: string): string {
   // Some conference classes bypass \abstractname. Only replace a complete,
   // explicitly styled label, leaving comments, code and technical prose alone.
@@ -498,6 +513,12 @@ export function localizeStyle(tex: string): string {
     const code = visibleSource(style)
     style = style.replace(/(?<!\\)\\(?:sub){0,2}section\*\s*\{\s*(?:Acknowledg(?:e)?ments|Keywords)\s*\}/g,
       (raw, i) => code.startsWith(raw, i) ? raw.replace(/Acknowledg(?:e)?ments/, '致谢').replace('Keywords', '关键词') : raw)
+  }
+  // Some title blocks use a named colour command instead of \abstractname.
+  if (style.includes('\\beginabstract')) {
+    const active = visibleSource(style)
+    style = style.replace(/\\newcommand\s*\{\\beginabstract\}\s*\{\\abstractfont\s*\{\\sffamily\s*\\bfseries\s*\\[A-Za-z@]+\{Abstract\}\\par\}\}/g,
+      (raw, at: number) => active.startsWith(raw, at) ? raw.replace('{Abstract}', '{摘要}') : raw)
   }
   // Some classes load bm before fontspec. The late replacement of
   // math alphabets then tries to redefine \mathdollar at begin-document.
@@ -589,7 +610,7 @@ export function localizeStyle(tex: string): string {
     style = style.replace('\\vbox{\\small\\bf\\@icmltitlerunning}', '\\vbox{\\hsize=\\textwidth\\small\\bf\\@icmltitlerunning}')
       .replace('\\ht\\titrun>6.25pt', '\\ht\\titrun>\\baselineskip')
   }
-  return balanceHeader(style)
+  return guardEngineCommands(balanceHeader(style))
 }
 
 // microtype's "activate" also enables font expansion, which XeTeX
@@ -843,6 +864,12 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
     if (at >= 0) tex = tex.slice(0, at) + '\\ifdefined\\XeTeXversion' + disableProtrusion + '\\fi' + tex.slice(at)
   }
 
+  // Do not comment out a class or package that shares the same line as
+  // a driver assignment. A newline here would change source locations.
+  const preamble = visibleSource(tex)
+  tex = tex.replace(/^([ \t]*)(\\(pdf(?:output|minorversion|compresslevel|objcompresslevel))\b[ \t]*=?[ \t]*[+-]?\d{1,6})(?=[ \t]*\\(?:documentclass|RequirePackage|usepackage|LoadClass|ProvidesClass)\b)/gm,
+    (raw, indent, call, name, at) => preamble.startsWith(raw, at)
+      ? indent + '\\ifdefined\\' + name + call + '\\relax\\fi' : raw)
   // 2) 注释掉 pdftex 专用原语赋值（\pdfminorversion=4 之类，xetex 里根本不存在）
   const primitives = visibleSource(tex)
   tex = tex.replace(/^[ \t]*\\(pdf[a-zA-Z]+)[ \t]*=[^\n]*/gm, (line, _, index: number) => {
@@ -851,7 +878,7 @@ export function sanitizePreamble(input: string, amsInMain = false): PreambleResu
     return `% [xelatex] ${line.trim()}`
   })
 
-  tex = fitCustomPageSizes(tex, notes)
+  tex = fitCustomPageSizes(guardEngineCommands(tex), notes)
   return { tex: fitIdentifierLists(tex), injected: false, notes }
 }
 

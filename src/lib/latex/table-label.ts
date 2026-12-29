@@ -1,3 +1,4 @@
+import type { Segment } from '../types'
 import { readBraceGroup, visibleSource } from './lex'
 
 /** Short table labels are often skipped by prose detection. Preserve any formatting wrappers. */
@@ -254,6 +255,11 @@ export function localizePanelLabels(tex: string) {
 const headers = new Map([
   ['leaderboard', '排行榜'], ['agent track', '智能体赛道'], ['sr per dimension', '各维度成功率'],
   ['composite', '组合任务'], ['success rate', '成功率'], ['episodes', '回合数'],
+  ['simulator', '仿真器'], ['robot', '机器人'], ['per task', '每项任务'], ['type', '类型'],
+  ['mean', '均值'], ['in-domain', '域内'], ['unseen benchmarks', '未见基准'], ['sft variant', 'SFT 变体'],
+  ['input', '输入'], ['task family', '任务类别'], ['representative tasks', '代表性任务'],
+  ['avg.\\ real time (s)', '平均耗时 (s)'], ['loop rate ($\\downarrow$)', '循环率 ($\\downarrow$)'],
+  ['motion commands per call', '每次调用的运动指令数'], ['share of calls (\\%)', '调用占比 (\\%)'],
   ['ended by the agent', '智能体终止'],
   ['rank', '排名'], ['model', '模型'], ['average', '平均'], ['task', '任务'], ['accuracy', '准确率'],
   ['dataset', '数据集'], ['parameters', '参数'], ['precision', '精确率'], ['recall', '召回率'],
@@ -271,6 +277,27 @@ const headers = new Map([
   ['cost per\\\\success (\\$)', '每次成功\\\\费用（\\$）'],
 ])
 
+/** Read old cached markup without changing its source range or draft identity. */
+export function displayPayloads(row: Segment, source?: string) {
+  const { payload, zhPayload } = row
+  if (!source || !row.origLatex) return { payload, zhPayload }
+  if (row.kind === 'title' && payload.startsWith('=')) {
+    const prefix = /^(=[+-]?\d{1,6} )/.exec(payload)?.[1]
+    if (prefix && /\\(?:ex)?hyphenpenalty$/.test(source.slice(Math.max(0, row.start - 20), row.start)) &&
+        source.slice(row.start, row.end) === row.origLatex && row.origLatex.startsWith(prefix)) {
+      return { payload: payload.slice(prefix.length), zhPayload: zhPayload?.startsWith(prefix) ? zhPayload.slice(prefix.length) : zhPayload }
+    }
+  }
+  // The optional trim specification of booktabs rules used to become
+  // part of a standalone cell and was displayed as a range of numbers.
+  if (row.kind === 'cell' && !zhPayload && row.origLatex.startsWith('(') &&
+      source.slice(Math.max(0, row.start - 9), row.start) === '\\cmidrule' && source.slice(row.start, row.end) === row.origLatex) {
+    const field = /^\([lr]{1,2}\)\{\d+-\d+\}(?:\s*\\cmidrule(?:\([lr]{1,2}\))?\{\d+-\d+\})*\s*\\(?:textbf|tbf)\{([a-zA-Z -]{1,36})\}\s*$/.exec(row.origLatex)
+    if (field) return { payload: field[1], zhPayload: headers.get(field[1].toLowerCase()) }
+  }
+  return { payload, zhPayload }
+}
+
 const benchmarkGroups = new Map([
   ['gen.', '泛化'], ['prec.', '精度'], ['long-hor.', '长时程'], ['memory', '记忆'], ['open', '开放'],
   ['long-horizon', '长时程'], ['generalization', '泛化'], ['precision', '精度'],
@@ -285,6 +312,14 @@ export function localizeTableHeaders(source: string, masked: string) {
     if (!/^\\begin\{(?:tabular\*?|tabularx|longtable)\}/.test(before.slice(before.lastIndexOf('\\begin{'))) ||
         before.lastIndexOf('\\end{') > before.lastIndexOf('\\begin{')) continue
     const start = header.index + '\\toprule'.length
+    // A custom boldface command can hide a whole field from the scanner.
+    // Restrict changes to complete header cells. Never touch a number,
+    // an unknown command, a label in data rows or a commented-out field.
+    for (const item of text.matchAll(/(?:^|&|\n|\\multicolumn\{\d+\}\{[lcr|]+\}\{)[ \t]*\\(?:tbf|textbf)\{([A-Za-z][A-Za-z /(),.$%\\-]{0,72})\}(?=\}?\s*(?:&|\\\\|$))/g)) {
+      const key = item[1], value = headers.get(key.toLowerCase())
+      const at = start + item.index + item[0].length - key.length - 1
+      if (value && source.slice(at, at + key.length) === key) changes.push({ at, end: at + key.length, value })
+    }
     const ranking = /\brank\s*&\s*model\b/i.test(text)
     const subsets = ranking && /Gen\.\s*&\s*Prec\.\s*&\s*Long-Hor\.\s*&\s*Memory\s*&\s*Open\b/i.test(text)
     const end = masked.indexOf('\\end{tabular', start)

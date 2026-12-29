@@ -100,7 +100,7 @@ function namedCitationOrder(source: string, target: string, tokens: ProtectedTok
     const before = en.slice(0, en.indexOf(mark)).trimEnd()
     const name = before.match(/(?<![\w./+-])(?:[A-Z][\w.+-]* ){0,3}[A-Z][\w.+-]*$/)?.[0]
     if (!name || name.length < 3 || name.length > 96 || /[.-]$/.test(name) ||
-        !/(?:[a-z][A-Z]|[A-Za-z][\w.+-]*\d|[A-Z][a-z]+ [A-Z][a-z]+)/.test(name)) continue
+        !/(?:^[A-Z]{3,24}$|[a-z][A-Z]|[A-Za-z][\w.+-]*\d|[A-Z][a-z]+ [A-Z][a-z]+)/.test(name)) continue
     if (/^(?:Fig|Tab|Table|Example|Section|Chapter|Appendix|Figure|Algorithm|Step|Equation)(?=$|[-.\s]*\d)/i.test(name) ||
         en.indexOf(name) !== en.lastIndexOf(name) || zh.indexOf(name) !== zh.lastIndexOf(name)) continue
     const prefix = zh.slice(0, zh.indexOf(mark)).trimEnd()
@@ -122,6 +122,77 @@ function namedCitationOrder(source: string, target: string, tokens: ProtectedTok
   return signature(a) === signature(b)
 }
 
+// In Chinese the hardware specification often precedes the elapsed time.
+// Accept just a single exchange of complete, distinct measurements. Keep
+// the decimal spelling, unit, spacing ID and optional approximation together.
+// All other markers and all sentence boundaries are barriers.
+function measuredPair(source: string, target: string, tokens: ProtectedToken[]) {
+  if (!tokens.some(t => t.raw === '\\,')) return false
+  function units(text: string) {
+    const spans = new Map<string, string>()
+    const pattern = /(?<![\w.+−/-])(\d+(?:\.\d+)?)(⟦(\d+)⟧)(ns|ms|s|[KMGT]i?B|[kMGT]Hz)(?![\w/])/g
+    const compact = text.replace(pattern, (whole, _value, mark, id, unit) => {
+      if (tokens[Number(id)]?.raw !== '\\,') return whole
+      spans.set(mark, unit + ':' + whole)
+      return mark
+    })
+    // Collapse an immediately attached approximation only if the *same*
+    // original marker stays on the same measurement in the other text.
+    const grouped = compact.replace(/(⟦(\d+)⟧)\s*(?=⟦(\d+)⟧)/g, (raw, mark, id, next) => {
+      const key = '⟦' + next + '⟧'
+      if (!spans.has(key) || tokens[Number(id)]?.kind !== 'math' ||
+          !/^\$\\(?:sim|approx)\$$/.test(tokens[Number(id)]?.raw)) return raw
+      spans.set(key, spans.get(key) + ':' + mark)
+      return ''
+    })
+    return { grouped, spans }
+  }
+  const a = units(source), b = units(target)
+  const pair = adjacentPair(a.grouped, b.grouped)
+  if (!pair || a.spans.size !== b.spans.size || a.spans.size < 2) return false
+  for (const [key, unit] of a.spans) if (unit !== b.spans.get(key)) return false
+  const [left, right] = pair
+  if (!a.spans.has(left) || !a.spans.has(right) ||
+      a.spans.get(left)!.split(':')[0] === a.spans.get(right)!.split(':')[0]) return false
+  // A leading relation could apply to the newly adjacent operand.
+  for (const { grouped } of [a,b]) for (const id of pair) {
+    if (/(?:⟧|[+<>=≤≥±−-])\s*$/.test(grouped.slice(0,grouped.indexOf(id)))) return false
+  }
+  const boundary = (text: string, id: string) => text.slice(0, text.indexOf(id))
+    .match(/[。！？；;!?]|\.(?!\d)|\b(?:if|unless|when|otherwise)\b|如果|除非|否则/gi)?.length ?? 0
+  const before = boundary(a.grouped, left)
+  return before === boundary(a.grouped, right) && before === boundary(b.grouped, right) &&
+    before === boundary(b.grouped, left)
+}
+
+// "72% of its run() calls" often becomes "run() 调用中有 72%".
+// Require one exact, complete call. No other rate, clause, condition or
+// formatting token may cross it, and the measured value cannot change.
+function rateOfCalls(source: string, target: string, tokens: ProtectedToken[]) {
+  if (!/\bof (?:(?:its|the|all) )?⟦\d+⟧/.test(source) || !target.includes('调用')) return false
+  const calls = new Map<string, string>()
+  const en = compactCode(source, tokens, (span, name) => {
+    if (!name.includes('(')) return span
+    const mark = span.match(/^⟦\d+⟧/)![0]
+    calls.set(mark, span)
+    return mark
+  }, true)
+  if (!calls.size) return false
+  const zh = compactCode(target, tokens, span => {
+    const mark = span.match(/^⟦\d+⟧/)![0]
+    return calls.get(mark) === span ? mark : span
+  }, true)
+  const pair = adjacentPair(en, zh)
+  if (!pair || !calls.has(pair[1]) || tokens[Number(pair[0].slice(1, -1))]?.raw !== '\\%') return false
+  const [unit, call] = pair
+  const value = /(?<![\w.+−/-])(\d+(?:\.\d+)?)$/.exec(en.slice(0, en.indexOf(unit)))?.[1]
+  if (!value || !/^ of (?:(?:its|the|all) )?$/.test(en.slice(en.indexOf(unit) + unit.length, en.indexOf(call))) ||
+      !/^ calls\b/.test(en.slice(en.indexOf(call) + call.length))) return false
+  const between = zh.slice(zh.indexOf(call) + call.length, zh.indexOf(unit))
+  const rate = /^\s*(?:的)?调用(?:中)?(?:在\s*[A-Z][A-Za-z0-9.-]{1,40}\s*上)?(?:中)?(?:有|为|占|的正确率为)?\s*(\d+(?:\.\d+)?)$/.exec(between)
+  return rate?.[1] === value
+}
+
 // Caption labels such as "error (%) of \textbf{ensembles}" naturally put
 // the parenthesized unit after the styled name in Chinese. Only a single
 // unit may cross complete, nonnumeric text styles. All other IDs stay fixed.
@@ -133,13 +204,32 @@ function captionUnitOrder(source: string, target: string, tokens: ProtectedToken
   if (units.length !== 1 || before.length !== after.length) return false
   const mark = units[0][0]
   const start = before.indexOf(units[0]), end = after.findIndex(m => m[0] === mark)
-  if (end < 0 || end === start || (start - end) % 2) return false
+  if (end < 0 || end === start) return false
   const enclosed = (text: string, m: RegExpMatchArray) =>
     /[(（]\s*$/.test(text.slice(0, m.index)) && /^\s*[)）]/.test(text.slice(m.index! + mark.length))
   if (!enclosed(source, units[0]) || !enclosed(target, after[end])) return false
   before.splice(start, 1)
   after.splice(end, 1)
   if (before.some((m, i) => m[0] !== after[i][0] || m[0] === mark)) return false
+  // An ablation label such as "(-Mask)" is a single term. A
+  // parenthesized unit may follow the list, but a subtraction, a signed
+  // measurement or a minus attached to a different label is not a label.
+  const crossed = before.slice(Math.min(start, end), Math.max(start, end))
+  if (crossed.length && crossed.every(m => tokens[Number(m[1])]?.raw === '$-$')) {
+    const labels = new Set<string>()
+    for (const m of crossed) {
+      const label = (text: string) => {
+        const at = text.indexOf(m[0])
+        if (!/[(（]\s*$/.test(text.slice(0, at))) return
+        return /^([A-Z][A-Za-z0-9-]{1,35})(?=[,，、)）])/.exec(text.slice(at + m[0].length))?.[1]
+      }
+      const name = label(source)
+      if (!name || labels.has(name) || name !== label(target)) return false
+      labels.add(name)
+    }
+    return true
+  }
+  if ((start - end) % 2) return false
   for (let i = Math.min(start, end); i < Math.max(start, end); i += 2) {
     if (!/^\\(?:textbf|emph|textit|textsf|textsc|textnormal)\{$/.test(tokens[Number(before[i][1])]?.raw) ||
         tokens[Number(before[i + 1][1])]?.raw !== '}') return false
@@ -231,7 +321,8 @@ export function sentenceReferenceOrder(source: string, target: string, tokens: P
  * unit. It cannot enter a span, cross an actual measurement, formula,
  * command or another reference, or move between JSON items. */
 export function referenceOrder(source: string, target: string, tokens: ProtectedToken[]) {
-  if (captionUnitOrder(source, target, tokens)) return true
+  if (captionUnitOrder(source, target, tokens) || measuredPair(source, target, tokens) ||
+      rateOfCalls(source, target, tokens)) return true
   if (!tokens.some(t => t.kind === 'cite' || t.kind === 'ref')) return false
   if (tableRowOrder(source, target, tokens) || namedReferenceOrder(source, target, tokens) ||
       namedCitationOrder(source, target, tokens)) return true

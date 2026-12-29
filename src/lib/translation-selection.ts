@@ -1,4 +1,4 @@
-import { codeLabel } from './latex/identifiers'
+import { codeLabel, modelSettingLabel } from './latex/identifiers'
 import { methodName } from './latex/restore'
 import { addressOnly } from './translation-contacts'
 import type { Segment } from './types'
@@ -21,7 +21,7 @@ export function plainTaskAction({ kind, payload, tokens, origLatex }: Candidate)
 // older paper can list newly eligible source-only sentences without sending
 // them for translation or altering a saved translation.
 function standardCandidate({ payload, kind, tokens, origLatex }: Candidate): boolean {
-  if (origLatex && codeLabel(origLatex, kind === 'cell')) return false
+  if (origLatex && (codeLabel(origLatex, kind === 'cell') || (kind === 'cell' && modelSettingLabel(origLatex)))) return false
   const text = payload.replace(/⟦\d+⟧/g, ' ').replace(/\s+/g, ' ').trim()
   if (!text) return false
   if ((kind === 'title' || kind === 'heading' || kind === 'keywords') && methodName(text) &&

@@ -86,12 +86,19 @@ export function codeLabel(text: string, allowCalls = false) {
   })
 }
 
+/** Table labels often pair a checkpoint ID and an optional variant with a
+ * literal reasoning level. The decimal point in a version is not prose. */
+export function modelSettingLabel(latex: string) {
+  return /^[A-Z][\w.+-]{0,42}\d[\w.+-]{0,28}(?:[ \t~]+[A-Z][A-Za-z0-9-]{1,20})?[ \t~]*\(\\texttt\{(?:minimal|none|low|medium|high|xhigh|max)\}\)$/.test(latex.trim())
+}
+
 // Earlier versions translated fragments inside an identifier, then put the
 // identifier back. A dangling verb outside it (e.g. 把foo_bar) is not part of
 // the source. Keep manual edits, annotations and the original snapshot.
 export function strayCodeText(row: Segment) {
-  if (row.kind !== 'cell' || !row.zhPayload || row.reviewed ||
-      !row.origLatex?.includes('\\_') || !codeLabel(row.origLatex)) return false
+  if (row.kind !== 'cell' || !row.zhPayload || row.reviewed || !row.origLatex) return false
+  if (modelSettingLabel(row.origLatex)) return row.status === 'done' && /\p{Script=Han}/u.test(row.zhPayload)
+  if (!row.origLatex.includes('\\_') || !codeLabel(row.origLatex)) return false
   const parts = row.zhPayload.split(row.payload)
   if (parts.length !== 2) return false
   return (!parts[1] && /^(?:把|使|将|从|对|在|往|向|由|至|给|让|用|为)$/.test(parts[0].trim())) ||

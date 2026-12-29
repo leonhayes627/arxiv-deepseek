@@ -1189,16 +1189,19 @@ export function scanLatex(src: string, titleField = false,
         if (opt !== null) k = argumentStart(src, opt)
         if (src[k] === '{') {
           const g = readBraceGroup(src, k)!
+          const prefix = /^(?:\s*\\(?:ex)?hyphenpenalty\s*=?\s*[+-]?\d{1,6}(?!\d)(?:\\relax\b)?)+\s*/.exec(visible.slice(g.cs, g.ce))
+          const titleStart = g.cs + (prefix?.[0].length ?? 0)
           title = visible
-            .slice(g.cs, g.ce)
+            .slice(titleStart, g.ce)
+            .replace(/\\par\s*$/, '')
             .replace(/\\[a-zA-Z]+\*?(\[[^\]]*\])?\{([^{}]*)\}/g, '$2')
             .replace(/[{}]/g, '')
             .trim()
           flushSpan(i)
-          const inner = scanLatex(src.slice(g.cs, g.ce), true, undefined, macros, depth + 1, exists)
+          const inner = scanLatex(src.slice(titleStart, g.ce), true, undefined, macros, depth + 1, exists)
           for (const seg of inner.segments) {
-            segments.push({ ...seg, runningTitle: name === 'icmltitlerunning' || undefined, start: g.cs + seg.start, end: g.cs + seg.end,
-              line: lineOf(lineStarts, g.cs + seg.start) })
+            segments.push({ ...seg, runningTitle: name === 'icmltitlerunning' || undefined, start: titleStart + seg.start, end: titleStart + seg.end,
+              line: lineOf(lineStarts, titleStart + seg.start) })
           }
           i = g.end
           continue

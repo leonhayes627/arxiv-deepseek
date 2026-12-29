@@ -58,3 +58,24 @@ export function canOmitNiceMatrix(sources: Iterable<string>) {
   }
   return found
 }
+
+// Only retry after Babel itself reports an unavailable secondary Latin
+// option. English must still be the default. Never discard a language
+// selected by an environment, a macro or a supplied supporting file.
+export function omitSecondaryLatin(source: string) {
+  if (!source.includes('babel') || !source.includes('latin')) return source
+  const visible = visibleSource(source)
+  return source.replace(/(?<!\\)\\(?:RequirePackage|usepackage)[ \t]*\[[ \t]*latin[ \t]*,[ \t]*english[ \t]*\][ \t]*\{babel\}/g,
+    (raw, index: number) => visible.startsWith(raw, index) ? raw.replace(/latin[ \t]*,[ \t]*/, '') : raw)
+}
+
+export function canOmitSecondaryLatin(sources: Iterable<string>) {
+  let found = false
+  for (const source of sources) {
+    const changed = omitSecondaryLatin(source)
+    if (changed !== source) found = true
+    const code = visibleSource(changed.replace(/\\begin\s*\{filecontents\*?\}/g, '\\begin{generatedfile}'))
+    if (/\\(?:selectlanguage|foreignlanguage|babelprovide|babeltags|babelhyphenation|setotherlanguage|setmainlanguage|PassOptionsToPackage\s*\{[^{}]*latin|[a-zA-Z@]*latin[a-zA-Z@]*)\b|\\(?:begin|end)\s*\{(?:otherlanguage\*?|latin)\}|[\[{,]\s*latin\s*[\]},]/i.test(code)) return false
+  }
+  return found
+}
