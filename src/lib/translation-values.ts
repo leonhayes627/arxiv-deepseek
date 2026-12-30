@@ -22,6 +22,9 @@ export const proseNumberDash = /(?<=[A-Za-z\u4e00-\u9fff]{2}[ \t]?)---?(?=[ \t~]
 // Never round, convert units or coerce measured values to floating point.
 function decimalText(text: string) {
   return lengthPowers(text).replace(proseNumberDash, ' ').replace(/[０-９＋－]/g, ch => ch.normalize('NFKC'))
+    // Compound modifiers such as "12-to-1-month" use two joining
+    // hyphens. Leave signed values, names and double hyphens alone.
+    .replace(/(?<![\w.+-])(\d+(?:\.\d+)?)-to-(?=\d+(?:\.\d+)?-(?:day|week|month|year|hour|minute|second|fold|bit|pixel)\b)/gi, '$1 to ')
     .replace(/(?<=[A-Za-z0-9米里⟧)])[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, power => '^' + power.normalize('NFKC'))
     .replace(/[−﹣]/g, '-').replace(/．(?=\d)/g, '.')
     .replace(/(?<![\d.])\d{1,3}(?:[,\u00a0\u2009\u202f]\d{3})+(?!\d|,\d)/g,
@@ -175,6 +178,9 @@ const eachTime = /每(微秒|毫秒|纳秒|秒钟?|分钟|小时)(?:[\u4e00-\u9f
 const throughputItem = new RegExp(boundary + '(' + atom + ')\\s*(?:个\\s*)?(tokens?|samples?|frames?|词元|令牌|样本|次|帧(?!/秒))(?![a-zA-Z])', 'gi')
 const dataRates: Record<string, string> = { 'kb/s': 'kbps', 'Mb/s': 'Mbps', 'Gb/s': 'Gbps', 'frame/s': 'fps' }
 const scorePoints = new RegExp(boundary + '(' + atom + ')[-\\s~]+points?\\b', 'gi')
+const dayLabel = '(⟦\\d+⟧|[+-]?\\d+(?!\\w|\\.\\d))'
+const eventDays = new RegExp('\\b[Dd]ays?[ ~]*' + dayLabel +
+  '(?:[ ~]+(?:through|to|and)[ ~]+(?:[Dd]ay[ ~]*)?' + dayLabel + ')?', 'g')
 const directional = '(?:增加|增长|增大|提高|提升|降低|减少|减小|上升|下降|下跌|缩短|延长|跌|降|升|增|减)'
 const listMember = new RegExp(boundary + '(' + atom + ')\\s*(?:,\\s*(?:and|or)?|and|or|to|和|与|、|，|以及|及|或|[至到]|变为|(' +
   directional + ')[至到]|[-–—~～])\\s*$')
@@ -263,6 +269,13 @@ function explicitUnits(text: string, kelvin: Set<string>, moves: ReturnType<type
       implyList(m.index, ':' + rate, m[1])
     }
   }
+  // "Day $+1$" is a label. In Chinese the same formula can be
+  // followed by 天 (第 $+1$ 天), or introduced by 事件日.
+  for (const [, first, last] of visible.matchAll(eventDays)) {
+    implied.push(first + ':day')
+    if (last) implied.push(last + ':day')
+  }
+  for (const m of visible.matchAll(/(?<![\w.+-])(\d+)-coordinate\b/g)) implied.push(m[1] + ':D')
   // A success rate may be reported in "points". This permits an explicit
   // 百分点 in translation without inferring percentages from geometric points.
   if (/\b(?:rate|accuracy|precision|recall)\b/i.test(visible)) {
@@ -734,6 +747,12 @@ export function valueProblem(source: string, target: string, tokens: ProtectedTo
     ...[...y.matchAll(/(\d+(?:\.\d+)?)\s*开尔文/g)].map(m => m[1]),
   ])
   const moves = sourceMovements(x)
+  if (/第\s*(?:⟦\d+⟧|[+-]?\d+)\s*(?:个?月|周|年)/.test(y)) {
+    const labels = new Set([...x.matchAll(eventDays)].flatMap(m => m.slice(1).filter(Boolean)))
+    for (const m of y.matchAll(/第\s*(⟦\d+⟧|[+-]?\d+)\s*(?:个?月|周|年)/g)) {
+      if (labels.has(m[1]) && !/\b(?:weeks?|months?|years?)\b/i.test(x)) return '事件日的时间单位被改写，请保留天数'
+    }
+  }
   const from = explicitUnits(x, kelvin), to = explicitUnits(y, kelvin, moves)
   if (!covers(from, to) || !covers(to, from)) return '单位或数量级与原文不一致，请保留数值及其单位'
   // The denominator has been checked. A prefix such as 每秒 before the

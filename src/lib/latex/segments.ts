@@ -1,6 +1,8 @@
-import { collectMacroSpecs, scanLatex, type RawSegment } from './scan'
+import { collectMacroSpecs, scanLatex, titleText, type RawSegment } from './scan'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
 import { inputExists, paperNames, sourceResolver } from './document'
+import { splitAtBoundaries } from './cache-match'
+import { afterTableRule } from './table-arguments'
 import { displayPayloads, standaloneLabel, translateTableLabel } from './table-label'
 import { codeLabel, modelSettingLabel, verifyPaperNames } from './identifiers'
 import { plainTaskAction, shortProse, symbolicHeading } from '../translation-selection'
@@ -12,10 +14,23 @@ import type { PaperMeta, Segment } from '../types'
  * A paragraph or a table cell containing an explanation still needs a translation. */
 export function literalLabel(kind: Segment['kind'], latex: string) {
   const text = latex.trim()
-  if (kind === 'heading') return /^[A-Z][A-Za-z0-9.+-]*[a-z][A-Z][A-Za-z0-9.+-]*$/.test(text)
+  if (kind === 'heading') return /^[A-Z][A-Za-z0-9.+-]*[a-z][A-Z][A-Za-z0-9.+-]*$/.test(text) ||
+    /^(?:BERT|GPT|CLIP|T5|LSTM|BART|RoBERTa|GPT-\d+(?:\.\d+)?)$/.test(text)
+  if (kind === 'cell' && /^(?:[A-Z]{1,6}\d{1,8}\\_)[A-Z]{1,5}\d{0,8}$/.test(text)) return true
+  if (kind === 'cell' && referenceNames(text)) return true
   if (codeLabel(text) || (kind === 'cell' && modelSettingLabel(text))) return true
   if (kind !== 'cell' || !/[A-Za-z0-9_]\s*\(/.test(text)) return false
   return /^\\texttt\{[^{}\r\n]+\}(?:\s*[,;/]\s*\\texttt\{[^{}\r\n]+\})*$/.test(text)
+}
+
+// Bibliographic cells can consist entirely of surnames. Require a citation
+// cue and check every component. "Risk \& Uncertainty" and "Smith et al.
+// estimate returns" still contain translatable language.
+function referenceNames(text: string) {
+  if (text.length > 384 || !(/\bet al\./.test(text) || /, [A-Z][a-z-]+ \\& [A-Z]/.test(text))) return false
+  return text.split(/\s*\/\s*/).every(group =>
+    group.replace(/ et al\.$/, '').split(/\s*(?:,|\\&)\s*/).every(name =>
+      /^(?:(?:De|Van|Von|de|van|von) )?[A-Z][a-zA-Z']+(?:-[A-Z][a-zA-Z']+)*$/.test(name)))
 }
 
 // A single ordinary-looking word can be a system's proper name. Require
@@ -27,44 +42,6 @@ function namedSystem(text: string, meta: PaperMeta, names: Map<string, string>) 
   if (!/^[A-Z][a-z]{2,48}$/.test(name) || !title?.startsWith(name + ':')) return false
   if (['method', 'model', 'modelname', 'methodname', 'ourmodel', 'ourmethod'].some(k => names.get(k) === name)) return true
   return new RegExp('\\b[Ww]e (?:introduce|present|propose|develop) ' + name + '\\b').test(meta.abstract ?? '')
-}
-
-/**
- * Older scans included run-in headings and page breaks in prose. Reuse the
- * prose on either side only if the source, tokens and boundaries still match.
- * The new scanner's ranges and restorePayload remain authoritative.
- */
-function splitAtBoundaries(old: Segment, source: string): Segment[] {
-  if (!old.origLatex || !old.zhPayload || (old.kind !== 'para' && old.kind !== 'abstract') ||
-      !/\\(?:subparagraph|paragraph|parabf|clearpage|cleardoublepage|newpage|par)\b/.test(old.origLatex) ||
-      old.origLatex !== source.slice(old.start, old.end)) return []
-  const parts: Segment[] = []
-  let start = old.start
-  let tokenStart = 0
-  let en = old.payload
-  let zh = old.zhPayload
-  const renumber = (value: string) => value.trim().replace(/⟦(\d+)⟧/g, (_, n) => '⟦' + (Number(n) - tokenStart) + '⟧')
-  const add = (end: number, tokenEnd: number, english: string, chinese: string) => {
-    if (!english.trim() || !chinese.trim()) return
-    parts.push({ ...old, start, end, origLatex: source.slice(start, end),
-      tokens: old.tokens.slice(tokenStart, tokenEnd), payload: renumber(english), zhPayload: renumber(chinese) })
-  }
-  for (const [i, token] of old.tokens.entries()) {
-    if (!/^\\(?:subparagraph|paragraph|parabf|clearpage|cleardoublepage|newpage|par)\b/.test(token.raw)) continue
-    const at = source.indexOf(token.raw, start)
-    const marker = '⟦' + i + '⟧'
-    const a = en.indexOf(marker)
-    const b = zh.indexOf(marker)
-    if (at < start || at + token.raw.length > old.end || a < 0 || b < 0) return []
-    add(at, i, en.slice(0, a), zh.slice(0, b))
-    en = en.slice(a + marker.length)
-    zh = zh.slice(b + marker.length)
-    tokenStart = i + 1
-    start = at + token.raw.length
-    while (start < old.end && /\s/.test(source[start])) start++
-  }
-  if (tokenStart) add(old.end, old.tokens.length, en, zh)
-  return parts
 }
 
 // Before prompt fields became one token, their braces and underscores
@@ -119,6 +96,21 @@ function legacyTitle(raw: RawSegment, file: string, source: string, previous: Ma
   return { ...raw, start, payload: old.payload }
 }
 
+// Remove balanced title notes from the library card only. The complete
+// row, token positions, acknowledgements and editor draft stay intact.
+export function translatedTitle(row: Segment) {
+  if (!row.zhPayload || !row.tokens.some(t => /^\\thanks\s*\{$/.test(t.raw))) return row.zhText
+  let depth = 0, start = 0, result = ''
+  for (const m of row.zhPayload.matchAll(/⟦(\d+)⟧/g)) {
+    const raw = row.tokens[Number(m[1])]?.raw ?? ''
+    if (!depth && /^\\thanks\s*\{$/.test(raw)) result += row.zhPayload.slice(start, m.index)
+    else if (!depth) continue
+    if (raw.endsWith('{') && raw !== '\\{') depth++
+    else if (raw === '}' && --depth === 0) start = m.index + m[0].length
+  }
+  return !depth && start ? toReadable(result + row.zhPayload.slice(start), row.tokens, 'zh').trim() || row.zhText : row.zhText
+}
+
 /** Rescan the live source. Byte ranges from an earlier scanner or paper revision are not reusable. */
 export function prepareSegments(sources: Map<string, string>, cached: Segment[], meta: PaperMeta, main: string) {
   const names = paperNames(sources.values())
@@ -148,7 +140,10 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
   const previous = new Map(cached.map(s => [s.file + ':' + s.start, s]))
   const movable = uniqueOriginals(cached)
   for (const s of cached) {
-    for (const part of splitAtBoundaries(s, sources.get(s.file) ?? '')) {
+    const source = sources.get(s.file) ?? ''
+    const field = afterTableRule(s, source)
+    if (field && field.start < field.end) previous.set(field.file + ':' + field.start, field)
+    for (const part of splitAtBoundaries(s, source)) {
       previous.set(part.file + ':' + part.start, part)
     }
   }
@@ -232,7 +227,12 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       return row
     })
     for (const row of rows) {
-      if (row.kind !== 'title' || !row.zhText || !row.enText || !row.payload.startsWith('=')) continue
+      if (row.kind !== 'title') continue
+      if (!row.runningTitle && row.origLatex?.includes('\\thanks')) {
+        if (file === main && scan.title && meta.title === titleText(row.origLatex, false)) meta.title = scan.title
+        if (row.zhText && meta.titleZh === row.zhText) meta.titleZh = translatedTitle(row)
+      }
+      if (!row.zhText || !row.enText || !row.payload.startsWith('=')) continue
       const visible = displayPayloads(row, source)
       if (visible.payload === row.payload || !visible.zhPayload) continue
       const titleZh = toReadable(visible.zhPayload, row.tokens, 'zh')

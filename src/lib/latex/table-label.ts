@@ -4,6 +4,18 @@ import { readBraceGroup, visibleSource } from './lex'
 /** Short table labels are often skipped by prose detection. Preserve any formatting wrappers. */
 const labels: Record<string, string> = {
   'sub-cause': '具体原因', 'failed episodes': '失败回合数',
+  'decision thresholds': '决策阈值', 'risks and harms': '风险与危害', 'multi-image scenarios': '多图场景',
+  'video + single-image': '视频 + 单图', 'video + multi-image': '视频 + 多图',
+  'instruction family': '指令类别', 'example instruction': '指令示例', 'explanation': '解释',
+  'num examples': '示例数', 'require termination': '需要终止', 'no termination required': '无需终止',
+  'plan rate': '规划率', 'execution rate': '执行率', 'param (m)': '参数量 (M)',
+  'param (train/total)': '参数量（训练/总计）', 'llm decoder': 'LLM 解码器',
+  'reference image': '参考图像', 'goal image': '目标图像', 'target image': '目标图像',
+  'robot-use agent': '机器人操作智能体', 'unseen benchmark': '未见基准', 'in-domain': '域内',
+  'out-of-domain': '域外', 'standard error': '标准误', 'confidence interval': '置信区间',
+  'control group': '对照组', 'treatment group': '处理组', 'sample size': '样本量',
+  'question id': '问题编号', 'question text': '问题内容', 'allowed values': '可选值',
+  'sharpe ratio': '夏普比率', 'average return': '平均收益', 'standard deviation': '标准差',
   'images read': '图像读取次数', 'metric programs': '度量程序数', technique: '技术',
   'frame differencing': '帧差法', 'color threshold': '颜色阈值', 'multi-camera cross-check': '多相机交叉核对',
   benchmark: '基准', episodes: '回合数', overall: '总体', file: '文件', 'supplied content': '提供的内容',
@@ -62,6 +74,11 @@ export function standaloneLabel(payload: string) {
 // Many short column headings are ambiguous in body text or benchmark lists.
 // Confine those translations to the actual heading region of a ruled table.
 const columnNames = new Map([
+  ['name', '名称'], ['module', '模块'], ['modules', '模块'], ['literature', '文献'],
+  ['time period', '时间段'], ['past context', '历史背景'], ['question', '问题'], ['questions', '问题数'],
+  ['articles', '文章'], ['language', '语言'], ['vocab', '词表'], ['emb. dim.', '嵌入维度'],
+  ['release', '发布'], ['date', '日期'], ['window', '窗口'], ['diff', '差值'], ['diff.', '差值'],
+  ['mean', '均值'], ['std. dev.', '标准差'], ['error', '误差'], ['variance', '方差'],
   ['condition', '条件'], ['conditions', '条件'], ['entry', '条目'], ['type', '类型'], ['score', '得分'],
   ['scores', '得分'], ['best policy', '最佳策略'], ['policy', '策略'], ['successes', '成功次数'],
   ['failures', '失败次数'], ['task subset', '任务子集'], ['pairs', '配对数'], ['image demo', '图像示范'],
@@ -90,6 +107,73 @@ const perturbationLabels = new Map([
   ['environment', '环境'], ['observation', '观测'], ['execution', '执行'],
   ['robot', '机器人'], ['language', '语言'],
 ])
+
+// Single-word labels can also be names. Require nearby numerical
+// observations for statistics and an exact separator for paired topics.
+const statistics = new Map([
+  ['mean', '均值'], ['median', '中位数'], ['variance', '方差'], ['min.', '最小值'], ['max.', '最大值'],
+  ['observations', '观测数'], ['obs.', '观测数'], ['observations (mn)', '观测数（百万）'],
+  ['constant', '常数项'], ['intercept', '截距'], ['pooled', '合并'], ['adj r-squared', '调整后决定系数'],
+  ['top quintile', '最高五分位组'], ['bottom quintile', '最低五分位组'],
+])
+const topics = new Map([
+  ['accuracy', '准确率'], ['precision', '精确率'], ['recall', '召回率'], ['speed', '速度'],
+  ['training', '训练'], ['evaluation', '评估'], ['testing', '测试'], ['validation', '验证'],
+  ['length', '长度'], ['dedup', '去重'], ['scope', '范围'], ['object', '对象'],
+  ['revenue', '营收'], ['sales', '销售'], ['growth', '增长'], ['investment', '投资'],
+  ['margins', '利润率'], ['profitability', '盈利能力'], ['financing', '融资'], ['capital structure', '资本结构'],
+  ['risk', '风险'], ['uncertainty', '不确定性'], ['expectations', '预期'], ['surprise', '意外'],
+  ['management tone', '管理层语气'], ['credibility', '可信度'], ['industry', '行业'], ['competitive position', '竞争地位'],
+  ['attention', '注意力'], ['processing difficulty', '处理难度'], ['timing', '时机'], ['persistence', '持续性'],
+  ['technology', '技术'], ['innovation', '创新'], ['global crisis', '全球危机'], ['macro shocks', '宏观冲击'],
+  ['human capital', '人力资本'], ['labor', '劳动力'], ['labour', '劳动力'], ['second-order effects', '二阶效应'],
+  ['safety', '安全性'], ['robustness', '鲁棒性'], ['efficiency', '效率'], ['cost', '成本'],
+])
+
+// Protocol tables often contain only a unit, ranges and a count. Keep
+// the original digits, order, separators and TeX en dashes in the value.
+function protocolTerm(payload: string, tail: string) {
+  const seed = /^Seeds? (\d+(?:--\d+)?(?:, \d+(?:--\d+)?)*)(?:; layouts? (\d+(?:--\d+)?))?$/.exec(payload)
+  if (seed) return '种子 ' + seed[1] + (seed[2] ? '；布局 ' + seed[2] : '')
+  const ratio = /^(\d+ *\/ *\d+) \((\d+) instances?\)$/.exec(payload)
+  if (ratio) return ratio[1] + '（' + ratio[2] + ' 个实例）'
+  const count = /^(Hidden layouts; )?(\d+)\/task(?:\/(seed|setting))?$/.exec(payload)
+  if (count) return (count[1] ? '隐藏布局；' : '') + count[2] + '/任务' +
+    (count[3] === 'seed' ? '/种子' : count[3] === 'setting' ? '/设置' : '')
+  const score = /^Score; (micro|macro) (SR|F1)$/.exec(payload)
+  if (score) return '得分；' + (score[1] === 'macro' ? '宏' : '微') + '平均 ' + score[2]
+  if (/^(?:Development|Test|Official test)$/.test(payload) &&
+      /^\s*&\s*(?:Seeds? \d|Hidden layouts;)/.test(tail.slice(payload.length))) {
+    return payload === 'Development' ? '开发集' : payload === 'Test' ? '测试集' : '正式测试'
+  }
+  const layers = /^(?:(Transformer) \((\d+) layers?\)|(\d+) layers?)$/.exec(payload)
+  if (layers) return layers[1] ? layers[1] + '（' + layers[2] + ' 层）' : layers[3] + ' 层'
+}
+
+function tableTerms(payload: string, source: string, at: number) {
+  if (payload.length > 88) return
+  const pair = /^([A-Za-z -]+) ⟦0⟧ ([A-Za-z -]+)$/.exec(payload)
+  if (pair && source.startsWith(pair[1] + ' \\& ' + pair[2], at)) {
+    const left = topics.get(pair[1].toLowerCase()), right = topics.get(pair[2].toLowerCase())
+    if (left && right) return left + '⟦0⟧' + right
+  }
+  const quantity = /^([1-9]\d*) (trials?|seeds?|min)$/.exec(payload)
+  if (quantity) return quantity[1] + (quantity[2] === 'min' ? ' 分钟' : quantity[2].startsWith('trial') ? ' 次试验' : ' 个种子')
+  const tail = source.slice(at, at + 220)
+  if (tail.startsWith(payload)) {
+    const protocol = protocolTerm(payload, tail)
+    if (protocol) return protocol
+  }
+  if (payload === 'Adj.⟦0⟧⟦1⟧' && /^Adj\.\\ \$R\^2\$\s*&/.test(tail)) return '调整后⟦0⟧⟦1⟧'
+  if (payload === 'Agreement rate (⟦0⟧)' && tail.startsWith('Agreement rate (\\%)')) return '一致率 (⟦0⟧)'
+  if (/^Text Q\d+$/.test(payload) && /^\s*&/.test(tail.slice(payload.length)) &&
+      /\bText Q\d+\s*&\s*Text Q\d+\s*&\s*Diff\b/.test(source.slice(Math.max(0, at - 48), at + 62))) return '文本' + payload.slice(4)
+  if (payload === 'Diff' && /\bText Q\d+\s*&\s*Text Q\d+\s*&\s*$/.test(source.slice(Math.max(0, at - 50), at))) return '差值'
+  if (payload === 'Period' && /^Period\s*&[^\\\n]*(?:\\multicolumn\{\d+\}\{[clr]\}\{)?\d{4}[-/]/.test(tail)) return '时期'
+  if (payload === 'Avg. Ret.' && /\bSharpe Ratio\s*&\s*$/i.test(source.slice(Math.max(0, at - 58), at))) return '平均收益'
+  const stat = statistics.get(payload.toLowerCase())
+  if (stat && /^\s*&\s*[+\-]?\d[\d,.]*\s*&\s*[+\-]?\d/.test(tail.slice(payload.length))) return stat
+}
 
 function contextualLabel(word: string, source: string, at: number) {
   if (word.length > 72) return
@@ -194,11 +278,23 @@ export function translateTableLabel(payload: string, source?: string, at = 0): s
   if (source && /^time ⟦\d+⟧\d+(?:\.\d+)?$/.test(payload) && /^\s*time\s*\$\\times\$/.test(source.slice(at, at + 50))) {
     return '时间' + payload.slice(4)
   }
+  const term = source && tableTerms(payload, source, at)
+  if (term) return term
   const m = /^((?:⟦\d+⟧\s*)*)([^⟦⟧]+?)((?:\s*⟦\d+⟧)*)$/.exec(payload)
   if (!m) return
   const word = m[2].trim().toLowerCase()
   if (word === 'class' && source && /^class\s*&\s*sub-cause\s*&/i.test(source.slice(at, at + 160).trimStart())) {
     return m[1] + '类别' + m[3]
+  }
+  if (source) {
+    if (word === 'rank' && /^rank\s*&\s*(?:module|model|method|team|name|question)\b/i.test(source.slice(at, at + 90))) return '排名'
+    if (word === 'long' || word === 'short' || word === 'ret' || word === 'std' || word === 'avg. ret.') {
+      const nearby = source.slice(Math.max(0, at - 1600), at + 160)
+      if (/\bLong\s*&\s*Short\s*&\s*L-S\b/i.test(nearby.slice(Math.max(0, nearby.lastIndexOf('\\begin{tabular'), nearby.lastIndexOf('\\end{tabular'))))) {
+        const value = { long: '多头', short: '空头', ret: '收益', std: '标准差', 'avg. ret.': '平均收益' }[word]
+        return m[1] + value + m[3]
+      }
+    }
   }
   if (word === 'train' && source && objectRow(source, at)) return
   const label = labels[word] ?? standaloneLabel(word) ?? (source && (contextualLabel(word, source, at) ?? codedColumn(word, source, at)))

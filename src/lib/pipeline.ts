@@ -20,9 +20,10 @@ import {
 import { usesAmsMath } from './latex/layout-source'
 import { injectChinese, localizeStyle, sanitizePreamble, withChineseHighlight } from './latex/preamble'
 import { repairTranslations } from './latex/repair'
-import { prepareSegments } from './latex/segments'
+import { prepareSegments, translatedTitle } from './latex/segments'
 import { codeLabel, modelSettingLabel, strayCodeText } from './latex/identifiers'
 import { sameSource, matchLocalScan, repairCachedCalls } from './latex/cache-match'
+import { afterTableRule } from './latex/table-arguments'
 import { fillLayoutSample, markLayoutSample } from './latex/sample'
 import { documentOrder } from './latex/document'
 import { joinSplitMain } from './latex/split-main'
@@ -760,7 +761,10 @@ export async function retryPlan(id: string, updatedAt: unknown): Promise<RetryPl
   const scanned = documentOrder(main.rel, sources, [...byFile.values()].flat())
   const delta = matchLocalScan(rows, scanned, sources, false, legacyInput(state, main.rel))
   if (!delta) throw new Error('源码或已有译文发生变化，无法直接补译。请核对原稿后免费重新编译。')
-  const old = new Map(rows.map(r => [r.file + ':' + r.start, r]))
+  const old = new Map(rows.map(r => {
+    const prior = afterTableRule(r, sources.get(r.file) ?? '') ?? r
+    return [prior.file + ':' + prior.start, prior]
+  }))
   let preserved = repairCachedCalls(rows, scanned), localized = 0, remaining = 0
   for (const row of scanned) {
     const prior = old.get(row.file + ':' + row.start)
@@ -828,9 +832,16 @@ function applyReview(id: string, review: ReviewPlan, cached: Segment[], scanned:
     throw new Error('源码或译文缓存已变化。请先免费重新编译，再校对新版本。')
   }
   const current = new Map(scanned.map(row => [row.file + ':' + row.start, row]))
-  for (const change of review.changes) {
+  for (const edit of review.changes) {
+    const field = afterTableRule(edit, sources.get(edit.file) ?? '')
+    let change = field ?? edit
     const row = current.get(change.file + ':' + change.start)
     if (!row || !sameSource(change, row, true)) throw new Error('找不到与校对内容匹配的段落，已停止写入。')
+    if (field) {
+      // The old correction also carried the rule tokens. Validate again
+      // against the visible cell so its replacement cannot duplicate them.
+      change = correctedRows([row], [{ id: row.id, text: field.zhPayload }])[0]
+    }
     delete row.localLabel
     Object.assign(row, { zhPayload: change.zhPayload, zhText: change.zhText, zhLatex: change.zhLatex,
       status: 'done', reviewed: true, error: undefined })
@@ -1088,7 +1099,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       state.notes?.push(`本次使用了 ${review.changes.length} 处本地校对，未调用翻译接口。`)
     }
     const title = all.find(row => row.kind === 'title' && !row.runningTitle && row.reviewed)
-    if (title?.zhText) state.meta.titleZh = title.zhText
+    if (title?.zhText) state.meta.titleZh = translatedTitle(title)
     const summary = all.filter(row => row.kind === 'abstract')
     if (summary.some(r => r.reviewed)) {
       state.meta.abstractZh = summary.every(r => r.zhPayload && r.zhText)
@@ -1201,7 +1212,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         })
         signal.throwIfAborted()
         const titleSeg = all.find(s => s.kind === 'title' && !s.runningTitle && s.status === 'done' && s.zhPayload)
-        if (titleSeg?.zhText) state.meta.titleZh = titleSeg.zhText
+        if (titleSeg?.zhText) state.meta.titleZh = translatedTitle(titleSeg)
         if (resume?.fill === undefined && !state.meta.titleZh && state.meta.title &&
             !all.some(s => s.kind === 'title' && !s.runningTitle)) {
           const title: Segment = {
@@ -1418,7 +1429,12 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       await update({ stage: 'checking' })
       const layout = layoutDiagnostics(result.log)
       state.notes?.push(...layout.notes)
-      state.layout = await auditPdf(result.pdfPath, result.log)
+      const notePages = !state.preview && !state.preservePages ? [] as number[] : undefined
+      state.layout = await auditPdf(result.pdfPath, result.log, notePages)
+      if (notePages?.length) {
+        const pages = notePages.slice(0, 8).join('、') + (notePages.length > 8 ? ' 等' : '')
+        state.warnings.push('第 ' + pages + ' 页疑似有保留英文的图表说明或声明。请对照 PDF 核查，未自动调用翻译接口。')
+      }
       state.warnings.push(...referenceWarnings(result.log))
       const snapshot = state.previousAvailable ? await readSnapshot(state).catch(() => null) : null
       const previous = snapshot?.previous
@@ -1431,7 +1447,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       if (changedSource) {
         const delta = matchLocalScan(snapshot.rows, all, sources, true, legacyInput(snapshot.previous, main.rel))
         if (!delta) state.warnings.push('部分原文段落的内容、顺序或位置已变化，已保留旧译本。请核对正文是否完整。')
-        else if (delta.added) state.warnings.push('新识别出 ' + delta.added + ' 段标题或表格文字，已保留旧译本。可在逐段对照中核对。')
+        else if (delta.added) state.warnings.push('新识别出 ' + delta.added + ' 段标题、说明或表格文字，已保留旧译本。可在逐段对照中核对。')
       }
       const keepPrevious = !!state.previousAvailable && (!!state.resetBackup || !previous || state.layout.status !== 'pass' ||
         !!changedSource || !!changedReview || artifacts.length > 0 || fixedCalls > 0 || rolled > 0 || fallbackCount > (previous.fallbackCount ?? 0))

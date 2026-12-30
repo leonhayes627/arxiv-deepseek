@@ -218,7 +218,7 @@ export function textOverlap(pageXml: string) {
  * Read bounded batches. Never parse entities, open links or keep the text. */
 async function inspectText(pdf: string, pages: number, frames: PageFrame[], log: string,
   legacyFigures?: ReadonlySet<number>, footnotes?: FootnoteCheck[], checks?: PageObstructions[],
-  captions?: (CaptionCheck | undefined)[]) {
+  captions?: (CaptionCheck | undefined)[], notePages?: number[]) {
   const binary = resolveBin('pdftotext')
   const issues: LayoutIssue[] = []
   const numberPages: number[] = []
@@ -245,6 +245,7 @@ async function inspectText(pdf: string, pages: number, frames: PageFrame[], log:
         footnotes?.[count - 1]?.text(m[1])
         checks?.[count - 1]?.text(m[1])
         captions?.[count - 1]?.text(m[1])
+        if (notePages && !embedded && hasEnglishNote(m[1])) notePages.push(count)
         if (isolatedPageNumber(m[1], count, frames, log)) numberPages.push(count)
         if (labelOverlap(m[1], frames[count - 1], embedded || !!legacyFigures?.has(count))) labelOverlapPages.push(count)
         if (targets.length && !question) {
@@ -361,9 +362,27 @@ async function withMediaSizes(pdf: string, log: string) {
   })
 }
 
+// Inspect visible blocks independently of the source segment count.
+// Keep only page numbers. Quoted examples, diagram labels and references
+// should not turn a successful build into a layout failure or a paid retry.
+export function hasEnglishNote(pageXml: string) {
+  for (const [, block] of pageXml.matchAll(/<block\b[^>]*>([\s\S]*?)<\/block>/g)) {
+    const head = block.slice(0, 16000)
+    if (!/\b(?:Notes?|Remarks?|Figure|Table|We)\b/.test(head)) continue
+    const words = [...head.matchAll(/<word\b[^>]*>([^<]*)<\/word>/g)].map(w => w[1])
+    const text = words.join(' ').replace(/([a-z])-\s+([a-z])/g, '$1$2')
+    if (!/^(?:(?:Notes?|Remarks?)\s*[.:]|(?:Figure|Table)\s+[A-Z]?\d+[.:]|We (?:thank|acknowledge|used)\b)/.test(text)) continue
+    const lead = text.slice(0, 480)
+    if (/[\u4e00-\u9fff]|https?:\/\/|www\.|\\[a-zA-Z]/.test(lead)) continue
+    if ((lead.match(/\b[a-z]{2,}\b/g) ?? []).length >= 11 &&
+        (lead.match(/\b(?:is|are|for|with|the|to|we|and|from|that|this|by|as|in|on|of|our)\b/gi) ?? []).length >= 4) return true
+  }
+  return false
+}
+
 /** Local-only verification. A missing renderer or a truncated PDF is a
  * partial result, never a pass. Successful translations remain accessible. */
-export async function auditPdf(pdf: string, log: string): Promise<LayoutReport> {
+export async function auditPdf(pdf: string, log: string, notePages?: number[]): Promise<LayoutReport> {
   const { frames, boxes, issues, pages, malformed } = inspectLog(await withMediaSizes(pdf, log))
   const marginNumbers = new Set<number>()
   const footnotes = frames.slice(0, pageLimit).map(frame => new FootnoteCheck(frame))
@@ -380,7 +399,7 @@ export async function auditPdf(pdf: string, log: string): Promise<LayoutReport> 
   })
   const [renderError, text] = await Promise.all([
     render(pdf, stream).catch(() => '逐页渲染失败。'),
-    inspectText(pdf, pages, frames, log, undefined, footnotes, checks, captions),
+    inspectText(pdf, pages, frames, log, undefined, footnotes, checks, captions, notePages),
   ])
   issues.push(...text.issues)
   for (const [i, check] of footnotes.entries()) {

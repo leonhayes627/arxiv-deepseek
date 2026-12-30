@@ -5,12 +5,12 @@ import { getDeepSeekKey, getSettings } from './settings'
 import { preserveIdentifiers, restorePayload, toReadable } from './latex/restore'
 import { compactCode, withoutNameEcho } from './latex/identifiers'
 import { compactContacts, contactsMatch, hasAddress, signatureStart } from './translation-contacts'
-import { needsTranslation, shortProse } from './translation-selection'
+import { headingAnchors, needsTranslation, shortProse } from './translation-selection'
 import { dataOrMarker, dataProblem } from './translation-values'
 import { bindingProblem } from './translation-bindings'
 import { exampleBody, jsonExampleProblem } from './translation-json'
 import { restoreCounts } from './translation-literals'
-import { translationEnvelopeProblem } from './translation-review'
+import { excessProse, repeatedChoice, translationEnvelopeProblem } from './translation-review'
 import { combineSentences, recoverEnvelope, recoverLiterals, referenceOrder, repeatedPair,
   sentenceReferenceOrder, trimCodeEcho } from './translation-markers'
 import type { ProtectedToken, Segment, TranslationSettings } from './types'
@@ -59,7 +59,7 @@ const termHeader = '本段术语（按对应译名处理，保留完整型号和
 
 function buildUserPrompt(seg: Segment, ctx: SegmentContext, terms: string, sentences?: string[], reason?: string): string {
   const parts: string[] = []
-  if (ctx.title && !hasAddress(ctx.title)) parts.push(`论文标题：${ctx.title}`)
+  if (ctx.title && ctx.title.length <= 400 && !hasAddress(ctx.title)) parts.push(`论文标题：${ctx.title}`)
   if (ctx.abstract && !hasAddress(ctx.abstract)) parts.push(`论文摘要（供理解上下文，不要翻译）：${ctx.abstract.slice(0, 600)}`)
   if (terms) parts.push(termHeader + terms)
   if (ctx.section && !hasAddress(ctx.section)) parts.push('当前章节（仅供理解）：' + ctx.section)
@@ -90,6 +90,7 @@ function buildUserPrompt(seg: Segment, ctx: SegmentContext, terms: string, sente
   }
   parts.push(`片段类型：${kindLabel[seg.kind] ?? '正文段落'}`)
   if (reason) parts.push(`上次问题：${reason}。请重新翻译。数值和型号标记也只写编号，不重复写出其内容，切勿遗漏、合并或改写。`)
+  if (reason && /远长于|其他段落/.test(reason)) parts.push('不要输出任何背景信息、致谢或论文题名，仅返回待译内容对应的简短译文。')
   if (reason && /标记|分句|部分句子/.test(reason)) {
     const order = (sentences ?? [seg.payload]).map(s => markers(s).join(' '))
     if (order.some(s => s.includes(' ')) && order.join('').length <= 800) {
@@ -814,7 +815,7 @@ function checkSentences(run: SentenceRun, plan: SentencePlan, instructions: stri
       report('标记或数值不匹配')
       continue
     }
-    const invalid = malformedText(source, decoded)
+    const invalid = malformedText(source, decoded) ?? excessProse(source, decoded)
     if (invalid) { report(invalid); continue }
     if (echoesPrompt(source, decoded, terms, instructions)) {
       report('重复了提示或术语表')
@@ -897,7 +898,7 @@ async function resumePartial(store: SentenceProgress, run: SentenceRun) {
 // substitute for the original full-paragraph checks.
 function checkedTranslation(seg: Segment, raw: string, ctx: SegmentContext, terms: string,
   instructions: string, split?: { plan: SentencePlan; approved: string[] }): TranslateOneResult | string {
-  const invalid = malformedText(seg.payload, raw)
+  const invalid = malformedText(seg.payload, raw) ?? excessProse(seg.payload, raw)
   if (invalid) return invalid
   const pinned = pinTranslatedName(seg.payload, raw, seg)
   if (!pinned) return '标识符包含了额外正文，请将标记紧贴原标识符'
@@ -912,6 +913,9 @@ function checkedTranslation(seg: Segment, raw: string, ctx: SegmentContext, term
     return '译文中包含未翻译的原句或上一段内容，请只翻译当前片段'
   }
   if (!split && duplicateProse(seg, raw)) return '原文不同却返回了相同译文，请逐句核对并补全遗漏的内容'
+  // Restoring a dropped end-of-heading label cannot change visible
+  // words. Never infer partial marker sets, references or math.
+  if (!split && !/[⟦⟧\[\]［］【】<>]/.test(raw)) raw += headingAnchors(seg) ?? ''
   raw = withoutNameEcho(seg, raw) ?? raw
   const restored = restorePayload(raw, seg.tokens, seg.origLatex)
   if (!restored.ok) {
@@ -938,7 +942,7 @@ function checkedTranslation(seg: Segment, raw: string, ctx: SegmentContext, term
       return '占位标记顺序发生变化'
     }
   }
-  const problem = translationEnvelopeProblem(seg, raw) ?? jsonExampleProblem(seg.payload, raw, seg.tokens) ??
+  const problem = translationEnvelopeProblem(seg, raw) ?? repeatedChoice(seg, raw) ?? jsonExampleProblem(seg.payload, raw, seg.tokens) ??
     bindingProblem(seg.payload, raw, seg.tokens) ?? dataProblem(seg.payload, raw, seg.tokens)
   if (problem) {
     return problem
@@ -1018,7 +1022,8 @@ export async function translateOne(
       // semantic checks. If it fails, no fragment can be trusted in isolation.
       accepted.clear()
     } else {
-      const value = decodeResponse(response, prompt.payload, protection)
+      const value = decodeResponse(response, prompt.payload, protection,
+        prompt.kind === 'caption' ? prompt : undefined)
       if (!value) {
         lastReason = !response ? '返回内容为空或被截断'
           : responseContainer.test(response) ? '返回格式有误，请仅输出一段完整译文'

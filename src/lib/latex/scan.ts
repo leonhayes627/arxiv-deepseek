@@ -645,6 +645,27 @@ function contributorLines(visible: string) {
   return ranges
 }
 
+// Keep credits in the typeset title and its editable translation. Limit
+// removal to complete, balanced notes in the library's one-line metadata.
+export function titleText(source: string, stripNotes = true) {
+  let value = source
+  if (stripNotes && source.includes('\\thanks')) {
+    const note = /\\(?:\\|thanks\b)/g
+    let from = 0, result = ''
+    for (let m; (m = note.exec(source));) {
+      if (m[0] === '\\\\') continue
+      const group = readBraceGroup(source, argumentStart(source, note.lastIndex))
+      if (!group || source[group.ce] !== '}') continue
+      result += source.slice(from, m.index)
+      from = note.lastIndex = group.end
+    }
+    value = result + source.slice(from)
+  }
+  return value.replace(/\\par\s*$/, '')
+    .replace(/\\[a-zA-Z]+\*?(\[[^\]]*\])?\{([^{}]*)\}/g, '$2')
+    .replace(/[{}]/g, '').trim()
+}
+
 export function scanLatex(src: string, titleField = false,
   onDisplay?: (start: number, end: number, env: string, body: string) => void,
   macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists, panelLiterals?: PanelLiteral[]): ScanResult {
@@ -737,6 +758,11 @@ export function scanLatex(src: string, titleField = false,
   const inactive = inactiveRanges(src, exists)
   let hidden = 0
   const isFragment = !/\\documentclass\b|\\begin\s*\{document\}/.test(visible)
+  // A file of pure alignment rows carries its environment in the parent.
+  // Require every non-empty line to be a row; do not reclassify body text.
+  if (!titleField && isFragment && visible.includes('\\tabularnewline') &&
+      visible.split('\n').every(line => !line.trim() ||
+        (/(?<!\\)&/.test(line) && /\\tabularnewline\*?(?:\s*\[[^\]]*\])?\s*$/.test(line)))) tableDepth = 1
   const credits = contributorLines(visible)
   const classifications = classificationLines(visible)
   const listings = listingRanges(visible, macros)
@@ -905,23 +931,20 @@ export function scanLatex(src: string, titleField = false,
           continue
         }
       }
+      // A fragment included from a longtable need not contain \begin{tabular}.
+      // Its row terminator must never join the last cell to the next row's ID.
+      if (name === '\\' || name === 'tabularnewline') {
+        let k = end
+        if (src[k] === '*') k++
+        const opt = readOptional(src, name === 'tabularnewline' ? argumentStart(src, k) : k)
+        if (opt !== null) k = opt
+        if (active && (titleField || braceStack.length > 0)) pushProtected(src.slice(i, k), 'align', ' ')
+        else flushSpan(i)
+        i = k
+        continue
+      }
       // 单字符转义：\$ \% \& \# \_ \{ \} 等
       if (name.length === 1 && PROTECT_SYMBOLS.has(name)) {
-        if (name === '\\') {
-          // \\ / \\* / \\[2pt]
-          let k = end
-          if (src[k] === '*') k++
-          const opt = readOptional(src, k)
-          if (opt !== null) k = opt
-          if (active && (titleField || braceStack.length > 0)) pushProtected(src.slice(i, k), 'align', ' ')
-          else {
-            flushSpan(i)
-            i = k
-            continue
-          }
-          i = k
-          continue
-        }
         if (active) pushProtected(src.slice(i, end), 'other', name === '&' ? '&' : '')
         i = end
         continue
@@ -975,7 +998,7 @@ export function scanLatex(src: string, titleField = false,
         }
       }
 
-      if (tableDepth && name.startsWith('Set')) {
+      if (tableDepth && (name.startsWith('Set') || name === 'cmidrule')) {
         const stop = tableDirectiveEnd(src, name, end)
         if (stop !== undefined) {
           flushSpan(i)
@@ -1191,12 +1214,7 @@ export function scanLatex(src: string, titleField = false,
           const g = readBraceGroup(src, k)!
           const prefix = /^(?:\s*\\(?:ex)?hyphenpenalty\s*=?\s*[+-]?\d{1,6}(?!\d)(?:\\relax\b)?)+\s*/.exec(visible.slice(g.cs, g.ce))
           const titleStart = g.cs + (prefix?.[0].length ?? 0)
-          title = visible
-            .slice(titleStart, g.ce)
-            .replace(/\\par\s*$/, '')
-            .replace(/\\[a-zA-Z]+\*?(\[[^\]]*\])?\{([^{}]*)\}/g, '$2')
-            .replace(/[{}]/g, '')
-            .trim()
+          title = titleText(visible.slice(titleStart, g.ce))
           flushSpan(i)
           const inner = scanLatex(src.slice(titleStart, g.ce), true, undefined, macros, depth + 1, exists)
           for (const seg of inner.segments) {
@@ -1419,6 +1437,30 @@ export function scanLatex(src: string, titleField = false,
           appendCaption(group.cs, group.ce, false, true)
           i = group.end
           continue
+        }
+      }
+      // A size declaration or \noindent can precede a braced paragraph
+      // of its own. Recover notes in figures and tables, including prose
+      // after \end{center}. Never expose the surrounding command or a
+      // template, drawing, verbatim block, filename or key to the model.
+      if (!active && !titleField && !tableDepth && !macros.has(name) && src[end] === '{' &&
+          /^(?:tiny|scriptsize|footnotesize|small|normalsize|noindent)$/.test(name)) {
+        const group = readBraceGroup(visible, end)
+        if (group && visible[group.ce] === '}') {
+          const text = visible.slice(group.cs, group.ce).trim()
+          const note = /^(?:\\(?:footnotesize|small|noindent|itshape|scriptsize)\b\s*)*(?:\\(?:textbf|textit|emph)\{\s*)?(?:Notes?|Sources?|Remarks?|Legend)\b[.:}]/i.test(text)
+          if ((note || (/^(?:\\(?:footnotesize|small|noindent|itshape|scriptsize)\b\s*)*[A-Z]/.test(text) &&
+              /[.!?]$/.test(text) && (text.match(/\b[a-z]{3,}\b/g)?.length ?? 0) >= 4)) &&
+              !/\\(?:begin|end|verb|input|include|includegraphics|caption|def|newcommand|renewcommand)\b|#\d/.test(text)) {
+            const inner = scanLatex(src.slice(group.cs, group.ce), false, undefined, macros, depth + 1, exists)
+            for (const row of inner.segments) {
+              const start = group.cs + row.start
+              segments.push({ ...row, kind: note ? 'caption' : inAbstract ? 'footnote' : row.kind,
+                start, end: group.cs + row.end, line: lineOf(lineStarts, start) })
+            }
+            i = group.end
+            continue
+          }
         }
       }
       // A panel's final square-bracket argument is the printed caption.

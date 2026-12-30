@@ -356,6 +356,43 @@ export function changedCodeCall(row: Segment): boolean {
   return changed
 }
 
+// A model can translate the title, author note or entire prompt before
+// answering a very short request. Use the payload, not expanded TeX (a
+// single restored equation or bibliography entry may be arbitrarily long).
+export function excessProse(source: string, target: string) {
+  // A short acknowledgement can pass every length and marker check.
+  // Leave genuine first-person translation examples in research papers.
+  if (target.includes('翻译')) {
+    const plain = target.replace(/⟦\d+⟧/g, '').trim().replace(/^["“]\s*/, '')
+    if (/^(?:(?:好的|收到|明白了)[，,。！\s]*)?我(?:会|将|可以)(?:严格)?(?:按(?:照)?(?:您|你)?的?(?:要求|指示|规则)|为[您你])[^。！？\n]{0,36}翻译/.test(plain) &&
+        !/(?:\b(?:I|we|please)\b.{0,100}\btranslat\w*|(?:我|请).{0,52}翻译)/i.test(source)) {
+      return '译文中出现了翻译请求的确认语，请直接输出当前片段的中文译文。'
+    }
+  }
+  if (target.length < 96 || target.length < source.length * 2) return
+  const words = (s: string) => s.replace(/⟦\d+⟧|\s/g, '')
+  const body = words(target)
+  if (body.length > Math.max(88, words(source).length * 3) &&
+      (body.match(/[\u4e00-\u9fff]/g) ?? []).length >= 24 && /[。！？]/.test(body)) {
+    return '译文远长于原文，可能混入标题、致谢或其他段落，请只翻译当前片段。'
+  }
+}
+
+// A brace-delimited set of allowed answers often differs only by degree
+// ("low", "very low"). Detect identical choices, not shared substrings.
+export function repeatedChoice(row: Segment, target: string) {
+  if (row.kind !== 'cell' || row.payload.length > 900 || target.length > 1800 ||
+      row.tokens.at(-1)?.raw !== '\\}' || !row.payload.endsWith('⟦' + (row.tokens.length - 1) + '⟧') ||
+      row.tokens.some(t => t.raw !== '\\{' && t.raw !== '\\}')) return
+  const entries = (value: string) => value.replace(/⟦\d+⟧/g, '').split(/[,，、]/).map(s => s.trim().toLowerCase())
+  const source = entries(row.payload), zh = entries(target)
+  if (source.length >= 3 && source.length === zh.length && source.every(x => /[a-z]{2}/.test(x)) &&
+      new Set(source).size === source.length && zh.every(x => x) &&
+      zh.some((x, i) => /[\u4e00-\u9fff]/.test(x) && zh.indexOf(x) !== i)) {
+    return '多个不同选项被译成了同一项，请按原顺序区分程度、方向或范围。'
+  }
+}
+
 /** Extra reading hints never veto a user's correction. */
 export function conservativeReview(row: Segment): string | undefined {
   if (!row.reviewed && row.zhPayload && row.tokens.some(t => t.raw === '\\texttt{') &&
@@ -366,6 +403,10 @@ export function conservativeReview(row: Segment): string | undefined {
   if (changedCodeCall(row)) return row.kind === 'cell' && codeLabel(row.origLatex ?? '', true)
     ? '函数名或调用参数已被改写，可在校对时原样复制带编号标记的原代码。'
     : '原文中的函数名或调用参数在译文中发生变化，请对照原始代码核对。'
+  if (row.status === 'done' && row.zhPayload && !row.reviewed) {
+    const suspect = excessProse(row.payload, row.zhPayload) ?? repeatedChoice(row, row.zhPayload)
+    if (suspect) return suspect
+  }
   return reviewIssue(row, 'read')
 }
 

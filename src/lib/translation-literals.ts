@@ -18,7 +18,7 @@ function key(number: string, exp: number) {
   return mantissa ? mantissa + 'e' + (digits.length - mantissa.length - fraction.length + exp) : ''
 }
 
-const english = /(?<![\w.\/+−–—-])(\d{1,24}(?:\.\d{1,18})?)(?:([kKMBT])|\s+(thousand|million|billion|trillion))(?=[ ~]+(parameters?|tokens?|images?(?!-text)|examples?|samples?|instances?|videos?|caption[s]?|pairs?|documents?|instructions?|observations?|trajectories|episodes?|sentences?|pages?|data|records?|entries|users?|points?|photos?|frames?|questions?|steps?|subsets?|datasets?|items?|texts?|words?|annotations?|((?:training|validation|test(?:ing)?) (?:images?|sentences?)|individual images?|(?:(?:Chinese|English)(?:-only)? )?image-text pairs?|short videos?|synthetic captions?|webpages?|descriptions?|iterations?|FLOPs))\b)/g
+const english = /(?<![\w.\/+−–—-])(\d{1,24}(?:\.\d{1,18})?)(?:([kKMBT])|\s+(thousand|million|billion|trillion))(?=[ ~]+(parameters?|tokens?|images?(?!-text)|examples?|samples?|instances?|videos?|caption[s]?|pairs?|documents?|instructions?|observations?|trajectories|episodes?|sentences?|pages?|data|records?|entries|users?|points?|photos?|frames?|questions?|steps?|subsets?|datasets?|items?|texts?|words?|annotations?|(articles?|(?:training|validation|test(?:ing)?) (?:images?|sentences?)|individual images?|(?:(?:Chinese|English)(?:-only)? )?image-text pairs?|short videos?|synthetic captions?|webpages?|descriptions?|iterations?|FLOPs))\b)/g
 const chinese = /(?<![\w.．\/+−–—﹣-])(\d{1,24}(?:\.\d{1,18})?)[ \t]*(万亿|千万|百万|亿|万)(?![十百千万亿\d.%％/+\-])/g
 const ordinals = 'first second third fourth fifth sixth seventh eighth ninth'.split(' ')
 const word = '(' + ordinals.join('|') + ')'
@@ -80,7 +80,7 @@ const contextUnits = new Map<string, RegExp>([
   ['validation image', /^(?:张|幅|个)?验证(?:集的?)?(?:图像|图片|照片)/],
   ['test image', /^(?:张|幅|个)?测试(?:集的?)?(?:图像|图片|照片)/],
   ['individual image', /^(?:张|幅|个)?(?:独立|单独)(?:图像|图片|照片)/],
-  ['sentence', /^(?:条|个)?(?:句子|语句)/],
+  ['sentence', /^(?:条|个)?(?:句子|语句)/], ['article', /^篇?(?:新闻(?:报道|文章)?|文章|报道|论文)/],
   ['training sentence', /^(?:条|个)?训练(?:集的?)?(?:句子|语句)/],
   ['validation sentence', /^(?:条|个)?验证(?:集的?)?(?:句子|语句)/],
   ['test sentence', /^(?:条|个)?测试(?:集的?)?(?:句子|语句)/],

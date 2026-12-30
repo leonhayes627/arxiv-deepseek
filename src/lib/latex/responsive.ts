@@ -106,7 +106,7 @@ export const responsiveLayout = String.raw`\makeatletter
   \ifcsname azl:\the\az@longserial\endcsname
     % Increase the strut very slightly, so the page builder can break
     % before the last row, not after it. Never squash the row's contents.
-    \@tempdima=1.01pt
+    \@tempdima=\csname azl:\the\az@longserial\endcsname pt\relax
     \@tempdima=\arraystretch\@tempdima
     \edef\arraystretch{\strip@pt\@tempdima}%
     \typeout{arxiv-zh-fit: longtable line \the\inputlineno}%
@@ -248,6 +248,7 @@ export type HeightPlan = {
   title: boolean
   compactAgain?: boolean
   longTables: ReadonlySet<number>
+  longTablePass?: ReadonlyMap<number, number>
   floats?: ReadonlyMap<string, number>
 }
 
@@ -299,6 +300,7 @@ function measureCrowdedFloats(log: string, previous?: ReadonlyMap<string, number
  * little earlier, but only in the precise longtable which overran. */
 export function measureHeights(log: string, previous?: HeightPlan): HeightPlan {
   const longTables = new Set(previous?.longTables)
+  const longTablePass = new Map(previous?.longTablePass)
   let current = 0, firstPage = true, tallTitle = false, largeOutput = false, floatsOnly = false
   for (const line of log.split(/\r?\n/)) {
     if (line.startsWith('AZLONG:')) current = Number(/^AZLONG:([1-9]\d{0,3})$/.exec(line)?.[1]) || 0
@@ -309,12 +311,17 @@ export function measureHeights(log: string, previous?: HeightPlan): HeightPlan {
     else if (line.startsWith('Overfull ')) {
       const bad = /^Overfull \\vbox \(([\d.]+)pt too high\) has occurred while \\output is active/.exec(line)
       if (bad && Number(bad[1]) >= 1) {
-        if (current && longTables.size < 64) longTables.add(current)
+        if (current && (longTables.has(current) || longTables.size < 64)) {
+          // A table may overflow on several pages in the same run. Advance
+          // once per TeX pass, only if the same table still overflows.
+          longTablePass.set(current, Math.min(2, (previous?.longTablePass?.get(current) ?? -1) + 1))
+          longTables.add(current)
+        }
         else if (firstPage) largeOutput = true
       }
     }
   }
-  return { title: !!previous?.title || (tallTitle && (largeOutput || floatsOnly)), longTables,
+  return { title: !!previous?.title || (tallTitle && (largeOutput || floatsOnly)), longTables, longTablePass,
     compactAgain: !!previous?.compactAgain || (!!previous?.title && tallTitle && floatsOnly),
     floats: measureCrowdedFloats(log, previous?.floats) }
 }
@@ -338,7 +345,9 @@ export function applyLayoutPlan(source: string, plan: ReadonlyMap<string, number
   if (heights?.title && heights.compactAgain) commands.push('\\let\\az@talltitle\\@empty')
   for (const id of heights?.longTables ?? []) {
     if (Number.isInteger(id) && id > 0 && id <= 9999 && commands.length < 321) {
-      commands.push('\\expandafter\\def\\csname azl:' + id + '\\endcsname{}')
+      const pass = heights?.longTablePass?.get(id)
+      const stretch = pass === 2 ? '1.04' : pass === 1 ? '1.03' : '1.01'
+      commands.push('\\expandafter\\def\\csname azl:' + id + '\\endcsname{' + stretch + '}')
     }
   }
   for (const [key, delta] of heights?.floats ?? []) {

@@ -17,6 +17,17 @@ export function plainTaskAction({ kind, payload, tokens, origLatex }: Candidate)
   return !tokens.length && origLatex?.trim() === payload && taskAction(kind, payload, origLatex)
 }
 
+// Many concise research-table phrases use title case, with no lower-case
+// words at all. Require both a technical modifier and a descriptive noun.
+// Keep names, paper citations, opaque TeX and benchmark IDs out of the rule.
+const technicalModifier = /^(?:absolute|average|relative|mean|median|peak|maximum|minimum|standard|total|annual|monthly|long-term|short-term|observed|expected|estimated|measured|statistical|economic|macroeconomic|gross|net|cash-flow|market|profit|information|macro|event|energy|surface|data|sample|signal|training|test|validation|model|prediction|classification|image|goal-image|block|desk|toy|clutter|towel|chemistry|cross-cutting|extracted)$/i
+const descriptiveNoun = /^(?:analysis|comparison|performance|evaluation|results?|accuracy|error|variance|deviation|uncertainty|rate|latency|speed|throughput|memory|consumption|efficiency|size|temperature|pressure|density|classification|exposure|level|demand|growth|trajectory|quality|mapping|effects?|quantities|reversal|experiment|arrangement|sorting|search|stacking|folding|tidying)$/i
+function descriptiveCell(text: string) {
+  if (text.length > 80 || !/^[A-Za-z][a-z]+(?:-[A-Za-z][a-z]+)*(?: [A-Za-z][a-z]+(?:-[A-Za-z][a-z]+)*){1,5}$/.test(text)) return false
+  const parts = text.split(' ')
+  return technicalModifier.test(parts[0]) && descriptiveNoun.test(parts.at(-1)!)
+}
+
 // Keep this decision free of network, settings and cache dependencies. An
 // older paper can list newly eligible source-only sentences without sending
 // them for translation or altering a saved translation.
@@ -62,6 +73,7 @@ function standardCandidate({ payload, kind, tokens, origLatex }: Candidate): boo
   // Imperatives in benchmark tables are often only a verb and an object.
   // Keep identifiers and capitalized model names out of this rule.
   if (taskAction(kind, text, origLatex)) return true
+  if (kind === 'cell' && !tokens.length && descriptiveCell(text)) return true
   if (words.length >= 5 && /[.,;:]/.test(text)) return true
   return false
 }
@@ -112,6 +124,16 @@ export function shortProse(row: Candidate): boolean {
   return hasShortSyntax(row) && !standardCandidate(row)
 }
 
+// Only adjacent, non-printing anchors at the very end have a unique
+// insertion point. A label interleaved with a formula or prose does not.
+export function headingAnchors({ kind, payload, tokens }: Candidate) {
+  if ((kind !== 'heading' && kind !== 'title') || !tokens.length || tokens.length > 3 ||
+      !tokens.every(t => t.kind === 'cmd' && /^\\label\s*\{[^{}]+\}$/.test(t.raw))) return
+  const suffix = tokens.map((_, i) => '⟦' + i + '⟧').join('')
+  const body = payload.slice(0, -suffix.length)
+  if (payload.endsWith(suffix) && !/[⟦⟧]/.test(body) && /[A-Za-z]/.test(body)) return suffix
+}
+
 // A terse heading can look exactly like the benchmark list above once
 // symbols, references and named macros are opaque. Require a grammatical
 // relation as well as a real operand. A citation alone is insufficient.
@@ -120,6 +142,14 @@ export function symbolicHeading(row: Candidate): boolean {
   if ((kind !== 'heading' && kind !== 'caption' && kind !== 'title') ||
       !tokens.length || tokens.length > 3 || payload.length > 120 ||
       !payload.endsWith('⟧') || /[,;:/]/.test(payload)) return false
+  // A trailing \label anchors a section in the document; it is not a
+  // citation qualifying a product name. Apply the plain-heading rules
+  // to its visible words while retaining the original label tokens.
+  if (headingAnchors(row)) {
+    const body = payload.slice(0, payload.indexOf('⟦')).trim()
+    return /[a-z]{2}/.test(body) && !methodName(body) && !standardCandidate(row) &&
+      standardCandidate({ kind, tokens: [], payload: body, origLatex: body })
+  }
   if (tokens[0].kind === 'cite' || !tokens.every(t => {
     if (t.kind === 'math' || t.kind === 'ref' || t.kind === 'cite') return true
     return t.kind === 'cmd' && (/^\\[A-Za-z]+(?:\{\d*\})?$/.test(t.raw) ||
