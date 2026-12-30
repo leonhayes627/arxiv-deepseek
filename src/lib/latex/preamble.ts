@@ -1,5 +1,6 @@
+import { DROP_PACKAGES } from './tex-runtime'
 import { nativeCompatibility } from './native-compat'
-import { documentStart, readBraceGroup, skipSpaces, visibleSource } from './lex'
+import { argumentStart, documentStart, readBraceGroup, skipSpaces, visibleSource } from './lex'
 import { displayLayout } from './math-layout'
 import { legacyDisplayLayout } from './wide-equations'
 import { layoutSource } from './layout-source'
@@ -20,7 +21,6 @@ export interface PreambleResult {
 
 // Preserve pdfTeX drivers, font encodings, inputenc, native PDF primitives
 // and microtype settings. Avoid a second CJK decoder or shell commands.
-const DROP_PACKAGES = ['CJK', 'CJKutf8', 'auto-pst-pdf', 'pst-pdf', 'minted']
 const DRIVER_OPTIONS = ['dvips', 'dvipdfm', 'dvipdfmx', 'xetex', 'luatex']
 
 // soul's per-character reconstruction cannot safely load all CJK spans.
@@ -397,6 +397,16 @@ function balanceHeader(style: string): string {
 }
 
 export function localizeStyle(tex: string): string {
+  // Older IEEE journal classes stack a 16pt gap below a zero-height
+  // running title. Allocate that same space to the title itself. The
+  // two-line licence footer needs its natural height, including descenders.
+  if (tex.includes('\\def\\ps@headings') && tex.includes('\\rfxfont\\raggedright\\rightmark') &&
+      tex.includes('\\def\\ps@IEEEtitlepagestyle')) {
+    tex = tex.replace(
+      /\\vbox to 0pt\{(\\hsize\\textwidth\\vspace\*\{7\.7pt\}\\rfxfont\\raggedright\\rightmark:[^{}\r\n]{1,80}\\par)\}\\par\\vspace\*\{16pt\}/g,
+      '\\vbox to 16pt{$1\\vfil}\\par')
+      .replace(/(\\def\\@(?:odd|even)foot\{)\\vbox to 10pt(?=\{\\hbox to \\textwidth\{\\hfill\\rffont This work is licensed)/g, '$1\\vbox')
+  }
   // The footer must also accommodate the font-dependent copyright glyph
   // and year. The legacy 5.65in author box leaves too little horizontal room.
   if (tex.includes('\\def\\@oddfoot{\\scriptsize \\copyright #2 \\parbox[t]{5.65in}{#6}')) {
@@ -526,11 +536,33 @@ export function localizeStyle(tex: string): string {
 }
 
 // Shared by the main document and all included files.
-export function sanitizePreamble(input: string, amsInMain = false): PreambleResult {
+// When a template mixes the obsolete subfigure package with subcaption
+// or subfig, only the latter is loaded. Both modern packages support the
+// command-form syntax through \subfloat. Leave the environment untouched.
+export function mixedSubfigures(input: string) {
+  if (!input.includes('subfigure')) return false
+  const preamble = visibleSource(input).split(/\\begin\s*\{document\}/, 1)[0]
+  const packages = new Set<string>()
+  for (const m of preamble.matchAll(/\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{([^{}]*)\}/g)) {
+    for (const item of m[1].split(',')) packages.add(item.trim())
+  }
+  return packages.has('subfigure') && (packages.has('subcaption') || packages.has('subfig')) &&
+    !/\\(?:def|let|(?:re)?newcommand|providecommand)\s*\{?\\sub(?:figure|table)\b/.test(preamble)
+}
+
+function panelCommands(source: string) {
+  const visible = visibleSource(source)
+  return source.replace(/\\sub(?:figure|table)(?![A-Za-z@])/g, (raw, index: number) =>
+    visible[index] === '\\' && visible[argumentStart(visible, index + raw.length)] === '[' ? '\\subfloat' : raw)
+}
+
+export function sanitizePreamble(input: string, amsInMain = false, mixedPanels = mixedSubfigures(input)): PreambleResult {
   const notes: string[] = []
   const normalized = input.replace(/\r\n/g, '\n')
-  const readable = flowSmallPanels(normalized)
-  if (readable !== normalized) notes.push('密集子图中的小字已放大，保留原图和编号并分为续图。')
+  const panels = mixedPanels ? panelCommands(normalized) : normalized
+  if (panels !== normalized) notes.push('已将旧版子图命令转换为当前宏包支持的写法，保留子图标题和编号。')
+  const readable = flowSmallPanels(panels)
+  if (readable !== panels) notes.push('密集子图中的小字已放大，保留原图和编号并分为续图。')
   const tables = readableMetricTables(readable)
   if (tables !== readable) notes.push('超宽数值表已分为上下两段，重复行名和数据集列，保留全部数值、表号和表题。')
   let tex = layoutSource(tables, amsInMain)

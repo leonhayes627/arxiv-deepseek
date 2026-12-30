@@ -6,6 +6,7 @@ type Definition = {
   paired?: boolean
   numericArray?: boolean
   coordinate?: boolean
+  quantity?: boolean
   optional?: boolean
   hiddenSign?: boolean
 }
@@ -14,7 +15,7 @@ type Definition = {
 // a cached token or a LaTeX build. Treat source as data, never execute TeX.
 const formatting = /^(?:mathrm|mathbf|mathbb|mathsf|mathfrak|mathcal|mathscr|mathit|mathnormal|mathop|mathbin|mathrel|mathord|mathopen|mathclose|mathpunct|operatorname|boldsymbol|bm|text|textrm|textnormal|textsf|textbf|texttt|textit|textsc|emph|mbox|hbox|rm|bf|it|cal|sf|tt|displaystyle|textstyle|scriptstyle|scriptscriptstyle|tiny|small|scriptsize|normalfont|ensuremath|xspace)$/
 const greek = /^(?:[aA]lpha|[bB]eta|[gG]amma|[dD]elta|[eE]psilon|[zZ]eta|[eE]ta|[tT]heta|[iI]ota|[kK]appa|[lL]ambda|[mM]u|[nN]u|[xX]i|[oO]micron|[pP]i|[rR]ho|[sS]igma|[tT]au|[uU]psilon|[pP]hi|[cC]hi|[pP]si|[oO]mega|var(?:epsilon|theta|pi|rho|sigma|phi|kappa))$/
-const symbols = /^(?:check|acute|grave|breve|bar|hat|tilde|dot|ddot|vec|widehat|widetilde|overline|underline|overrightarrow|overset|underset|sqrt|frac|dfrac|tfrac|sin|cos|tan|sinh|cosh|tanh|log|ln|exp|lim|max|min|sup|inf|arg|det|gcd|dim|ker|Pr|left|middle|right|lbrace|rbrace|big|Big|bigg|Bigg|lvert|rvert|lVert|rVert|langle|rangle|lceil|rceil|lfloor|rfloor|vert|Vert|mid|colon|coloneqq|cdot|cdots|hdots|ldots|ldotp|dots|dotsb|sum|int|prod|partial|nabla|forall|exists|in|notin|sim|approx|equiv|simeq|neq|le|ge|leq|geq|infty|times|pm|mp|ll|gg|lesssim|gtrsim|lessapprox|gtrapprox|otimes|oplus|odot|circ|ast|star|bullet|dagger|ddagger|ell|hbar|perp|top|to|mapsto|rightarrow|leftarrow|Rightarrow|Leftrightarrow|varnothing|emptyset|prime|quad|qquad|bigl|bigr|Bigl|Bigr|nonumber|nolimits|limits|cup|cap|subset|subseteq|wedge|vee|imath|jmath|mathbbm|mathds|smash|phantom|vphantom|hphantom|longrightarrow|longleftarrow|stackrel|rule|parbox)$/
+const symbols = /^(?:check|acute|grave|breve|bar|hat|tilde|dot|ddot|vec|widehat|widetilde|overline|underline|overrightarrow|overset|underset|sqrt|frac|dfrac|tfrac|sin|cos|tan|sinh|cosh|tanh|log|ln|exp|lim|max|min|sup|inf|arg|det|gcd|dim|ker|Pr|left|middle|right|lbrace|rbrace|big|Big|bigg|Bigg|lvert|rvert|lVert|rVert|langle|rangle|lceil|rceil|lfloor|rfloor|vert|Vert|mid|colon|coloneqq|cdot|cdots|hdots|ldots|ldotp|dots|dotsb|sum|int|prod|partial|nabla|forall|exists|in|notin|sim|approx|equiv|simeq|neq|le|ge|leq|geq|infty|times|pm|mp|ll|gg|lesssim|gtrsim|lessapprox|gtrapprox|otimes|oplus|odot|circ|ast|star|bullet|dagger|ddagger|ell|hbar|perp|top|to|mapsto|rightarrow|leftarrow|Rightarrow|Leftrightarrow|varnothing|emptyset|prime|quad|qquad|bigl|bigr|Bigl|Bigr|nonumber|nolimits|limits|cup|cap|subset|subseteq|setminus|triangleq|wedge|vee|imath|jmath|mathbbm|mathds|smash|phantom|vphantom|hphantom|longrightarrow|longleftarrow|stackrel|rule|parbox)$/
 const unary = /^\\(?:check|acute|grave|breve|bar|hat|vec|dot|ddot|tilde|widehat|widetilde|overline|underline|overrightarrow|mathbf|mathrm|mathsf|mathit|mathfrak|mathcal|mathscr|mathbb|mathds|mathbbm|boldsymbol|text|operatorname|bm)$/
 const ordering = /^(?:prec|succ)(?:eq|curlyeq|sim)?$/
 const builtin = (name: string) => formatting.test(name) || greek.test(name) || symbols.test(name) || ordering.test(name)
@@ -30,6 +31,12 @@ function expression(body: string) {
     .replace(/^\\(?:mbox|hbox)\s*\{\s*\\boldmath\s*\$\s*(\\[a-zA-Z]{1,24}|[a-zA-Z])\s*\$\s*(?:\\unboldmath\s*)?\}$/,
       (raw, symbol: string) => symbol.length === 1 || greek.test(symbol.slice(1)) ? '\\boldsymbol{' + symbol + '}' : raw)
     .replace(/\\(?:xspace|allowbreak)\b/g, '')
+    // Tight small-cap acronyms, e.g. B\hskip -0.1em N. Keep both
+    // letters without forwarding arbitrary dimensions to the renderer.
+    .replace(/^(?:\\normalfont\s*)?\\textsc\{([A-Za-z]{1,12})\\hskip\s*-?0?\.\d{1,3}em\s*([A-Za-z]{1,12})\}\s*$/, '\\text{$1$2}')
+    .replace(/^\\mathbin\{\\raisebox\{0?\.\d{1,2}ex\}\{([,;])\}\}$/, '\\mathbin{$1}')
+    .replace(/^\\mathrel\{\\ensurestackMath\{\\stackon(?:\[\d{1,2}pt\])?\{=\}\{\\scriptscriptstyle\s*\\Delta\}\}\}$/,
+      '\\mathrel{\\overset{\\scriptscriptstyle\\Delta}{=}}')
     .replace(/^\\parbox\{#1\}\{\\begin\{flushleft\}\s*#2\s*\\end\{flushleft\}\}$/, '\\parbox{#1}{#2}')
     .replace(/\\ensuremath\s*(?=\{)/g, '')
     .replace(/^\\ifmmode\s*\\,\s*\\([A-Za-z]+)\$([A-Za-z]{1,4})\$\s*\\else\s*\\,\s*\$\\\1\$\s*\\hbox\{\2\}\s*\\fi$/,
@@ -65,11 +72,16 @@ function mathAliases(sources: Iterable<string>) {
   const defs = new Map<string, Definition>()
   const delimiters = new Map<string, string>()
   const alias = new Set(['newcommand', 'providecommand', 'renewcommand', 'DeclareRobustCommand'])
-  let astronomy = false, uprightGreek = false
+  let astronomy = false, uprightGreek = false, siunitx = false, physics = false
   for (const source of sources) {
     const text = visibleSource(source)
     if (/\\documentclass\s*(?:\[[^\]]*\]\s*)?\{(?:aa|aastex\w*|mnras|mn2e|emulateapj)\}/i.test(text)) astronomy = true
     if (/\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{[^{}]*\bupgreek\b/.test(text)) uprightGreek = true
+    for (const m of text.matchAll(/\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}/g)) {
+      const names = m[1].split(',').map(k => k.trim())
+      if (names.includes('siunitx')) siunitx = true
+      if (names.includes('physics')) physics = true
+    }
     // An author may give \newcommand a short name, or use a \let alias.
     for (const m of text.matchAll(/\\let\s*\\([a-zA-Z]+)\s*=?\s*\\([a-zA-Z]+)/g)) {
       if (m[2] === 'newcommand') alias.add(m[1])
@@ -138,6 +150,12 @@ function mathAliases(sources: Iterable<string>) {
   for (const [name, target] of delimiters) {
     const def = defs.get(target)
     if (!defs.has(name) && def?.paired && defs.size < 2048) defs.set(name, def)
+  }
+  if (siunitx) {
+    // physics also uses \qty, with an unrelated delimiter grammar.
+    for (const name of physics ? ['num', 'SI'] : ['num', 'SI', 'qty']) {
+      if (!defs.has(name)) defs.set(name, { args: name === 'num' ? 1 : 2, value: '', quantity: true })
+    }
   }
   if (uprightGreek) {
     const letters = 'alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega'
@@ -229,6 +247,29 @@ function forKatex(tex: string) {
     .replace(/\\(?:mathlarger|mathsmaller|ensuremath)\s*(?=\{)/g, '')
 }
 
+const unitSymbols = new Map(Object.entries({
+  m: 'm', metre: 'm', meter: 'm', s: 's', second: 's', ms: 'ms', millisecond: 'ms',
+  minute: 'min', hour: 'h', km: 'km', kilometre: 'km', cm: 'cm', centimetre: 'cm',
+  mm: 'mm', millimetre: 'mm', g: 'g', gram: 'g', kg: 'kg', kilogram: 'kg',
+  hertz: 'Hz', Hz: 'Hz', kilohertz: 'kHz', kHz: 'kHz', megahertz: 'MHz', MHz: 'MHz',
+  gigahertz: 'GHz', GHz: 'GHz', watt: 'W', W: 'W', volt: 'V', V: 'V', kelvin: 'K',
+}))
+
+// Convert only literal data in supported siunitx calls. Unit abbreviations
+// like \m may be unrelated macros anywhere else in the same equation.
+function quantityNotation(args: string[]) {
+  const number = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:[eE]([+-]?\d+))?$/.exec(args[0].trim())
+  if (!number || args[0].length > 64) return
+  const value = number[1] + (number[2] ? '\\times 10^{' + number[2] + '}' : '')
+  if (args.length === 1) return value
+  const unit = args[1].trim()
+  if (unit === '\\percent' || unit === '\\%') return value + '\\,\\%'
+  if (unit === '\\degree') return value + '^{\\circ}'
+  const symbol = unit.startsWith('\\') ? unitSymbols.get(unit.slice(1)) :
+    /^[A-Za-z]{1,10}$/.test(unit) ? unit : undefined
+  if (symbol) return value + '\\,\\mathrm{' + symbol + '}'
+}
+
 /** Expand a bounded set of data-only notation macros into ordinary math. */
 export function mathNotation(sources: Iterable<string>) {
   const defs = mathAliases(sources)
@@ -264,6 +305,7 @@ export function mathNotation(sources: Iterable<string>) {
         }
         while (args.length < def.args) {
           const start = skipSpaces(input, end)
+          if (def.quantity && input[start] !== '{') break
           const group = readBraceGroup(input, start)
           if (group) {
             if (input[group.ce] !== '}') break
@@ -279,7 +321,7 @@ export function mathNotation(sources: Iterable<string>) {
         if (args.length !== def.args) continue
         if (def.hiddenSign && !/^[+-]$/.test(args[0])) continue
         if (def.numericArray && args.some(arg => !/^\s*\d{1,8}\s*$/.test(arg) || arg.length > 16)) continue
-        const body = def.coordinate ? coordinateNotation(args[0]) :
+        const body = def.quantity ? quantityNotation(args) : def.coordinate ? coordinateNotation(args[0]) :
           def.value.replace(/#([123])/g, (_, n) => args[Number(n) - 1])
         if (body === undefined) continue
         remaining--

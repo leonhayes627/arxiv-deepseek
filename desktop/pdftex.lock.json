@@ -493,6 +493,10 @@
       "rev": 77682,
       "sha512": "aabb45b5362b6d307939d56788f3f6ae2a7200cfe8d0f02bfc5b448f63e1f3a7d3f4630608a4fc272dc90a92fbd569389b7adf45bd02650ae82802e9c7136ec3"
     },
+    "dirtytalk": {
+      "rev": 20520,
+      "sha512": "d5cf28f17a68cd064a290769aff11e656debe87ff0c04e61d4dd4fe87d285daab6dab9516b80b33b03680d50c420a4f3a9858ed5d2d3d5c96fa7fbf9989d29d6"
+    },
     "doclicense": {
       "rev": 77682,
       "sha512": "00351c0abd35b410c90782629a052602942279fbc9df4e4922b4dbced3050eab7cb96261acd5a464106ba613846f068b4a48e5f3f688bcb8f26a95533cb92653"
@@ -695,6 +699,13 @@
     "filemod": {
       "rev": 77682,
       "sha512": "490e2ffcda701d109d6c87ae8db40b88099235bb363d517773108b36c5b6ca3669708929e91666b52b440ae82f8f9f152cf306399adfcf25ba7db5bfcdf6bc73"
+    },
+    "fira": {
+      "rev": 77682,
+      "sha512": "4e5f3dcf2de748b2a4c317debbc386a83402b77b62eb9e76512e2b184df8156c2adf5b1b9d379eba31a3a9fee29c57361c1fb01768ac7bbec2c011b3c73b3bd4",
+      "maps": [
+        "fira.map"
+      ]
     },
     "firstaid": {
       "rev": 80868,
@@ -1096,6 +1107,10 @@
       "rev": 79461,
       "sha512": "d5e844b184389d19497162685ef0407fd8a911d4a4937c9956b0c4de18c0f2e0f5b8e23295036ebb1bdb6129a602961b6db202860a128c2e952fef36fd08ddd6"
     },
+    "listofitems": {
+      "rev": 77682,
+      "sha512": "e5848ce8bc734428e14e5b54d810303ff03e51981981ab9dcba7b4a9be0b28bb5f00107a4c6a0170685e33d1ec1cc704ab1fb7b441f90dca6fafec1f1264df33"
+    },
     "lm": {
       "rev": 77682,
       "sha512": "c4fae36dbf06177583c2dd3431176deca7f6fc1919a2aa9d7dbef89b77f26501e7d323dbda3a72fb3c9644074f8c4aec90d0389d72d87ab4dd38efd99b757d5b",
@@ -1427,6 +1442,10 @@
       "rev": 77682,
       "sha512": "535db462dffa6bae42ff8934502ee3c3ad662c54dc7b25d96b13302d61a24b0bc9e2783c7654e2cb6ccf83f7cd26ab440b45c2d1cc2a0d8f7a709b48ed278b87"
     },
+    "pbalance": {
+      "rev": 79618,
+      "sha512": "b22f17155b5cfe2cd3552845d30a69b603775606f5d70838da1b7d379b02aa2882c7e81f6f69f8969fae5c787409a0577bfca4decbb2839c2c7bb3684d9eddf7"
+    },
     "pbox": {
       "rev": 77682,
       "sha512": "44cb072ef3227bcdb971c41d3d7c15bd1c0db48b18f7469d3bfc60c2170a499b516df16d1b4153a72ea71d84cd04af1b4069e94111484db4a5495172a0acb928"
@@ -1653,13 +1672,25 @@
       "rev": 81391,
       "sha512": "4a83e4e1d19f6db811e7eae37e0f26e47bffa99c717779188f7ebe0bd030b824820d0ebbe93c67e7e39762bb275c2242c5d93795c01162496fea044442d08307"
     },
+    "snapshot": {
+      "rev": 77682,
+      "sha512": "7f8276d607de4c530c051d18325f0eedc20b480ba5e22a65af5f167b004460cce5345c0a020bf3412c52cc92d5457573ac485469b6c44514a9e6f86af55c1177"
+    },
     "soul": {
       "rev": 79461,
       "sha512": "0aea0aeba256d2a20a15c84e6e00b52fea973272f3bea0f9ca064d62c538f7306d8940454be80749b8dfec9e730183f39f611d090fcd8439ae3370bb61176c84"
     },
+    "spverbatim": {
+      "rev": 79618,
+      "sha512": "030666b43544109ba13adc7488d3ad9dedfa746d8f9c91dfb64a3857956b1f99ac8dc6e3e98d12b6f70523fbd3dba91b6a5e40dd22b37ad4e8170203ceccfd01"
+    },
     "srcltx": {
       "rev": 79618,
       "sha512": "a05d0e71cbdb7c7a5cc4d48d554f0fbe98701a451c4db6ff387288bf5ad020eed337097ff024753edc38b40dd74518c30b98c026dbb84ccea6f876b2add34de1"
+    },
+    "stackengine": {
+      "rev": 75878,
+      "sha512": "9659233f2db12a6a341e2904a657aa8bee7e21f1d38b7b47ea777aa7fc3c3a7489f1aadad7fce767739f1e115f7f2816d86a8d06d6285493efe60dbc859eaf78"
     },
     "standalone": {
       "rev": 77682,
@@ -1822,6 +1853,14 @@
     "thumbpdf": {
       "rev": 79461,
       "sha512": "69ca41600933ccbee3f343994743edd7c923552c905aa6e0f3ca2039f74ae88ced017c9105c1680f7cab88b05a2edf65dd34a282c6f8a8637cea80a4be43db50"
+    },
+    "tikz-3dplot": {
+      "rev": 79461,
+      "sha512": "bc7baf60cecf7a63bb33ed98655e6ccc49865f7bd2e5d51fc12b73d44971044530b718dc7fb7d4fb107cf747a86abe0b91b14ca1bd350b9d08dfabbe12d77f31"
+    },
+    "tikz-bayesnet": {
+      "rev": 38295,
+      "sha512": "b3c535af8afe86e311e4c7371addfa484403a0a9571a17d1cb8d39dd7242aa4798476352bb04a6bb214086f1ed4985595c502723444a032f9bde04423c26bea8"
     },
     "tikz-cd": {
       "rev": 77682,

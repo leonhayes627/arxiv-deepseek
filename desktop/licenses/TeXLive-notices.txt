@@ -31910,3 +31910,617 @@ bbold  source/latex/bbold/bbold.dtx
 % (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 % THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 %
+==================================================================
+dirtytalk  doc/latex/dirtytalk/README
+
+dirtytalk is a LaTeX package for typesetting quotations easier
+
+Files:
+README         this file
+dirtytalk.ins  batch file, run through latex
+dirtytalk.dtx  docstrip file, run through latex or pdflatex
+dirtytalk.sty  LaTeX package, will be created from dirtytalk.ins
+dirtytalk.pdf  manual and source code documentation,
+                 will be created from dirtytalk.dtx
+
+Author:        Moritz Klammler, 2010
+E-Mail:        moritz <dot> klammler <at> student <dot> kit <dot> edu
+License:       public domain
+==================================================================
+fira  doc/fonts/fira/LICENSE
+
+Copyright (c) 2012-2013, The Mozilla Foundation and Telefonica S.A.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1
+or any later version.
+
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+==================================================================
+fira  doc/fonts/fira/README
+
+This is the README for the fira package, version 4.3-2022-09-17.
+
+This package provides LaTeX, pdfLaTeX, XeLaTeX and LuaLaTeX
+support for the Fira Sans family of fonts (version 4.3)
+and the Fira Mono family (version 3.2), designed by Erik
+Spiekermann and Ralph du Carrois of Carrois Type Design.
+Fira Sans is available in seventeen weights, but six of
+these are considered "experimental"; the remaining eleven
+weights (with corresponding italics) are supported with
+this package: Thin, UltraLight, ExtraLight, Light, Book,
+Regular, Medium, SemiBold, Bold, ExtraBold, Heavy. Fira
+Mono is available in three weights (regular, medium, bold);
+artificially slanted oblique variants have been generated.
+
+To install this package on a TDS-compliant TeX system
+download the file "tex-archive"/install/fonts/fira.tds.zip
+where the preferred URL for "tex-archive" is
+http://mirrors.ctan.org. Unzip the archive at the root of an
+appropriate texmf tree, likely a personal or local tree. If
+necessary, update the file-name database (e.g., texhash).
+Update the font-map files by enabling the Map file fira.map.
+
+To use, add
+
+\usepackage{FiraSans}
+
+to the preamble of your document. These will activate Fira
+Sans as he sans-serif text font. To activate it as the main
+text font, use
+
+\usepackage[sfdefault]{FiraSans}
+
+Use
+
+\usepackage{FiraMono}
+
+to activate Fira Mono as the monospaced text font. The nomap
+option will suppress the tex-text mapping of TeX "smart
+quotes" and other ligatures into unicode glyphs for xeLaTeX
+and luaLaTeX.
+
+LuaLaTeX and xeLaTeX users who might prefer type1 fonts or
+who wish to avoid fontspec may use the type1 option.
+
+Options scaled=<number> or scale=<number> may be used to
+scale the fonts.
+
+The default figure style for Fira Sans is
+proportional-oldstyle, but the lining (or lf) option will
+change the default to lining figures and the tabular (or
+tf) option will change the default to tabular (monospaced)
+figures. The default for Fira Mono is oldstyle.
+
+Font encodings supported are OT1, T1, TS1, LY1 and LGR.
+
+For Fira Sans, the medium, semibold, extrabold and heavy
+options activate those series as the default bold series.
+The book, light, extralight, ultralight and thin options
+activate those series as the default regular series. For
+Fira Mono, the medium option activates that series as the
+default bold series.
+
+Commands \firaoldstyle, \firalining, \firatabular,
+\firaproportional, \firamonooldstyle and \firamonolining
+allow for localized use of non-default figures. Superior
+numbers are available using \sufigures. Commands \firathin,
+\firalight etc. allow for localized use of those series.
+
+Commands \firalgr and \firamonolgr allow for localized use
+of LGR-encoded type1 fonts.
+
+The original OpenType fonts were obtained from
+
+https://github.com/bBoxType/FiraSans
+
+and are licensed under the SIL Open Font License, version
+1.1; the text may be found in the doc directory. The
+type1 versions were created using cfftot1.
+The support files were created using autoinst and are
+licensed under the terms of the LaTeX Project Public
+License. The maintainer of this package is Bob Tennent at
+rdt(at)cs(dot)queensu(dot)ca.
+==================================================================
+listofitems  doc/generic/listofitems/README
+
+___________________________________
+
+                 The
+             listofitems
+               package
+
+                v1.65
+
+             09/03/2024
+___________________________________
+
+Maintainer : Christian Tellechea
+E-mail     : unbonpetit@netc.fr (CT)
+             Comments, bug reports and suggestions are welcome.
+Translation: Steven B. Segletes
+             steven.b.segletes.civ@mail.mil
+Licence    : Released under the LaTeX Project Public License v1.3c or
+             later, see http://www.latex-project.org/lppl.txt
+
+----------------------------------------------------------------------
+
+Cette extension permet de capturer tous les éléments d'une liste dont
+le séparateur a été choisi par l'utilisateur et d'accéder à tout
+élément par une syntaxe simple.
+
+----------------------------------------------------------------------
+
+This package allows one to capture all the items of a list, for which
+the parsing character has been selected by the user, and to access any
+of these items with a simple syntax.
+==================================================================
+pbalance  doc/latex/pbalance/LICENSE
+
+Copyright 2020-2022 Nelson Lago <lago@ime.usp.br>
+
+This work may be distributed and/or modified under the conditions of the
+LaTeX Project Public License, either version 1.3c of this license or (at
+your option) any later version. The latest version of this license can be
+found at http://www.latex-project.org/lppl.txt and version 1.3 or later
+is part of all distributions of LaTeX version 2005/12/01 or later.
+
+This work has the LPPL maintenance status `maintained'.
+
+The Current Maintainer of this work is Nelson Lago <lago@ime.usp.br>.
+==================================================================
+pbalance  doc/latex/pbalance/README.md
+
+# pbalance - poor man's balance package for LaTeX
+
+This is a LaTeX package that tries to *safely* make the columns on the last
+page of a two-column document have approximately the same height. It should
+"just work" without user intervention, which is particularly useful for
+class authors, but also offers the user a command to adjust the height of
+the columns. There are, however, three caveats:
+
+1. Results are adequate, but often not optimal;
+2. In some very rare cases, the package may give up (the document
+   is generated correctly but the last page is not balanced);
+3. The package demands additional LaTeX passes.
+
+Code etc: <https://gitlab.com/lago/pbalance>
+
+Copyright 2020-2022 Nelson Lago <lago@ime.usp.br>
+
+This work may be distributed and/or modified under the conditions of the
+LaTeX Project Public License, either version 1.3c of this license or (at
+your option) any later version.
+==================================================================
+snapshot  doc/latex/snapshot/README
+
+README file for package snapshot 2.14 [2020/06/17]
+
+Copyright 1999-2003, 2004, 2010, 2012, 2020 American Mathematical Society.
+
+This work may be distributed and/or modified under the
+conditions of the LaTeX Project Public License, either version 1.3c
+of this license or (at your option) any later version.
+The latest version of this license is in
+  http://www.latex-project.org/lppl.txt
+and version 1.3c or later is part of all distributions of LaTeX
+version 2005/12/01 or later.
+
+This work has the LPPL maintenance status `maintained'.
+
+The Current Maintainer of this work is the American Mathematical
+Society.
+
+American Mathematical Society
+Technical Support
+Publications Technical Group
+201 Charles Street
+Providence, RI 02904
+USA
+tel: (401) 455-4080
+     (800) 321-4267 (USA and Canada only)
+fax: (401) 331-3842
+email: tech-support@ams.org
+
+========================================================================
+                               CONTENTS
+I.   OVERVIEW
+II.  REMARKS ON THIS RELEASE
+II.  CHANGE LOG
+
+========================================================================
+I. OVERVIEW
+
+Complete documentation of all package options is available in
+snapshot.pdf.
+
+Typical usage involves the following steps:
+
+1. Add a \RequirePackage statement at the top of the document:
+
+       \RequirePackage{snapshot}
+       \documentclass{article}
+
+       \usepackage{graphicx}
+
+       \begin{document}
+
+       hello, world
+
+       \end{document}
+
+   Note that snapshot should be the very first thing loaded, even
+   before the \documentclass.  Otherwise snapshot will not be able to
+   capture the information for the document class and any packages
+   loaded inside it.
+
+2. Run LaTeX on the document. This will produce a dependency list in a
+   file \jobname.dep.
+
+3. Insert the .dep file at the top of the document, before
+   \documentclass. The following example shows what you would
+   typically end up with for a document that used the article
+   documentclass and the graphicx package:
+
+       \RequirePackage{snapshot}
+
+       \RequireVersions{
+         *{application}{pdfTeX}  {0000/00/00 v1.40.21}
+         *{format} {LaTeX2e}     {2020-02-02 v2.e}
+         *{package}{snapshot}    {2020/06/17 v2.14}
+         *{class}  {article}     {2019/12/20 v1.4l}
+         *{file}   {size10.clo}  {2019/12/20 v1.4l}
+         *{package}{graphicx}    {2019/11/30 v1.2a}
+         *{package}{keyval}      {2014/10/28 v1.15}
+         *{package}{graphics}    {2019/11/30 v1.4a}
+         *{package}{trig}        {2016/01/03 v1.10}
+         *{file}   {graphics.cfg}{2016/06/04 v1.11}
+         *{file}   {dvips.def}   {2017/06/20 v3.1d}
+         *{file}   {l3backend-dvips.def}{2020-05-05 v3}
+       }
+
+       \documentclass{article}
+       [...]
+
+   Now each time you recompile the document, snapshot will compare the
+   list of files actually loaded against the list recorded in
+   \RequireVersions and warn you of any changes.
+
+========================================================================
+II. REMARKS ON THIS RELEASE
+
+Since the snapshot package was originally released, there has been a
+tremendous amount of evolution among TeX engines (what snapshot calls
+the "application").  In addition to the introduction of two major new
+engines, three other engines that were once distinct have effectively
+merged.  The algorithm for detecting the identify of the engine has
+been updated to reflect the state of the TeX world as reflected in TeX
+Live 2020.
+
+COMPATIBILITY NOTE: As a result of these improvements, the
+*{application} entry of your documents will almost certainly change.
+The snapshot package does not warn of changes in this entry, but if
+you have an external application that makes use of this information,
+you will probably need to update it.
+
+========================================================================
+III. CHANGE LOG
+
+2020-06-17 snapshot.dtx v2.14
+    -- Added code to detect the aleph, ptex, eptex, uptex, euptex,
+       luatex, and xetex engines in addition to etex, pdftex, and
+       pdfetex.  Also distinguish between the various engines which
+       incorporate the eTeX extensions.
+    -- Made snapshot more tolerant of macros in the optional argument
+       to \Provides... declarations.
+==================================================================
+spverbatim  doc/latex/spverbatim/README
+
+	 +-------------------------------------------------+
+	 | SPVERBATIM: Verbatim text with breakable spaces |
+	 |	By Scott Pakin, scott+spverb@pakin.org	   |
+	 +-------------------------------------------------+
+
+
+Description
+-----------
+
+LaTeX's \verb macro treats its argument as an unbreakable unit of
+text.  This can lead to poor typesetting, especially when the argument
+is long.  The spverbatim package provides an \spverb macro that is
+analogous to \verb and an spverbatim environment that is analogous to
+verbatim with the difference being that \spverb and spverbatim allow
+LaTeX to break lines at space characters.
+
+
+Installation
+------------
+
+There's nothing special about building spverbatim:
+
+    latex spverbatim.ins     <== Generate spverbatim.sty
+
+If you're new to this, see
+http://www.tex.ac.uk/cgi-bin/texfaq2html?label=instpackages for more
+information on installing packages.
+
+
+Copyright and license
+---------------------
+
+Copyright (C) 2009 Scott Pakin, scott+spverb@pakin.org
+
+This package may be distributed and/or modified under the conditions
+of the LaTeX Project Public License, either version 1.3c of this
+license or (at your option) any later version.  The latest version of
+this license is in:
+
+    http://www.latex-project.org/lppl.txt
+
+and version 1.3c or later is part of all distributions of LaTeX version
+2006/05/20 or later.
+==================================================================
+stackengine  doc/latex/stackengine/README
+
+The stackengine package provides a versatile way to vertically stack
+objects in a variety of customizable ways.  A number of useful macros
+are provided, all of which make use of the stackengine core.  These
+macros allow a wide variety of tasks, including:
+
+-creating aligned stacks of specified inter-item gap;
+
+-creating aligned stacks of specified inter-item baselinse shift;
+
+-stacking both above and below the baseline;
+
+-overlaying character glyphs;
+
+-insetting graphical images atop larger background images;
+
+-top and bottom lapping;
+
+-shifting the horizontal axis of a stack;
+
+-changing the baseline of an object;
+
+-subfigure stacking and labeling;
+
+This package can be set to process its arguments in either text mode or
+in math mode.
+
+Steven B. Segletes
+steven.b.segletes.civ@mail.mil
+
+
+This work may be distributed and/or modified under the
+conditions of the LaTeX Project Public License, either version 1.3
+of this license or (at your option) any later version.
+The latest version of this license is in
+  http://www.latex-project.org/lppl.txt
+and version 1.3c or later is part of all distributions of LaTeX
+version 2005/12/01 or later.
+==================================================================
+tikz-3dplot  doc/latex/tikz-3dplot/README
+
+Package Name:  tikz-3dplot
+
+Author Name:  Jeff Hein
+
+License: LaTeX Project Public License
+
+Description: The tikz-3dplot package provides straightforward ways to define three-dimensional
+coordinate frames through which to plot in TikZ. The user can specify the orientation of the
+main coordinate frame, and use standard TikZ commands and coordinates to render their
+tikzfigure. A secondary coordinate frame is provided to allow rotations and translations with
+respect to the main coordinate frame. In addition, The tikz-3dplot package can also handle
+plotting user-specified functions in spherical polar coordinates, where both the radius and
+fill color can be expressed as parametric functions of polar angles.
+==================================================================
+tikz-bayesnet  doc/latex/tikz-bayesnet/README.rst
+
+BayesNet
+========
+
+TikZ library for drawing Bayesian networks, graphical models and (directed) factor
+graphs in LaTeX.
+
+Contents
+--------
+
+Provides the following node styles:
+
+* :code:`latent`
+
+* :code:`obs`
+
+* :code:`det`
+
+* :code:`const`
+
+* :code:`factor`
+
+* :code:`plate`
+
+* :code:`gate`
+
+Provides the following commands (note that any of the arguments can be
+empty):
+
+* :code:`\factor [options] {name} {caption} {inputs} {outputs}`
+
+* :code:`\plate [options] {name} {fitlist} {caption}`
+
+* :code:`\gate [options] {name} {fitlist} {inputs}`
+
+* :code:`\vgate {name} {fitlist-left} {caption-left} {fitlist-right}
+  {caption-right} {inputs}`
+
+* :code:`\hgate {name} {fitlist-top} {caption-top} {fitlist-bottom}
+  {caption-bottom} {inputs}`
+
+* :code:`\edge [options] {inputs} {outputs}`
+
+* :code:`\factoredge [options] {inputs} {factors} {outputs}`
+
+Usage
+-----
+
+Install the package by copying tikzlibrarybayesnet.code.tex to your
+LaTeX system or copy the file into projects that are using it.  To use
+the library in your LaTeX file
+
+.. code-block:: python
+
+   \usepackage{tikz}
+   \usetikzlibrary{bayesnet}
+
+Compile the LaTeX example:
+
+.. code-block:: none
+
+   pdflatex example.tex
+
+and see the resulting PDF file example.pdf.
+
+Example
+-------
+
+.. figure:: http://i.imgur.com/CzNyk.png
+   :align: center
+   :alt: Bayesian network.
+
+   PCA model as a Bayesian network and a directed factor graph.
+
+.. figure:: http://i.imgur.com/CBZqL.png
+   :align: center
+   :alt: Citation influence model
+
+   Directed factor graph of the citation influence model.
+
+
+Related projects
+----------------
+
+This library is derived from a technical report "Directed Factor Graph
+Notation for Generative Models" and the accompanying TikZ macros by
+Laura Dietz 2010 (http://people.cs.umass.edu/~dietz/).
+
+GraphViz (http://www.graphviz.org/) is a more general open source
+graph visualization software.  It uses DOT file format to describe the
+structure of the graph.  The DOT file can be converted to LaTeX using
+:code:`dot2tex` (http://www.fauskes.net/code/dot2tex/).
+
+UAI (http://graphmod.ics.uci.edu/uai08/FileFormat) is a simple text
+file format to describe Markov networks. The UAI file format can be
+converted to DOT file format using :code:`uai2dot`
+(https://github.com/drewfrank/uai2dot).
+
+License
+-------
+
+| Copyright (C) 2010-2011 Laura Dietz
+| Copyright (C) 2012 Jaakko Luttinen jaakko.luttinen@aalto.fi
+
+This work may be distributed and/or modified under the conditions of
+the LaTeX Project Public License, either version 1.3 of this license
+or (at your option) any later version.  The license is in the file
+LICENSE_LPPL and the latest version of this license is in
+http://www.latex-project.org/lppl.txt and version 1.3 or later is part
+of all distributions of LaTeX version 2005/12/01 or later.
+
+This work is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your
+option) any later version.  This work is distributed in the hope that
+it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+the GNU General Public License for more details.  See the license in
+the file LICENSE_GPL or visit <http://www.gnu.org/licenses/>.

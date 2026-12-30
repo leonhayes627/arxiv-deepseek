@@ -92,6 +92,27 @@ export function nativeCompatibility(text: string, notes: string[]) {
   if (at < 0) return text
   let early = '', late = ''
   if (/\bthmtools\b/.test(preamble) && !preamble.includes('\\ArxivZhCounterAlias')) early += theoremAliases
+  // Keep the text block fixed. The journal's logo and rule need a
+  // taller header than the 5.1pt reserved in some releases of ieeetj.
+  if (/\\documentclass\s*(?:\[[^\]]*\]\s*)?\{ieeetj\}/.test(preamble) &&
+      !preamble.includes('\\headheight')) {
+    late += '\\AtBeginDocument{\\ifdim\\headheight<20pt\\ifdim\\headsep>24pt' +
+      '\\addtolength{\\headheight}{14pt}\\addtolength{\\headsep}{-14pt}\\fi\\fi}\n'
+  }
+  // The parfill option reserves the last three em of every paragraph.
+  // Let long references use that space without changing the main prose.
+  if (/\\usepackage\s*\[[^\]]*\bparfill\b[^\]]*\]\s*\{parskip\}/.test(preamble) &&
+      /\bbiblatex\b/.test(preamble) && !preamble.includes('\\AtBeginBibliography')) {
+    late += '\\ifdefined\\AtBeginBibliography\\AtBeginBibliography{\\parfillskip=0pt plus 1fil\\relax' +
+      '\\rightskip=0pt plus 1.2em\\relax}\\fi\n'
+  }
+  // With upquote, listings requests a straight quote in a typewriter
+  // font. OT1 has this glyph in the typewriter slot, not the roman one.
+  if (/\bupquote\b/.test(preamble) && /\blistings\b/.test(preamble) &&
+      !preamble.includes('OT1\\string\\textquotedbl')) {
+    late += '\\makeatletter\\@ifundefined{OT1\\string\\textquotedbl}' +
+      '{\\DeclareTextCommand{\\textquotedbl}{OT1}{{\\ttfamily\\char34\\relax}}}{}\\makeatother\n'
+  }
   // Some old LNCS classes define \url as plain text, preventing breaks
   // even at slashes. Use the author's configuration when one exists.
   if (/\\documentclass\s*(?:\[[^\]]*\])?\s*\{llncs\}/.test(preamble) &&

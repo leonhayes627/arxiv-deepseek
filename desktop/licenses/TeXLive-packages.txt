@@ -113,6 +113,7 @@ dblfloatfix  r77682  lppl1.3
 decorule  r77682  lppl1.3
 dehyph  r48599  lppl1
 diagbox  r77682  lppl1.3
+dirtytalk  r20520  pd
 doclicense  r77682  cc0 lppl1.3c
 doi  r79461  lppl
 doublestroke  r77682  other-free
@@ -160,6 +161,7 @@ figureversions  r79461  lppl1.3c
 filecontents  r77682  lppl1.3c
 filehook  r77682  lppl1.3c
 filemod  r77682  lppl1.3
+fira  r77682  ofl lppl
 firstaid  r80868  lppl1.3c
 float  r79618  lppl1
 floatflt  r77682  lppl1.3
@@ -254,6 +256,7 @@ linguex  r79618  lppl1
 lipsum  r77682  lppl1.3
 listings  r77682  lppl1.3c
 listingsutf8  r79461  lppl1.3
+listofitems  r77682  lppl1.3c
 lm  r77682  gfl
 lm-math  r67718  gfl
 logreq  r53003  lppl1.3
@@ -327,6 +330,7 @@ overpic  r79813  lppl1.3
 palatino  r77161  gpl
 paralist  r79618  lppl1
 parskip  r77682  lppl1.3c
+pbalance  r79618  lppl1.3c
 pbox  r77682  gpl2
 pdfcol  r79618  lppl1.3c
 pdfcomment  r79390  lppl1.3c
@@ -379,8 +383,11 @@ sidecap  r77682  lppl1.3
 sidenotes  r77682  lppl1.3
 silence  r77682  lppl
 siunitx  r81391  lppl1.3c
+snapshot  r77682  lppl1.3c
 soul  r79461  lppl1.3
+spverbatim  r79618  lppl1.3c
 srcltx  r79618  pd
+stackengine  r75878  lppl1.3
 standalone  r77682  lppl1.3
 stix  r79618  ofl lppl1.3
 stmaryrd  r77682  lppl
@@ -416,6 +423,8 @@ thmtools  r77682  lppl1.3c
 threeparttable  r77682  other-free
 threeparttablex  r79618  lppl1.3
 thumbpdf  r79461  lppl1.3
+tikz-3dplot  r79461  lppl1.3
+tikz-bayesnet  r38295  lppl1.3
 tikz-cd  r77682  lppl1.3
 tikz-dependency  r79618  lppl1.3c gpl2
 tikz-qtree  r26108  gpl

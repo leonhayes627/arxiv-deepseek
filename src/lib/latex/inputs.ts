@@ -295,6 +295,16 @@ function resolveInput(file: FileInput, definitions: InputDefinitions): FileInput
   return { ...file, target, directory, dynamic: computed.test((directory ?? '') + target) }
 }
 
+// A parameterless float can define a local path builder inside the
+// environment. Its escaped ##1 is the inner command's argument. Only
+// recognise literal file-path templates. A dynamic caption, parameter
+// of the outer macro or arbitrary nested code must remain opaque.
+function fixedFloatText(body: string) {
+  if (!/#[1-9]/.test(body)) return true
+  const paths = /\\(?:re)?newcommand\s*\{\s*\\[A-Za-z]{1,64}\s*\}\s*\[\s*1\s*\]\s*\{[\w./-]{0,512}##1[\w./-]{0,96}\}/g
+  return !/#[1-9]/.test(body.replace(paths, ''))
+}
+
 /** Some submissions store complete floats in a separate declarations
  * file. Expose only a parameterless, unambiguous definition followed by
  * a direct invocation in the document. An unused example must stay local. */
@@ -311,7 +321,7 @@ export function floatMacroEvents(file: string, source: string, exists?: FileExis
     if (entry) {
       const body = entry.body
       const literal = !braces && !entry.args && /^(?:newcommand|def|gdef)$/.test(name) &&
-        body.length < 131072 && !/#[1-9]/.test(body) && /\\caption(?:of)?\b/.test(body) &&
+        body.length < 131072 && fixedFloatText(body) && /\\caption(?:of)?\b/.test(body) &&
         /^\s*(?:\\renewcommand\s*\{\\[A-Za-z]+\}\s*\{(?:[^{}]|\{[^{}]{0,48}\}){1,96}\}\s*){0,12}\\begin\s*\{(?:figure|table)\*?\}/.test(body) &&
         /\\end\s*\{(?:figure|table)\*?\}\s*$/.test(body)
       result.push({ file, start, name: entry.name, kind: literal ? 'definition' : 'other' })

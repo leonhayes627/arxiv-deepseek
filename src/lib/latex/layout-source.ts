@@ -183,7 +183,7 @@ function closePanelGaps(text: string, source: string, edits: Edit[]) {
     const previous = tied.at(-1)
     const gap = (a: Panel, b: Panel) => {
       if (a.basis !== b.basis || b.start - a.end > 128) return 0
-      const tie = /^(%?\r?\n[ \t]*)?~(%?\r?\n[ \t]*)?$/.exec(source.slice(a.end, b.start))
+      const tie = /^(%?\r?\n[ \t]*)?~(?:[ \t]*(%?\r?\n[ \t]*))?$/.exec(source.slice(a.end, b.start))
       return tie ? 1 + Number(/^\r?\n/.test(tie[1] ?? '')) + Number(/^\r?\n/.test(tie[2] ?? '')) : 0
     }
     if (previous && !gap(previous, panel)) tied.length = 0
@@ -198,9 +198,12 @@ function closePanelGaps(text: string, source: string, edits: Edit[]) {
     for (const part of parts) {
       const body = text.slice(part.start, part.end)
       const options = /\\includegraphics\*?\s*\[([^\]#]{1,1024})\]/.exec(body)?.[1]
+      // Fixed-height pictures are also capped to the local line width
+      // by the graphics hook. Preserve the height and the aspect ratio.
+      const fixedHeight = options && /^\s*height\s*=\s*[\d.]+(?:mm|cm|pt|in)\s*$/.test(options)
       if (part.widthAt < 0 || !options || body.split('\\includegraphics').length !== 2 ||
-          !/(?:^|,)\s*width\s*=\s*(?:1(?:\.0+)?|0?\.\d+)?\s*\\(?:line|column|text)width\s*(?:,|$)/.test(options) ||
-          /(?:^|,)\s*(?:scale|angle|height|totalheight)\s*=/.test(options) ||
+          !fixedHeight && (!/(?:^|,)\s*width\s*=\s*(?:1(?:\.0+)?|0?\.\d+)?\s*\\(?:line|column|text)width\s*(?:,|$)/.test(options) ||
+          /(?:^|,)\s*(?:scale|angle|height|totalheight)\s*=/.test(options)) ||
           /#\d|\\(?:hspace|hskip|llap|rlap|put|smash|makebox|kern)\b/.test(body)) return
     }
     const spaces = parts.slice(1).reduce((n, p, i) => n + gap(parts[i], p), 0)
@@ -266,6 +269,22 @@ function closePanelGaps(text: string, source: string, edits: Edit[]) {
       rows[stack.length] = []
       continue
     }
+    // Two full-width subtables sometimes use a phantom word as a
+    // spacer plus a compensating negative offset. Both are font-dependent.
+    if (last && row.length === 1 && panel.name === 'subtable' && last.name === panel.name &&
+        !stack.length && floats.length === 1 && last.basis === 'linewidth' && panel.basis === last.basis &&
+        Math.abs(last.ratio + panel.ratio - 1) < 1e-6 && panel.start - last.end < 128) {
+      const gap = source.slice(last.end, panel.start)
+      const left = /\\begin\{table\*?\}(?:\[[!htbp ]*\])?\s*(\\hspace\{-\d+(?:\.\d+)?em\})\s*$/.exec(
+        source.slice(Math.max(0, last.start - 160), last.start))
+      if (left && /^\s*\\phantom\{([a-zA-Z])\1{1,19}\}\s*$/.test(gap)) {
+        const start = last.start - left[0].length + left[0].indexOf(left[1])
+        edits.push({ start, end: start + left[1].length, text: '\\centering' },
+          { start: last.end, end: panel.start, text: '\\ignorespaces' + gap.replace(/\\phantom\{[a-zA-Z]+\}/, '\\hfill') })
+        rows[stack.length] = []
+        continue
+      }
+    }
     // A line of explicit ties between two full-row minipages adds
     // non-shrinkable glue. Remove only the ties, never a real comment
     // or a forced break, and keep the source line count unchanged.
@@ -279,10 +298,28 @@ function closePanelGaps(text: string, source: string, edits: Edit[]) {
         continue
       }
     }
+    // A near-full row of minipages starting a new paragraph inherits
+    // \parindent. Remove that indent only for an explicitly joined row.
+    if (last && !stack.length && !floats.length && panel.name === 'minipage' && panel.basis === 'linewidth' &&
+        last.name === panel.name && last.basis === panel.basis && panel.start - last.end < 80 &&
+        /^%\r?\n[ \t]*$/.test(source.slice(last.end, panel.start)) &&
+        /\n[ \t]*\r?\n[ \t]*$/.test(source.slice(Math.max(0, row[0].start - 80), row[0].start))) {
+      const total = row.reduce((n, p) => n + p.ratio, panel.ratio)
+      if (total >= .98 && total <= 1.000001 &&
+          /^[ \t]*\r?\n[ \t]*\r?\n/.test(source.slice(panel.end, panel.end + 80))) {
+        // parskip[parfill] can reserve three em even on an otherwise
+        // exact-fit row. Reset it inside this paragraph only.
+        edits.push({ start: row[0].start, end: row[0].start, text: '\\begingroup\\parfillskip=0pt plus 1fil\\relax\\noindent' },
+          { start: panel.end, end: panel.end, text: '\\par\\endgroup' })
+        rows[stack.length] = []
+        continue
+      }
+      if (total < .98 && row.length < 15) { row.push(panel); continue }
+    }
     const plain = /^[ \t]*(?:\r?\n[ \t]*)?$/
     const join = /^[ \t]*(?:\r?\n[ \t]*)?(?:\\hfill\b[ \t]*(?:\r?\n[ \t]*)?)*$/
     if (last && (last.name !== panel.name || last.basis !== panel.basis || panel.start - last.end > 200 ||
-      !(local ? join.test(text.slice(last.end, panel.start)) : plain.test(source.slice(last.end, panel.start))))) row = []
+      !(local || (floats.length === 1 && panel.name === 'subtable') ? join.test(text.slice(last.end, panel.start)) : plain.test(source.slice(last.end, panel.start))))) row = []
     row.push(panel)
     rows[stack.length] = row
     const total = row.reduce((sum, p) => sum + p.ratio, 0)
@@ -350,6 +387,49 @@ function trimSubfigureSpace(masked: string, source: string, edits: Edit[]) {
       if (gap && !gap.startsWith('%')) edits.push({ start: half.edit.end + 1, end: half.edit.end + 1, text: '\\ignorespaces' })
       half = undefined
     } else half = { edit, basis }
+  }
+}
+
+function fitFixedPanels(masked: string, source: string, edits: Edit[]) {
+  // A full-width parbox plus its frame is wider than its parent by
+  // twice the padding and rule. Use the current dimensions, not constants.
+  for (const m of masked.matchAll(/\\noindent\s*\\fbox\s*\{\s*\\parbox\s*\{\s*(\\(?:text|column|line)width)\s*\}/g)) {
+    const start = m.index + m[0].lastIndexOf(m[1])
+    if (source.startsWith(m[1], start)) edits.push({ start, end: start + m[1].length,
+      text: '\\dimexpr\\linewidth-2\\fboxsep-2\\fboxrule\\relax' })
+  }
+  // One centered grid in a single-column float can still specify half
+  // the two-column text width, which includes half the column separator.
+  for (const m of masked.matchAll(/\\begin\s*\{figure\}(?:\s*\[[!htbp]+\])?\s*\\centering\s*\\parbox(?:\[[btc]\])?\s*\{\s*(0?\.5\\textwidth)\s*\}\s*(?=\{)/g)) {
+    const body = readBraceGroup(source, m.index + m[0].length)
+    if (!body || body.end - body.cs > 32768 || !/^\s*\\caption\b/.test(masked.slice(body.end, body.end + 96))) continue
+    const grid = masked.slice(body.cs, body.ce)
+    if (!/\\begin\{tabular\}/.test(grid) || !grid.includes('\\includegraphics')) continue
+    const start = m.index + m[0].lastIndexOf(m[1])
+    edits.push({ start, end: start + m[1].length, text: '\\ifdim\\linewidth<\\textwidth\\linewidth\\else ' + m[1] + '\\fi' })
+  }
+  // tabularx distributes inter-column padding only when it has X columns.
+  // Use its own allocator for uniform paragraph grids with no other columns.
+  const grid = /\\begin\s*\{tabularx\}\s*\{\s*\\(?:text|line|column)width\s*\}\s*\{((?:\s*p\{\s*0?\.\d{1,5}\\(?:text|line|column)width\s*\}){2,16})\}/g
+  for (const m of masked.matchAll(grid)) {
+    const cols = m[1].match(/p\{[^{}]+\}/g)!
+    const ratio = parseFloat(cols[0].slice(2))
+    if (new Set(cols).size !== 1 || cols.length * ratio < .89 || cols.length * ratio > 1.001) continue
+    const start = m.index + m[0].lastIndexOf(m[1])
+    if (!source.startsWith(m[1], start) || /\\(?:renewcommand|def)\s*\{?\\tabularxcolumn\b/.test(masked)) continue
+    edits.push({ start, end: start + m[1].length, text: m[1].replace(/p\{[^{}]+\}/g, 'X') })
+  }
+  // Multirow measures its cell against the nominal row struts, ignoring
+  // the extra height of an embedded amsmath cases block.
+  for (const m of masked.matchAll(/\\begin\{adjustbox\}\s*\{max width=[^{}]{1,48}\}\s*(?=\\begin\{tabular\})/g)) {
+    const start = m.index + m[0].length
+    const end = masked.indexOf('\\end{tabular}', start)
+    if (end < 0 || end - start > 8192) continue
+    const body = masked.slice(start, end)
+    if (/\\multirow\{3\}\{\*\}\{\s*\$[^$\n]{0,48}\\begin\{cases\*?\}/.test(body) &&
+        !/\\arraystretch\b/.test(masked.slice(Math.max(m.index - 144, 0), end))) {
+      edits.push({ start, end: start, text: '\\renewcommand{\\arraystretch}{1.32}' })
+    }
   }
 }
 
@@ -780,7 +860,7 @@ function singleImageGap(source: string, code: string, start: number, env: string
  * the final lines of text. Keep rigid [H] placements and macro definitions
  * intact. Only the separate single-image check handles interior gaps. */
 function floatMargins(source: string, edits: Edit[]) {
-  if (!source.includes('\\vspace')) return
+  if (!source.includes('\\vspace') && !source.includes('\\vskip')) return
   const code = activeSource(source)
   const declaration = declarationReader(code)
   const token = /\\([A-Za-z@]+|.)/g
@@ -800,6 +880,7 @@ function floatMargins(source: string, edits: Edit[]) {
   if (!before.size && !code.includes('\\includegraphics')) return
   const used = new Set<Edit>()
   let active: string | undefined
+  let opening = -1
   for (let m; (m = token.exec(code));) {
     const end = declaration(m[1], token.lastIndex)
     if (end !== undefined) { token.lastIndex = end; continue }
@@ -809,11 +890,29 @@ function floatMargins(source: string, edits: Edit[]) {
     if (!match) continue
     if (m[1] === 'begin') {
       active = /^\s*\[[^\]]{0,16}H/.test(code.slice(env.lastIndex, env.lastIndex + 64)) ? undefined : match[1]
+      opening = env.lastIndex
+      // A large negative skip tuned for an English page can lift the
+      // image over paragraphs above the float after translation.
+      if (active?.startsWith('figure')) {
+        const top = /^(?:\s*\[[!htbp]+\])?\s*(\\vskip[ \t]*-[ \t]*(\d{1,4}(?:\.\d+)?)[ \t]*(em|pt|mm|cm|in))\s*\\(?:centering|includegraphics)\b/.exec(code.slice(opening, opening + 448))
+        if (top && Number(top[2]) * ({ em: 10, pt: 1, mm: 2.84, cm: 28.4, in: 72 }[top[3]] ?? 0) >= 12) {
+          const start = opening + top[0].indexOf(top[1])
+          if (source.startsWith(top[1], start)) edits.push({ start, end: start + top[1].length, text: '\\relax' })
+        }
+      }
       if (active === 'figure*') wideImageMargins(source, code, env.lastIndex, edits)
       if (active?.startsWith('figure')) singleImageGap(source, code, env.lastIndex, active, edits)
       const edit = before.get(m.index)
       if (active && edit) used.add(edit)
     } else if (active === match[1]) {
+      // Space removed below the caption also shrinks the measured float,
+      // letting the next table cover its last line.
+      const tail = before.get(m.index)
+      if (tail && active.startsWith('table') && opening >= 0 &&
+          /\\caption\b/.test(code.slice(opening, tail.start)) &&
+          /\\vspace\*?\s*\{\s*-\s*(?:0?\.[2-9]\d*in|[1-9]\d*in|[1-9]\d+pt|[1-9]\d*em)\s*\}/.test(source.slice(tail.start, tail.end))) {
+        used.add(tail)
+      }
       const edit = after.get(env.lastIndex)
       if (edit) used.add(edit)
       active = undefined
@@ -1008,6 +1107,7 @@ export function layoutSource(source: string, amsInMain = false) {
   fitCenteredGraphics(masked, source, edits)
   trimSubfigureSpace(masked, source, edits)
   fitDenseTables(masked, edits)
+  fitFixedPanels(masked, source, edits)
   fitLegacyBoxes(masked, source, edits)
   if (amsInMain || ams.test(masked)) reserveEquationTags(masked, source, edits)
   for (const m of masked.matchAll(/\\parbox(?=\s*\{(?:#\d|\\[a-zA-Z@]+|[\d.]+(?:cm|in|pt|em|mm))\}\s*\{\s*\\(?:raggedright|raggedleft|begin\{flush(?:left|right)\}))/g)) {

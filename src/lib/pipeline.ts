@@ -12,13 +12,13 @@ import { compilePaper, installedEngines, missingDependency, blockedRepair } from
 import { auditPdf } from './latex/pdf-audit'
 import { referenceWarnings } from './latex/layout-log'
 import { layoutDiagnostics } from './latex/float-layout'
-import { graphicResolver } from './latex/graphics'
+import { graphicResolver, pdfBoxResolver } from './latex/graphics'
 import { prepareEps } from './latex/eps'
 import {
   canOmitNiceMatrix, canOmitSecondaryLatin, niceMatrixVersionError, omitNiceMatrixDeclaration, omitSecondaryLatin,
 } from './latex/optional-package'
 import { usesAmsMath } from './latex/layout-source'
-import { injectChinese, localizeStyle, sanitizePreamble, withChineseHighlight } from './latex/preamble'
+import { injectChinese, localizeStyle, mixedSubfigures, sanitizePreamble, withChineseHighlight } from './latex/preamble'
 import { repairTranslations } from './latex/repair'
 import { prepareSegments, translatedTitle } from './latex/segments'
 import { codeLabel, modelSettingLabel, strayCodeText } from './latex/identifiers'
@@ -1280,12 +1280,14 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
 
     const root = joinSplitMain(main.rel, sources.get(main.rel) ?? '', name => sources.get(name))
     const amsInMain = usesAmsMath(root)
+    const mixedPanels = mixedSubfigures(root)
     const graphics = await prepareEps(buildDir, files, signal)
     if (graphics.converted) {
       state.notes ??= []
       state.notes.push('已在本地将 ' + graphics.converted + ' 幅 PostScript 插图转换为矢量 PDF。')
     }
     const resolveGraphics = graphicResolver(graphics.files, main.rel, root)
+    const correctBoxes = pdfBoxResolver(buildDir, graphics.files, main.rel, signal)
     const buildMacros = collectMacroSpecs(sources.values())
     const highlight = buildMacros.get('hl')?.mode === 'highlight' && all.some(row =>
       row.status === 'done' && row.tokens.some(t => t.raw === '\\hl{') && row.zhLatex && /\p{Script=Han}/u.test(row.zhLatex))
@@ -1296,14 +1298,16 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       if (source !== undefined) return assembleWithMap(source, byFile.get(rel) ?? [], highlight).text
     }
     const writeBuild = async () => {
-      let recovered = 0
+      let recovered = 0, resized = 0
       // 遍历所有 tex 文件（不只是有段落的）：纯 preamble 的子文件也含
       // \usepackage 和 \pdfminorversion，不清洗就会编译失败
       for (const rel of sources.keys()) {
         const entry = assemble(rel)!
         const assembled = rel === main.rel ? joinSplitMain(rel, entry, assemble) : entry
-        const { text, count } = resolveGraphics(explicitDisplays(assembled, buildMacros))
-        recovered += count
+        const fixed = resolveGraphics(explicitDisplays(assembled, buildMacros))
+        const { text, count } = await correctBoxes(fixed.text)
+        recovered += fixed.count
+        resized += count
         let finalText = text
         if (rel === main.rel) {
           const inj = injectChinese(text)
@@ -1318,7 +1322,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
           state.meta.docClass = main.docClass
         } else {
           // 子文件里也常有 \usepackage 和 \pdfminorversion，必须一并清洗
-          const sand = sanitizePreamble(text, amsInMain)
+          const sand = sanitizePreamble(text, amsInMain, mixedPanels || mixedSubfigures(text))
           finalText = sand.tex
           for (const n of sand.notes) {
             state.notes ??= []
@@ -1327,6 +1331,11 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
         }
         for (const adjust of adjustments) finalText = adjust(finalText)
         await fs.writeFile(path.join(buildDir, rel), finalText, 'utf8')
+      }
+      if (resized) {
+        const message = '已按 PDF 原图尺寸修正 ' + resized + ' 处过大的图片边框，保留裁切设置。'
+        state.notes ??= []
+        if (!state.notes.includes(message)) state.notes.push(message)
       }
       if (recovered) {
         const message = '已根据源码包修正 ' + recovered + ' 处图片路径的大小写或 EPS 转 PDF 后的文件名。'

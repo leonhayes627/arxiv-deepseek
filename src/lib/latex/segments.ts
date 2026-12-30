@@ -45,6 +45,28 @@ function namedSystem(text: string, meta: PaperMeta, names: Map<string, string>) 
   return new RegExp('\\b[Ww]e (?:introduce|present|propose|develop) ' + name + '\\b').test(meta.abstract ?? '')
 }
 
+// In older scans the space and letter of a word accent were part of
+// the prose. Move them into the marker only if both sides match exactly.
+// Never guess at a changed name or absorb a character from a user edit.
+function wordAccentCache(raw: RawSegment, old: Segment | null | undefined) {
+  if (!old?.zhPayload || raw.tokens.length !== old.tokens.length || raw.payload === old.payload) return old
+  let payload = old.payload, zhPayload = old.zhPayload
+  for (const [n, token] of raw.tokens.entries()) {
+    const prev = old.tokens[n]
+    if (token.raw === prev.raw) continue
+    if (token.kind !== 'cmd' || prev.kind !== 'cmd' || !/^\\[Huvckrbd][ \t]+[A-Za-z]$/.test(token.raw) ||
+        token.raw.slice(0, 2) !== prev.raw) return old
+    const marker = '⟦' + n + '⟧'
+    const before = marker + token.raw.slice(2)
+    if (!payload.includes(before) || !zhPayload.includes(before) ||
+        zhPayload.indexOf(marker) !== zhPayload.lastIndexOf(marker)) return old
+    payload = payload.replace(before, marker)
+    zhPayload = zhPayload.replace(before, marker)
+  }
+  if (payload !== raw.payload) return old
+  return { ...old, tokens: raw.tokens, payload, zhPayload }
+}
+
 // A saved edit may predate grouping an unbraced accent with its letter.
 // Keep its old placeholders only when the entire original signature matches.
 function cachedAccents(raw: RawSegment, old?: Segment | null): RawSegment {
@@ -224,8 +246,9 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       const origLatex = source.slice(raw.start, raw.end)
       const direct = previous.get(file + ':' + raw.start)
       const key = origLatex.trimEnd()
-      const old = direct?.origLatex?.trimEnd() === key ? direct :
+      const saved = direct?.origLatex?.trimEnd() === key ? direct :
         counts.get(key) === 1 ? candidates?.get(key) : undefined
+      const old = wordAccentCache(raw, saved)
       raw = cachedAccents(cachedFieldTokens(raw, old), old)
       for (const t of raw.tokens) {
         const name = /^\\([A-Za-z]+)(?:\{\})?$/.exec(t.raw)?.[1]
@@ -259,7 +282,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       }
       // Earlier scans classified several captions and cells as prose. This is
       // unambiguous at the original position, but never infer it after a move.
-      if (!old || (old.kind !== raw.kind && !(old === direct && old.origLatex === origLatex && old.kind === 'para' &&
+      if (!old || (old.kind !== raw.kind && !(saved === direct && old.origLatex === origLatex && old.kind === 'para' &&
         (raw.kind === 'caption' || raw.kind === 'cell'))) ||
         raw.payload !== old.payload || old.tokens.length !== raw.tokens.length ||
         raw.tokens.some((t, i) => t.raw !== old.tokens[i]?.raw)) return row

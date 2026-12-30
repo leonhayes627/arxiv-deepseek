@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
+import { privateRoot } from './tex-runtime'
 import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -15,14 +16,6 @@ import type { CompileError, CompileResult } from '../types'
  * CJK node and font handling required by our generated documents. */
 export const ENGINE = 'hjfy-pdflatex' as const
 export type TexEngine = typeof ENGINE
-
-function privateRoot(): string | undefined {
-  const selected = process.env.ARXIV_PDFTEX_ROOT
-  if (selected) return path.resolve(selected)
-  if (process.env.HJFY_BIN) return
-  const prepared = path.resolve('.cache', '_desktop', 'pdftex')
-  if (existsSync(path.join(prepared, 'texmf.cnf'))) return prepared
-}
 
 function systemTool(name: string) {
   const exe = process.platform === 'win32' ? name + '.exe' : name
@@ -533,9 +526,51 @@ async function compileAt(opts: CompileOptions, compilerCwd: string): Promise<Com
   if (!texExtension.test(mainFile) || !/^[^\\/:*?"<>|\r\n%-][^\\/:*?"<>|\r\n%]*$/.test(mainFile.replace(texExtension, ''))) {
     return { ok: false, rounds: 0, log: '', errors: [{ kind: 'other', message: '主文件名称不适合直接编译。' }] }
   }
-  const engine: TexEngine = opts.engine ?? ENGINE
   const jobName = await prepareOutputName(cwd, mainFile, opts.sourceFiles)
   const base = jobName ?? mainFile.replace(texExtension, '')
+  const file = path.join(cwd, base + '.bbl')
+  const original = await adaptBibliography(file)
+  try {
+    return await compilePasses(opts, compilerCwd, cwd, mainFile, base, jobName)
+  } finally {
+    if (original) await writeFileAtomic(file, original)
+  }
+}
+
+// biblatex 3.3 consumes a fourth entry field and a sixth refcontext
+// component. With 3.2 data this can silently print the entire author
+// database in the paper and leave every citation unresolved.
+export function upgradeBiblatex32(text: string) {
+  if (!/^% \$ biblatex auxiliary file \$\r?\n% \$ biblatex bbl format version 3\.2 \$\r?\n/.test(text)) return text
+  let count = 0
+  const converted = text.replace(/^([ \t]*\\entry\{[^{}\r\n]+\}\{[\w-]+\}\{(?:[^{}\r\n]|\{[^{}\r\n]*\})*\})(?=[ \t]*%?[ \t]*\r?$)/gm,
+    entry => { count++; return entry + '{}' })
+  // Do not convert just part of a mixed or nonstandard file.
+  if (!count || count !== text.match(/^[ \t]*\\entry\b/gm)?.length) return text
+  return converted.replace(/^([ \t]*\\datalist(?:\[[\w-]+\])?\{(?:[^/{}\r\n]*\/){4}[^/{}\r\n]*)\}/gm, '$1/global}')
+    .replace('biblatex bbl format version 3.2', 'biblatex bbl format version 3.3')
+}
+
+async function adaptBibliography(file: string) {
+  const root = privateRoot()
+  if (!root || process.env.ARXIV_TEXMF) return
+  const stat = await fs.lstat(file).catch(() => undefined)
+  if (!stat?.isFile() || stat.size > 8_000_000) return
+  const bytes = await fs.readFile(file)
+  const text = bytes.toString('utf8')
+  const converted = upgradeBiblatex32(text)
+  if (text === converted || !Buffer.from(text).equals(bytes)) return
+  // A separately installed release may still read the old format.
+  const style = path.join(root, 'texmf-dist', 'tex', 'latex', 'biblatex', 'biblatex.sty')
+  const packageText = await fs.readFile(style, 'utf8').catch(() => '')
+  if (!packageText.includes('\\def\\blx@bblversion{3.3}')) return
+  await writeFileAtomic(file, converted)
+  return bytes
+}
+
+async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: string, mainFile: string,
+  base: string, jobName?: string): Promise<CompileResult> {
+  const engine: TexEngine = opts.engine ?? ENGINE
   const logPath = path.join(cwd, `${base}.log`)
   const pdfFile = path.join(cwd, `${base}.pdf`)
 

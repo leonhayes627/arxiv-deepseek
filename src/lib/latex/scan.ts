@@ -66,11 +66,11 @@ const THEOREM_ENVS = new Set(['theorem', 'lemma', 'proposition', 'corollary', 'd
   'assumption', 'conjecture', 'problem', 'example', 'proof'])
 
 const BLOCK_ENVS = new Set([
-  'itemize', 'enumerate', 'description', 'list', 'table', 'table*', 'figure', 'figure*',
+  'itemize', 'itemize*', 'enumerate', 'enumerate*', 'description', 'description*', 'list', 'table', 'table*', 'figure', 'figure*',
   'tabular', 'tabular*', 'tabularx', 'tabulary', 'longtable', 'threeparttable',
   ...THEOREM_ENVS, 'abstract', 'center', 'flushleft', 'flushright', 'minipage', 'quote',
-  'quotation', 'verse', 'algorithm', 'algorithmic', 'algorithm2e', 'adjustbox',
-  'subfigure', 'subtable', 'multicols', 'framed', 'shaded', 'mdframed', 'tcolorbox',
+  'quotation', 'verse', 'algorithm', 'algorithm*', 'algorithmic', 'algorithm2e', 'algorithm2e*', 'adjustbox',
+  'subfigure', 'subtable', 'multicols', 'multicols*', 'framed', 'shaded', 'mdframed', 'tcolorbox',
   'wrapfigure', 'wraptable', 'wrapfloat', 'listing', 'listing*',
 ])
 
@@ -80,7 +80,7 @@ const BLOCK_ENVS = new Set([
  */
 const ENV_ARG_GROUPS: Record<string, number> = {
   tabular: 1, 'tabular*': 2, tabularx: 2, tabulary: 2, longtable: 1, array: 1,
-  minipage: 1, multicols: 1, list: 2, adjustbox: 1, subfigure: 1, subtable: 1,
+  minipage: 1, multicols: 1, 'multicols*': 1, list: 2, adjustbox: 1, subfigure: 1, subtable: 1,
   tcolorbox: 1, mdframed: 1, 'thebibliography': 1,
   wrapfigure: 2, wraptable: 2, wrapfloat: 3,
   textblock: 1, 'textblock*': 1,
@@ -143,6 +143,7 @@ const PROTECT_COMMANDS = new Set([
 /** 单字符转义（\% \& \# \_ \$ \{ \} 等）必须在这里吃掉 */
 const accentMark: Record<string, string> = {
   "'": '\u0301', '"': '\u0308', '\x60': '\u0300', '^': '\u0302', '~': '\u0303', '.': '\u0307',
+  H: '\u030b', u: '\u0306', v: '\u030c', c: '\u0327', k: '\u0328', r: '\u030a', b: '\u0331', d: '\u0323',
 }
 const PROTECT_SYMBOLS = new Set(['\\', '&', '~', '$', '%', '#', '_', '{', '}', ' '])
 
@@ -959,15 +960,21 @@ export function scanLatex(src: string, titleField = false,
         i = k
         continue
       }
-      // A control-symbol accent consumes the next Latin letter even
-      // without braces (e.g. Z\"urich). Keeping only the slash command
-      // lets translation attach a font accent to the next Chinese glyph.
+      // TeX consumes a base letter after both Z\"urich and Erd\H os.
+      // Preserve whitespace inside a control-word accent. A redefined
+      // command or a braced argument stays on the usual macro path.
       const combining = name.length === 1 && accentMark[name]
-      if (combining && /^[A-Za-z]$/.test(src[end] ?? '') && !macros.has(name)) {
-        if (!active && titleField) beginSpan(i, 'title')
-        if (active) pushProtected(src.slice(i, end + 1), 'cmd', (src[end] + combining).normalize())
-        i = end + 1
-        continue
+      if (combining && !macros.has(name)) {
+        const word = /[A-Za-z]/.test(name)
+        let base = end
+        if (word) while (src[base] === ' ' || src[base] === '\t') base++
+        const glyph = ((src[base] ?? '') + combining).normalize()
+        if (/^[A-Za-z]$/.test(src[base] ?? '') && (!word || (base > end && glyph.length === 1))) {
+          if (!active && titleField) beginSpan(i, 'title')
+          if (active) pushProtected(src.slice(i, base + 1), 'cmd', glyph)
+          i = base + 1
+          continue
+        }
       }
       // 单字符转义：\$ \% \& \# \_ \{ \} 等
       if (name.length === 1 && PROTECT_SYMBOLS.has(name)) {
@@ -1041,8 +1048,8 @@ export function scanLatex(src: string, titleField = false,
           // 吃掉环境自带的必选参数（列格式等），否则会被当正文翻译
           let argEnd = g.end
           if (name === 'begin' && BLOCK_ENVS.has(env)) {
-            const afterSpace = argEnd + (src.slice(argEnd).match(/^[ \t]*/)?.[0].length ?? 0)
-            argEnd = readOptional(src, afterSpace) ?? argEnd
+            // enumitem accepts options across line breaks and TeX comments.
+            argEnd = readOptional(src, argumentStart(src, argEnd)) ?? argEnd
           }
           const nArgs = name === 'begin' && env !== 'tcolorbox' && env !== 'mdframed' ? ENV_ARG_GROUPS[env] ?? 0 : 0
           for (let n = 0; n < nArgs; n++) {
@@ -1091,7 +1098,7 @@ export function scanLatex(src: string, titleField = false,
           // options out of the text stream. Preserve square brackets in
           // translated titles using the same grouping as for subfigures.
           if (inDoc && name === 'begin' && THEOREM_ENVS.has(env) && argEnd > g.end) {
-            const cs = src.indexOf('[', g.end) + 1
+            const cs = argumentStart(src, g.end) + 1
             const content = src.slice(cs, argEnd - 1)
             if (content.length <= 1500 && !/\\(?:label|begin|end|input|include)\b|[=#]/.test(content)) {
               const sub = scanLatex(content, false, undefined, macros, depth + 1, exists)
@@ -1330,7 +1337,9 @@ export function scanLatex(src: string, titleField = false,
           const group = readBraceGroup(visible, end + heading[0].length)
           if (group && visible[group.ce] === '}') {
             const body = visible.slice(group.cs, group.ce)
-            if (/\\caption(?:of)?\b/.test(body) && !/#[1-9]/.test(body)) {
+            // floatMacroEvents already checked a called float, including
+            // local path builders with an escaped parameter (##1).
+            if (/\\caption(?:of)?\b/.test(body) && (printed || !/#[1-9]/.test(body))) {
               flushSpan(i)
               appendCaption(group.cs, group.ce, false, true)
               i = group.end

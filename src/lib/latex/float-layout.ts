@@ -242,6 +242,24 @@ export const floatLayout = String.raw`
 % the actual box, with its caption, before the output routine measures it.
 \def\az@fitfloat{%
   \az@maxheight=.97\textheight
+  % In a single column a nearly full-page [!h] figure can strand an
+  % appendix heading on an empty page. Reserve the measured heading
+  % and both separators, only when the full figure can stay readable.
+  \if@twocolumn\else
+    \ifdefined\@fps
+      \edef\az@here{\detokenize{!h}}\edef\az@heretoo{\detokenize{h!}}%
+      \edef\az@placement{\expandafter\detokenize\expandafter{\@fps}}%
+      \ifx\az@placement\az@heretoo\let\az@here\az@heretoo\fi
+      \ifx\az@placement\az@here
+        \ifdim\pagetotal>0pt\ifdim\pagetotal<.12\textheight
+          \@tempdima=\dimexpr\textheight-\pagetotal-2\intextsep-1.5\baselineskip\relax
+          \ifdim\@tempdima>.82\textheight\ifdim\@tempdima<\az@maxheight
+            \az@maxheight=\@tempdima
+          \fi\fi
+        \fi\fi
+      \fi
+    \fi
+  \fi
   \if@twocolumn
     % Two-column output routines need room for the text/float separator
     % even on some pages containing only a double-column float.
