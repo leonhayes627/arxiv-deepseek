@@ -89,8 +89,8 @@ test('不能确认所有行和列的对应关系时不分块，也不改星号�
   ]) assert.equal(layoutSource(raw), raw)
 })
 
-test('XeLaTeX 宽栏排出三个数据块且只编号一次，窄栏仍使用原表', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 宽栏排出三个数据块且只编号一次，窄栏仍使用原表', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-groups-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -106,7 +106,7 @@ test('XeLaTeX 宽栏排出三个数据块且只编号一次，窄栏仍使用原
       tex`\clearpage\typeout{AZCOUNT:\thetable:\thefigure}\end{document}`,
     ].join('\n')
     await fs.writeFile(path.join(dir, name + '.tex'), src)
-    const run = await runLatex('xelatex', dir, name + '.tex', { draft: true, enableInstaller: false })
+    const run = await runLatex('hjfy-pdflatex', dir, name + '.tex', { draft: true })
     const log = await fs.readFile(path.join(dir, name + '.log'), 'utf8')
     if (log.includes('AZSKIP-BOOKTABS')) return t.skip('需要 booktabs 宏包')
     assert.equal(run.code, 0, run.stdout.slice(-850))

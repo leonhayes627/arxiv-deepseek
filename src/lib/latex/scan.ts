@@ -141,6 +141,9 @@ const PROTECT_COMMANDS = new Set([
 ])
 
 /** 单字符转义（\% \& \# \_ \$ \{ \} 等）必须在这里吃掉 */
+const accentMark: Record<string, string> = {
+  "'": '\u0301', '"': '\u0308', '\x60': '\u0300', '^': '\u0302', '~': '\u0303', '.': '\u0307',
+}
 const PROTECT_SYMBOLS = new Set(['\\', '&', '~', '$', '%', '#', '_', '{', '}', ' '])
 
 // TeX primitives accept dimensions without braces. Protect a complete glue
@@ -280,8 +283,7 @@ function panelProse(src: string, cs: number, ce: number) {
 
 /** An optional short caption and simple font wrappers still display the
  * parameter. Never expose a parameter reused as an image path or label. */
-function captionParameters(body: string, count: number, optional: boolean) {
-  const indexes: number[] = []
+function* captionGroups(body: string) {
   for (const m of body.matchAll(/\\(captionof|subcaption|caption)(?![A-Za-z@])\*?/g)) {
     let pos = argumentStart(body, m.index + m[0].length)
     if (m[1] === 'captionof') {
@@ -293,6 +295,13 @@ function captionParameters(body: string, count: number, optional: boolean) {
     if (short) pos = argumentStart(body, short)
     const group = readBraceGroup(body, pos)
     if (!group || body[group.ce] !== '}') continue
+    yield group
+  }
+}
+
+function captionParameters(body: string, count: number, optional: boolean) {
+  const indexes: number[] = []
+  for (const group of captionGroups(body)) {
     const text = body.slice(group.cs, group.ce)
       .replace(/^\s*\\(?:tiny|scriptsize|footnotesize|small|normalsize)\b\s*/, '')
       .replace(/\\(?:textbf|textit|textrm|emph|textsf)\s*\{\s*(#[1-9])\s*\}/g, '$1')
@@ -442,7 +451,7 @@ export function collectMacroSpecs(files: Iterable<string>) {
           ? 'inline-math'
         : /^\\ensuremath\b/.test(body) && !/\\(?:caption|subcaption)\b/.test(body)
           ? 'protect'
-          : !option && body === '#' + count ? 'last'
+          : (!option || count > 1) && body === '#' + count ? 'last'
             : !option && count === 1 && (
               /^\\(?:textbf|textit|textsl|textsf|textrm|emph|underline|textsc)\s*\{\s*#1\s*\}$/.test(body) ||
               /^\\textcolor\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*\{\s*#1\s*\}$/.test(body) ||
@@ -668,7 +677,8 @@ export function titleText(source: string, stripNotes = true) {
 
 export function scanLatex(src: string, titleField = false,
   onDisplay?: (start: number, end: number, env: string, body: string) => void,
-  macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists, panelLiterals?: PanelLiteral[]): ScanResult {
+  macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists, panelLiterals?: PanelLiteral[],
+  printedFloats?: ReadonlySet<number>): ScanResult {
   if (depth > 24) return { segments: [], authors: [], warnings: ['嵌套层级过深，保留原文。'] }
   const lineStarts = buildLineStarts(src)
   const warnings: string[] = []
@@ -733,11 +743,17 @@ export function scanLatex(src: string, titleField = false,
     /^(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge|bfseries|itshape)$/.test(name)
 
   const appendCaption = (cs: number, ce: number, optional = false, embedded = false) => {
-    const sub = scanLatex(src.slice(cs, ce), false, undefined, macros, depth + 1, exists)
+    const fragment = src.slice(cs, ce)
+    const sub = scanLatex(fragment, false, undefined, macros, depth + 1, exists)
+    // A leading label followed by a percent/newline can split the next
+    // sentence into a separate paragraph. Check its exact printed range.
+    const captions = embedded && fragment.length <= 131072 && fragment.includes('\\caption')
+      ? [...captionGroups(activeSource(fragment, exists))] : []
     for (const row of sub.segments) {
       const cell = embedded && row.kind === 'cell' && (isExplanatoryCell(src.slice(row.start + cs, row.end + cs)) ||
         !!codedColumn(row.payload, src, row.start + cs))
-      if (embedded && row.kind !== 'caption' && !cell) continue
+      if (embedded && row.kind !== 'caption' && !cell &&
+          !(row.kind === 'para' && captions.some(g => g.cs <= row.start && row.end <= g.ce))) continue
       // A, B, … are referenced as keys by the surrounding prose. Merge
       // each with its own spacing token so neither can be translated away.
       if (cell && /^[A-Z]⟦0⟧ /.test(row.payload) && /^\\[;,]$/.test(row.tokens[0]?.raw ?? '')) {
@@ -941,6 +957,16 @@ export function scanLatex(src: string, titleField = false,
         if (active && (titleField || braceStack.length > 0)) pushProtected(src.slice(i, k), 'align', ' ')
         else flushSpan(i)
         i = k
+        continue
+      }
+      // A control-symbol accent consumes the next Latin letter even
+      // without braces (e.g. Z\"urich). Keeping only the slash command
+      // lets translation attach a font accent to the next Chinese glyph.
+      const combining = name.length === 1 && accentMark[name]
+      if (combining && /^[A-Za-z]$/.test(src[end] ?? '') && !macros.has(name)) {
+        if (!active && titleField) beginSpan(i, 'title')
+        if (active) pushProtected(src.slice(i, end + 1), 'cmd', (src[end] + combining).normalize())
+        i = end + 1
         continue
       }
       // 单字符转义：\$ \% \& \# \_ \{ \} 等
@@ -1292,13 +1318,16 @@ export function scanLatex(src: string, titleField = false,
       // 宏定义整条保护：\def\foo#1{...} / \newcommand{\foo}[1]{...}
       if (DEF_COMMANDS.has(name)) {
         // A title-page wrapper can display the only caption of a teaser.
-        // Only scan captions in a literal, parameterless title definition.
+        // Also scan standalone floats whose invocations were verified.
         // Leave the author's original macro, layout and artwork opaque.
         const title = /^(?:renewcommand|newcommand|def|gdef)$/.test(name)
           ? /^\*?\s*(?:\{\s*\\@?maketitle\s*\}|\\@?maketitle)\s*(?=\{)/.exec(visible.slice(end, end + 200))
           : null
-        if (title) {
-          const group = readBraceGroup(visible, end + title[0].length)
+        const printed = printedFloats?.has(i) ?
+          /^\*?\s*(?:\{\s*\\[a-zA-Z]+\s*\}|\\[a-zA-Z]+)\s*(?=\{)/.exec(visible.slice(end, end + 200)) : null
+        const heading = title ?? printed
+        if (heading) {
+          const group = readBraceGroup(visible, end + heading[0].length)
           if (group && visible[group.ce] === '}') {
             const body = visible.slice(group.cs, group.ce)
             if (/\\caption(?:of)?\b/.test(body) && !/#[1-9]/.test(body)) {
@@ -1373,7 +1402,7 @@ export function scanLatex(src: string, titleField = false,
       // Keywords may appear in the preamble (AMS, JHEP) or in the
       // document (ACM, Springer). Both these and acknowledgements can
       // also be zero-argument switches. Only scan a complete braced body.
-      if (name === 'keywords' || (inDoc && /^acknowledg(?:e)?ments?$/.test(name))) {
+      if (name === 'keywords' || (inDoc && /^(?:acks|acknowledg(?:e)?ments?)$/.test(name))) {
         const group = readBraceGroup(src, argumentStart(src, end))
         if (group && src[group.ce] === '}' && !macros.has(name)) {
           flushSpan(i)
@@ -1697,7 +1726,7 @@ export function scanLatex(src: string, titleField = false,
             pushProtected(src.slice(i, args.end), 'math', '\\(' + formula + '\\)')
             i = args.end
           } else if (spec.mode === 'highlight') {
-            // The soul package cannot process ordinary CJK with XeLaTeX.
+            // The soul package reconstructs tokens before native CJK shaping.
             // Only unpack plain explanations that can be typeset safely.
             const raw = src.slice(i, args.end)
             if (src[end] === '{' && highlightProse(src.slice(args.last, args.end - 1)) && !spec.opaque?.has(raw)) {
@@ -1731,6 +1760,11 @@ export function scanLatex(src: string, titleField = false,
             // last argument. Keep discarded drafts and the wrapper intact.
             // Inline one-argument wrappers around cross-references often
             // carry template-specific keys and a cached reference phrase.
+            if (active && spec.optional && spec.opaque?.has(src.slice(i, args.end))) {
+              pushProtected(src.slice(i, args.end), 'cmd', '')
+              i = args.end
+              continue
+            }
             if (active && spec.required === 1 && args.end - args.last < 140 &&
                 /\\[A-Za-z@]*(?:ref|cite)\b/.test(src.slice(args.last, args.end)) &&
                 (spec.opaque?.has(src.slice(i, args.end)) || !hasRevisionProse(src.slice(args.last, args.end - 1)))) {

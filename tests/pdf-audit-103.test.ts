@@ -169,8 +169,8 @@ test('重复页眉不能掩盖页底孤立脚注，单独的页眉或普通短�
   assert.equal(plain.bottomNote(), false)
 })
 
-test('XeLaTeX 和 Poppler 联检只标出两张图之间仅有重复页眉和页码的一页', {
-  skip: (!resolveBin('xelatex') || !resolveBin('pdftotext') || !resolveBin('pdftoppm')) && '需 XeLaTeX 与 Poppler',
+test('hjfy-pdflatex 和 Poppler 联检只标出两张图之间仅有重复页眉和页码的一页', {
+  skip: (!resolveBin('hjfy-pdflatex') || !resolveBin('pdftotext') || !resolveBin('pdftoppm')) && '需 hjfy-pdflatex 与 Poppler',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-pdf-audit-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -185,7 +185,7 @@ test('XeLaTeX 和 Poppler 联检只标出两张图之间仅有重复页眉和页
 This last page intentionally contains a single line.
 \end{document}`].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { enableInstaller: false })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { })
   assert.equal(run.code, 0, run.stdout.slice(-1200))
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   const file = path.join(dir, 'main.pdf')

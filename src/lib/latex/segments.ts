@@ -1,6 +1,7 @@
 import { collectMacroSpecs, scanLatex, titleText, type RawSegment } from './scan'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
-import { inputExists, paperNames, sourceResolver } from './document'
+import { documentOrder, inputExists, paperNames, sourceResolver } from './document'
+import { floatMacroEvents } from './inputs'
 import { splitAtBoundaries } from './cache-match'
 import { afterTableRule } from './table-arguments'
 import { displayPayloads, standaloneLabel, translateTableLabel } from './table-label'
@@ -42,6 +43,25 @@ function namedSystem(text: string, meta: PaperMeta, names: Map<string, string>) 
   if (!/^[A-Z][a-z]{2,48}$/.test(name) || !title?.startsWith(name + ':')) return false
   if (['method', 'model', 'modelname', 'methodname', 'ourmodel', 'ourmethod'].some(k => names.get(k) === name)) return true
   return new RegExp('\\b[Ww]e (?:introduce|present|propose|develop) ' + name + '\\b').test(meta.abstract ?? '')
+}
+
+// A saved edit may predate grouping an unbraced accent with its letter.
+// Keep its old placeholders only when the entire original signature matches.
+function cachedAccents(raw: RawSegment, old?: Segment | null): RawSegment {
+  if (!old?.zhPayload || raw.tokens.length !== old.tokens.length) return raw
+  const split = new Map<number, string>()
+  for (const [n, token] of raw.tokens.entries()) {
+    const prev = old.tokens[n]
+    if (prev.raw === token.raw) continue
+    if (token.kind !== 'cmd' || prev.kind !== 'cmd' || !/^\\['"\x60^~.][A-Za-z]$/.test(token.raw) ||
+        prev.raw !== token.raw.slice(0, -1)) return raw
+    split.set(n, token.raw.at(-1)!)
+  }
+  if (!split.size) return raw
+  const payload = raw.payload.replace(/⟦(\d+)⟧/g, (marker, id) => marker + (split.get(Number(id)) || ''))
+  if (payload !== old.payload) return raw
+  return { ...raw, payload, tokens: raw.tokens.map((token, i) => split.has(i)
+    ? { ...token, raw: token.raw.slice(0, -1), display: '' } : token) }
 }
 
 // Before prompt fields became one token, their braces and underscores
@@ -111,6 +131,40 @@ export function translatedTitle(row: Segment) {
   return !depth && start ? toReadable(result + row.zhPayload.slice(start), row.tokens, 'zh').trim() || row.zhText : row.zhText
 }
 
+/** Only follow zero-argument figures called in the selected document. */
+function invokedFloats(sources: Map<string, string>, main: string) {
+  const found = new Map<string, Set<number>>()
+  if (![...sources.values()].some(s => /\\(?:newcommand|[g]?def)\b/.test(s) &&
+      /\\begin\s*\{(?:figure|table)\*?\}/.test(s) && /\\caption(?:of)?\b/.test(s))) return found
+  const resolve = sourceResolver(sources)
+  const events: ReturnType<typeof floatMacroEvents> = []
+  for (const [file, source] of sources) {
+    const list = floatMacroEvents(file, source, inputExists(sources, main, file, resolve))
+    if (list.length + events.length > 32768) return found
+    events.push(...list)
+  }
+  if (!events.some(e => e.kind === 'definition')) return found
+  const ordered = documentOrder(main, sources, events)
+  const definitions = new Map<string, typeof events[number] | null>()
+  for (const e of ordered) {
+    if (e.kind === 'definition' || e.kind === 'other') {
+      definitions.set(e.name, e.kind === 'definition' && !definitions.has(e.name) ? e : null)
+    }
+  }
+  let body = false
+  const active = new Set<string>()
+  for (const e of ordered) {
+    if (e.kind === 'document') body = true
+    if (e.kind === 'definition') active.add(e.name)
+    if (!body || e.kind !== 'call' || !active.has(e.name)) continue
+    const def = definitions.get(e.name)
+    if (!def) continue
+    if (!found.has(def.file)) found.set(def.file, new Set())
+    found.get(def.file)!.add(def.start)
+  }
+  return found
+}
+
 /** Rescan the live source. Byte ranges from an earlier scanner or paper revision are not reusable. */
 export function prepareSegments(sources: Map<string, string>, cached: Segment[], meta: PaperMeta, main: string) {
   const names = paperNames(sources.values())
@@ -122,7 +176,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     const saved = row.zhPayload || row.reviewed
     if (!saved && !macros.has('hl')) continue
     for (const token of row.tokens) {
-      const name = /^\\([A-Za-z@]+)\{[\s\S]*\}$/.exec(token.raw)?.[1]
+      const name = /^\\([A-Za-z@]+)(?:\[[^\]\r\n]{0,512}\])?\{[\s\S]*\}$/.exec(token.raw)?.[1]
       if (!name) continue
       const spec = macros.get(name)
       if (spec?.mode === 'highlight') {
@@ -147,11 +201,12 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       previous.set(part.file + ':' + part.start, part)
     }
   }
+  const printed = invokedFloats(sources, main)
   const byFile = new Map<string, Segment[]>()
   const resolve = sourceResolver(sources)
   let id = 0
   for (const [file, source] of sources) {
-    const scan = scanLatex(source, false, undefined, macros, 0, inputExists(sources, main, file, resolve))
+    const scan = scanLatex(source, false, undefined, macros, 0, inputExists(sources, main, file, resolve), undefined, printed.get(file))
     const candidates = movable.get(file)
     const counts = new Map<string, number>()
     if (candidates) for (const raw of scan.segments) {
@@ -171,7 +226,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       const key = origLatex.trimEnd()
       const old = direct?.origLatex?.trimEnd() === key ? direct :
         counts.get(key) === 1 ? candidates?.get(key) : undefined
-      raw = cachedFieldTokens(raw, old)
+      raw = cachedAccents(cachedFieldTokens(raw, old), old)
       for (const t of raw.tokens) {
         const name = /^\\([A-Za-z]+)(?:\{\})?$/.exec(t.raw)?.[1]
         if (t.kind === 'cmd' && name && names.has(name)) {

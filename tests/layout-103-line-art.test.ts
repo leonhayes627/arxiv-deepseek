@@ -99,8 +99,8 @@ test('双栏线图需实线穿过栏沟、邻栏三行文字和单栏浮动体�
     { count: 2 }, { offset: 7 }, { right: true, short: true }, { label: true }]) assert.equal(draw(o), false)
 })
 
-test('XeLaTeX 在双栏中按最终图框而非宏参数限制宽度', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 在双栏中按最终图框而非宏参数限制宽度', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-boxed-image-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -115,7 +115,7 @@ Text.\end{document}`
   const src = [tex`\documentclass[twocolumn]{article}
 \usepackage[demo]{graphicx}`, floatLayout, layoutSource(definitions + '\n' + input)].join('\n')
   await fs.writeFile(path.join(dir, 'sample.tex'), src)
-  const result = await runLatex('xelatex', dir, 'sample.tex', { draft: true, enableInstaller: false })
+  const result = await runLatex('hjfy-pdflatex', dir, 'sample.tex', { draft: true })
   assert.equal(result.code, 0, result.stdout.slice(-850))
   const log = await fs.readFile(path.join(dir, 'sample.log'), 'utf8')
   assert.equal(log.match(/arxiv-zh-fit: box line/g)?.length, 2)

@@ -17,7 +17,7 @@ test('生成文件名避开同名插图、目录中的局部图名和已有辅�
 })
 
 test('主文档引用同名 PDF 时保留该图、作者文献和引用编号', async t => {
-  if (!existsSync(resolveBin('xelatex'))) return t.skip('需要 XeLaTeX')
+  if (!existsSync(resolveBin('hjfy-pdflatex'))) return t.skip('需要 hjfy-pdflatex')
   const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'arxiv-pdf-name-'))
   t.after(() => fs.rm(root, { force: true, recursive: true, maxRetries: 3 }))
   const folder = path.join(root, 'body')
@@ -31,7 +31,7 @@ test('主文档引用同名 PDF 时保留该图、作者文献和引用编号', 
 \begin{document}
 \noindent\fbox{Measured data}
 \end{document}`)
-  const chart = await runLatex('xelatex', folder, 'chart.tex', { enableInstaller: false })
+  const chart = await runLatex('hjfy-pdflatex', folder, 'chart.tex', { })
   assert.equal(chart.code, 0, chart.stdout.slice(-700))
   const bytes = await fs.readFile(path.join(folder, 'chart.pdf'))
   await fs.writeFile(image, bytes)
@@ -52,7 +52,7 @@ We use the measurements in Section~\ref{sec:real} and the data in~\cite{known}.
   const reserved = path.join(folder, 'arxivzh1.pdf')
   await fs.writeFile(reserved, 'reserved')
   const sourceFiles = (await fs.readdir(folder)).map(f => 'body/' + f)
-  const options = { cwd: root, mainFile: file, sourceFiles, enableInstaller: false }
+  const options = { cwd: root, mainFile: file, sourceFiles }
   for (const probeOnly of [true, false]) {
     const result = await compilePaper({ ...options, probeOnly })
     assert.ok(result.ok, result.log.slice(-800))

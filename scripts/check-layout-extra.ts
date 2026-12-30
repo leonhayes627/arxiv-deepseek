@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { repairTranslations } from '../src/lib/latex/repair'
 import type { Segment } from '../src/lib/types'
-import { compilePaper } from '../src/lib/latex/compile'
+import { compilePaper, resolveBin } from '../src/lib/latex/compile'
 import { injectChinese } from '../src/lib/latex/preamble'
 import { auditPdf } from '../src/lib/latex/pdf-audit'
 
@@ -237,7 +237,9 @@ m&=4,&x&=\wide\label{m6}\\ n&=5, & y&=3 \label{m7}
 function checkRedRows(pdf: string, page: number, expected: number[][]) {
   // Measure painted pixels. A cropped image's original bounding box
   // extends beyond the active clipping path and would give a false alarm.
-  const image = execFileSync('pdftoppm', ['-f', String(page), '-singlefile', '-r', '72', pdf], { windowsHide: true })
+  const scale = 3
+  const image = execFileSync(resolveBin('pdftoppm'), ['-f', String(page), '-singlefile', '-r', String(72 * scale), pdf],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
   const header = /^P6\s+(\d+)\s+(\d+)\s+255\s/.exec(image.subarray(0, 64).toString('ascii'))
   assert.ok(header)
   const rows: number[][] = []
@@ -257,7 +259,8 @@ function checkRedRows(pdf: string, page: number, expected: number[][]) {
   assert.equal(rows.length, expected.length, JSON.stringify(rows))
   for (const [i, [left, right, height]] of expected.entries()) {
     const [x1, x2, y1, y2] = rows[i]
-    assert.ok(Math.abs(x1 - left) < 2 && Math.abs(x2 + 1 - right) < 2 && Math.abs(y2 + 1 - y1 - height) < 2,
+    assert.ok(Math.abs(x1 / scale - left) < 2 && Math.abs((x2 + 1) / scale - right) < 2 &&
+      Math.abs((y2 + 1 - y1) / scale - height) < 2,
       '图片偏移、换行或裁切异常 ' + JSON.stringify(rows))
   }
 }
@@ -305,7 +308,7 @@ BODYCHECK & \rule{470pt}{2pt}\\
   assert.equal(titleBlock.report.status, 'pass', JSON.stringify(titleBlock.report))
   assert.match(titleBlock.log, /arxiv-zh-fit: table line/)
   assert.doesNotMatch(titleBlock.log, /Overfull |Not allowed in LR mode/)
-  const titleText = execFileSync('pdftotext', ['-layout', titleBlock.pdf, '-'], { cwd: dir, windowsHide: true }).toString()
+  const titleText = execFileSync(resolveBin('pdftotext'), ['-layout', titleBlock.pdf, '-'], { cwd: dir, windowsHide: true }).toString()
   for (const word of ['AUTHORCHECK', 'BODYCHECK']) assert.ok(titleText.includes(word), word)
 
   const { log, report, pdf } = await compile('complex', fixture)
@@ -316,7 +319,7 @@ BODYCHECK & \rule{470pt}{2pt}\\
   assert.equal((log.match(/arxiv-zh-fit: block line/g) ?? []).length, 3)
   assert.match(log, /arxiv-zh-fit: row line/)
   assert.match(log, /AZFIX:/)
-  const body = execFileSync('pdftotext', ['-layout', pdf, '-'], { cwd: dir, windowsHide: true }).toString()
+  const body = execFileSync(resolveBin('pdftotext'), ['-layout', pdf, '-'], { cwd: dir, windowsHide: true }).toString()
   for (const item of ['PANELS', 'ROWS', '1234.567', 'SCORE', 'FIRST', 'SECOND', 'THIRD']) assert.ok(body.includes(item), item)
   const aux = await fs.readFile(path.join(dir, 'complex.aux'), 'utf8')
   for (const [label, n] of [['eq:first', 1], ['eq:group', 2], ['eq:last', 4]] as const) {
@@ -328,7 +331,7 @@ BODYCHECK & \rule{470pt}{2pt}\\
   assert.equal(combined.report.textPages, combined.report.pages)
   assert.doesNotMatch(combined.log, /Overfull |undefined references|Multiple \\label/)
   assert.match(combined.log, /arxiv-zh-fit: table line/)
-  const rendered = execFileSync('pdftotext', ['-layout', combined.pdf, '-'], { cwd: dir, windowsHide: true }).toString()
+  const rendered = execFileSync(resolveBin('pdftotext'), ['-layout', combined.pdf, '-'], { cwd: dir, windowsHide: true }).toString()
   assert.doesNotMatch(rendered, /SKIPME|SKIPLAST|\?\?/)
   for (const item of ['KEEPCOMMENT', 'KEEPLINE', 'EXTERNAL', 'CODE', 'INNER', 'OUTER', '818.13', 'DENSE', 'LEFT', 'RIGHT', 'SAVED']) {
     assert.ok(rendered.includes(item), '未找到排版样本 ' + item)
@@ -345,7 +348,7 @@ BODYCHECK & \rule{470pt}{2pt}\\
   assert.doesNotMatch(fixed.log, /Overfull |undefined references/)
   assert.equal((fixed.log.match(/arxiv-zh-fit: table line/g) ?? []).length, 3)
   for (const id of [3, 4, 5]) assert.ok(fixed.log.includes('AZFIX:' + id + ':'), '未修复窄列 ' + id)
-  const boxes = execFileSync('pdftotext', ['-bbox', fixed.pdf, '-'], { windowsHide: true }).toString()
+  const boxes = execFileSync(resolveBin('pdftotext'), ['-bbox', fixed.pdf, '-'], { windowsHide: true }).toString()
   const words = [...boxes.matchAll(/<word xMin="([\d.]+)"[^>]*?xMax="([\d.]+)"[^>]*?>([^<]+)<\/word>/g)]
   const edge = (text: string, side: 1 | 2, expected: number) => {
     const word = words.find(w => w[3] === text)
@@ -399,7 +402,7 @@ BODYCHECK & \rule{470pt}{2pt}\\
   assert.ok(repaired.ok && repaired.pdfPath && repaired.rounds >= 3)
   assert.deepEqual(stages, [true, true, true, true, false])
   assert.deepEqual(rows.filter(r => r.status === 'fallback').map(r => r.id), [3])
-  const text = execFileSync('pdftotext', ['-enc', 'UTF-8', repaired.pdfPath, '-'], { windowsHide: true }).toString().replace(/\s/g, '')
+  const text = execFileSync(resolveBin('pdftotext'), ['-enc', 'UTF-8', repaired.pdfPath, '-'], { windowsHide: true }).toString().replace(/\s/g, '')
   assert.ok(text.includes('译文0译文1译文2original3译文4译文5译文6译文7'), text)
   assert.equal((await auditPdf(repaired.pdfPath, repaired.log)).status, 'pass')
   console.log('已验证首轮试排只定位错误段落，最终 PDF 保留其他所有译文。')

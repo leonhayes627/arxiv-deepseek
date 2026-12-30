@@ -92,7 +92,7 @@ test('本机设置、密钥保护、断点续译、重编译、历史恢复与�
   delete process.env.DEEPSEEK_API_KEY
 
   // 明确模拟编译器缺失，避免依赖本机是否安装 REVTeX 或联网安装宏包。
-  process.env.MIKTEX_BIN = path.join(dir, 'absent-latex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'absent-latex')
   const tex = [
     '\\documentclass{revtex4-2}', '\\title{A small study}', '\\begin{document}',
     'We compare these methods.', '', 'The proposed approach works well.', '\\end{document}',
@@ -129,7 +129,7 @@ test('本机设置、密钥保护、断点续译、重编译、历史恢复与�
   const done = await waitStage('degraded')
   assert.equal(done.segmentDone, 3)
   assert.equal(done.compileRounds, 0)
-  assert.ok(done.warnings.some(s => s.includes('XeLaTeX') && s.includes('无需重新翻译')))
+  assert.ok(done.warnings.some(s => s.includes('hjfy-pdflatex') && s.includes('无需重新翻译')))
   await assert.rejects(fs.access(path.join(srcDir(id), '..', 'build')), { code: 'ENOENT' })
   assert.equal(hits, 3)
   assert.equal(done.usage?.promptTokens, 42)

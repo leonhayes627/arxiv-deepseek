@@ -67,7 +67,7 @@ test('免费试排不读模型配置、不混用译文、禁止把样张导出�
   const tmp = path.resolve(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(tmp, 'arxiv-preview-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-compiler')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-compiler')
   process.env.DEEPSEEK_API_KEY = 'sk-test-never-requested'
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => { calls++; throw new Error('禁止网络请求') })

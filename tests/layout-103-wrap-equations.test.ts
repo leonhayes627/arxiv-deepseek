@@ -11,7 +11,7 @@ import { applyLayoutPlan, responsiveLayout } from '../src/lib/latex/responsive'
 import { legacyDisplayLayout } from '../src/lib/latex/wide-equations'
 
 const tex = String.raw
-const xelatex = { skip: !resolveBin('xelatex') && '需要 XeLaTeX' }
+const xelatex = { skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex' }
 const layout = [floatLayout, responsiveLayout, displayLayout, legacyDisplayLayout].join('\n')
 
 test('仅将当前公式中的 AMS 环绕越界信号纳入重排，保留其他已测出的公式', () => {
@@ -53,7 +53,7 @@ for (const ams of [false, true]) {
 \end{document}`].filter(Boolean).join('\n')
     async function run(source: string) {
       await fs.writeFile(path.join(dir, 'm.tex'), source)
-      const result = await runLatex('xelatex', dir, 'm.tex', { draft: true, enableInstaller: false })
+      const result = await runLatex('hjfy-pdflatex', dir, 'm.tex', { draft: true })
       assert.equal(result.code, 0, result.stdout.slice(-1200))
       const log = await fs.readFile(path.join(dir, 'm.log'), 'utf8')
       const aux = await fs.readFile(path.join(dir, 'm.aux'), 'utf8')
@@ -102,7 +102,7 @@ d=x\\
 \end{document}`].join('\n')
   async function run(source: string) {
     await fs.writeFile(path.join(dir, 'm.tex'), source)
-    const result = await runLatex('xelatex', dir, 'm.tex', { draft: true, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'm.tex', { draft: true })
     assert.equal(result.code, 0, result.stdout.slice(-1200))
     const log = await fs.readFile(path.join(dir, 'm.log'), 'utf8')
     const aux = await fs.readFile(path.join(dir, 'm.aux'), 'utf8')
@@ -145,7 +145,7 @@ for (const ams of [false, true]) {
     }
     sample.push(tex`\end{document}`)
     await fs.writeFile(path.join(dir, 'm.tex'), sample.join('\n'))
-    const draft = await runLatex('xelatex', dir, 'm.tex', { enableInstaller: false, draft: true })
+    const draft = await runLatex('hjfy-pdflatex', dir, 'm.tex', { draft: true })
     if (draft.code && /(?:wrapfig|hyperref)\.sty['’] not found/.test(draft.stdout)) {
       t.skip('需要 wrapfig 和 hyperref')
       return
@@ -153,7 +153,7 @@ for (const ams of [false, true]) {
     assert.equal(draft.code, 0, draft.stdout.slice(-1200))
     const initial = await fs.readFile(path.join(dir, 'm.log'), 'utf8')
     assert.deepEqual([...measureDisplays(initial)], [1])
-    const result = await compilePaper({ cwd: dir, mainFile: 'm.tex', engine: 'xelatex', enableInstaller: false, withBibtex: false })
+    const result = await compilePaper({ cwd: dir, mainFile: 'm.tex', engine: 'hjfy-pdflatex', withBibtex: false })
     assert.equal(result.ok, true, result.log.slice(-1200))
     assert.doesNotMatch(result.log, /^AZTINY:|^AZWRAPMATH|fit: (?:block|math) line|undefined references/m)
     assert.equal(result.log.match(/^arxiv-zh-fit: wrap math line/gm)?.length, 1)

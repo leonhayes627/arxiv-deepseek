@@ -17,7 +17,7 @@ test('异常用量与排队期间的缺章都不能让译本丢失或多发请�
   const dir = await fs.mkdtemp(path.join(temp, 'arxiv-job-check-'))
   process.env.ARXIV_CACHE_ROOT = dir
   process.env.DEEPSEEK_API_KEY = 'offline-injected-queue-check'
-  process.env.MIKTEX_BIN = path.join(dir, 'no-compiler')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-compiler')
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }))
   const requests: number[] = []
   let unlock: (() => void) | undefined

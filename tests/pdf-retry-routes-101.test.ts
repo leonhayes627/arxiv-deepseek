@@ -10,7 +10,7 @@ test('补译预检和 PDF 分段下载只读取指定的译本', async t => {
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-pdf-retry-routes-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-compiler')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-compiler')
   delete process.env.DEEPSEEK_API_KEY
   delete process.env.DEEPSEEK_MODEL
   t.after(async () => {
@@ -96,7 +96,7 @@ test('补译预检和 PDF 分段下载只读取指定的译本', async t => {
     const { SCAN_REVISION } = await import('../src/lib/types')
     const legacy = current.filter(row => row.kind !== 'caption').map(row => row.status !== 'fallback' ? row :
       { ...row, status: 'done' as const, zhPayload: '我们再次核对计算结果。', zhText: '我们再次核对计算结果。', zhLatex: '我们再次核对计算结果。' })
-    const old = { ...state, segmentTotal: legacy.length, segmentDone: legacy.length, fallbackCount: 0 }
+    const old = { ...state, scanRevision: 3, segmentTotal: legacy.length, segmentDone: legacy.length, fallbackCount: 0 }
     await writeState(old)
     await fs.writeFile(paths.segmentsPath(id), JSON.stringify(legacy))
     assert.equal(shouldInspectScan(old), true)

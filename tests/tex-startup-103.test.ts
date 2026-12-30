@@ -3,48 +3,58 @@ import assert from 'node:assert/strict'
 import cp from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
-import { runLatex, runBibtex } from '../src/lib/latex/compile'
+import { ENGINE, resolveBin, runLatex, runBibtex } from '../src/lib/latex/compile'
 
-test('离线 MiKTeX 试编和引用编译显式禁用自动维护，TeX Live 不接收 MiKTeX 参数', async t => {
-  const old = process.env.MIKTEX_BIN
-  const other = process.env.DEEPSEEK_API_KEY
+test('排版和文献处理只调用固定组件，不继承密钥、用户格式文件、命令开关或外部安装器', async t => {
+  const before = { ...process.env }
   t.after(() => {
-    if (old === undefined) delete process.env.MIKTEX_BIN
-    else process.env.MIKTEX_BIN = old
-    if (other === undefined) delete process.env.DEEPSEEK_API_KEY
-    else process.env.DEEPSEEK_API_KEY = other
+    for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key]
+    Object.assign(process.env, before)
+  })
+  const root = path.resolve('fixture', 'pdftex')
+  Object.assign(process.env, {
+    ARXIV_PDFTEX_ROOT: root, DEEPSEEK_API_KEY: 'mock-key-never-in-compiler',
+    MIKTEX_BIN: path.resolve('fixture', 'other'), HJFY_BIN: path.resolve('fixture', 'wrong'),
+    TEXMFCNF: '.', TEXFORMATS: '.', TEXINPUTS: '.', openout_any: 'a', shell_escape: 't',
+    HJFY_DOCX_OUT: 'forbidden', ARXIV_DESKTOP_SESSION: 'session', PATH: '.',
   })
   const calls: { bin: string; args: string[]; opts: cp.SpawnOptions }[] = []
-  t.mock.method(cp,'spawn',(bin: string,args: string[],opts: cp.SpawnOptions)=>{
-    calls.push({bin,args,opts})
+  t.mock.method(cp, 'spawn', (bin: string, args: string[], opts: cp.SpawnOptions) => {
+    calls.push({ bin, args, opts })
     const child = new EventEmitter()
-    setImmediate(() => child.emit('close',0))
+    setImmediate(() => child.emit('close', 0))
     return child
   })
-  process.env.DEEPSEEK_API_KEY = 'mock-key-never-in-compiler'
-  process.env.MIKTEX_BIN = path.resolve('fixture','MiKTeX','bin')
-  const cwd = path.resolve('fixture','article')
-  await runLatex('xelatex',cwd,'main.tex',{ enableInstaller:false,draft:true })
-  await runLatex('lualatex',cwd,'main.tex',{ enableInstaller:false })
-  await runBibtex(cwd,'main')
-  await runLatex('xelatex',cwd,'main.tex',{ enableInstaller:true })
-  process.env.MIKTEX_BIN = path.resolve('fixture','texlive','bin')
-  await runLatex('xelatex',cwd,'main.tex',{ enableInstaller:false })
-  await runBibtex(cwd,'main')
-  assert.equal(calls.length,6)
-  for (const {args,opts} of calls.slice(0,3)) {
-    assert.ok(args.includes('--disable-installer'))
-    assert.ok(args.includes('--miktex-disable-maintenance'))
-    assert.ok(args.includes('--miktex-disable-diagnose'))
-    assert.equal(opts.env?.DEEPSEEK_API_KEY,undefined)
-    assert.deepEqual(opts.stdio,['ignore','pipe','pipe'])
+  const cwd = path.resolve('fixture', 'article')
+  await runLatex(ENGINE, cwd, 'main.tex', { draft: true })
+  await runLatex(ENGINE, cwd, 'main.tex')
+  await runBibtex(cwd, 'main')
+  for (const other of ['xelatex', 'lualatex', 'pdflatex', 'latex', 'tex', 'tlmgr', 'miktex']) {
+    assert.equal(resolveBin(other), '')
+    await assert.rejects(runLatex(other as typeof ENGINE, cwd, 'main.tex'), /hjfy-pdflatex/)
   }
-  assert.ok(calls[0].args.includes('-no-pdf'))
-  assert.equal(calls[2].args.at(-1),'main')
-  assert.ok(calls[3].args.includes('--enable-installer'))
-  assert.ok(!calls[3].args.includes('--disable-installer'))
-  for (const {args} of calls.slice(4)) assert.ok(!args.some(s=>/installer|miktex/.test(s)))
-  for (const call of calls) {
-    if (!call.bin.includes('bibtex')) assert.ok(call.args.includes('-no-shell-escape'))
+  assert.equal(calls.length, 3)
+  for (const [i, { bin, args, opts }] of calls.entries()) {
+    assert.equal(path.dirname(bin), path.join(root, 'bin', 'windows'))
+    assert.equal(path.basename(bin, '.exe'), i === 2 ? 'bibtex' : 'hjfy-pdflatex')
+    const env = opts.env!
+    assert.equal(env.DEEPSEEK_API_KEY, undefined)
+    assert.equal(env.HJFY_DOCX_OUT, undefined)
+    assert.equal(env.ARXIV_DESKTOP_SESSION, undefined)
+    assert.equal(env.TEXINPUTS, undefined)
+    assert.equal(env.shell_escape, 'f')
+    assert.equal(env.openout_any, 'p')
+    assert.equal(env.openin_any, 'p')
+    assert.equal(env.MKTEXFMT, '0')
+    assert.notEqual(env.TEXMFCNF, '.')
+    assert.notEqual(env.TEXFORMATS, '.')
+    assert.deepEqual(opts.stdio, ['ignore', 'pipe', 'pipe'])
+    assert.equal(opts.windowsHide, true)
+    assert.ok(!args.some(a => a.includes('installer')))
+    if (i !== 2) {
+      for (const flag of ['-no-shell-escape', '-no-parse-first-line', '-progname=pdflatex', '-fmt=pdflatex']) assert.ok(args.includes(flag))
+      assert.equal(args.includes('-draftmode'), i === 0)
+      assert.equal(args.at(-1), './main.tex')
+    } else assert.deepEqual(args, ['main'])
   }
 })

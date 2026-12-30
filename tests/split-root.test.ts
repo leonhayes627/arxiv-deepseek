@@ -13,7 +13,7 @@ test('模板声明和正文分在两个文件时仍能定位、切段和本地�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-split-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   delete process.env.DEEPSEEK_API_KEY
   const external = t.mock.method(undici, 'fetch', async () => { throw Error('禁止下载') })
   const model = t.mock.method(globalThis, 'fetch', async () => { throw Error('禁止翻译') })

@@ -366,11 +366,25 @@ async function withMediaSizes(pdf: string, log: string) {
 // Keep only page numbers. Quoted examples, diagram labels and references
 // should not turn a successful build into a layout failure or a paid retry.
 export function hasEnglishNote(pageXml: string) {
+  let docstring = 0
   for (const [, block] of pageXml.matchAll(/<block\b[^>]*>([\s\S]*?)<\/block>/g)) {
     const head = block.slice(0, 16000)
-    if (!/\b(?:Notes?|Remarks?|Figure|Table|We)\b/.test(head)) continue
+    if (!docstring && !/\b(?:Notes?|Remarks?|Figure|Table|We|def)\b/.test(head)) continue
     const words = [...head.matchAll(/<word\b[^>]*>([^<]*)<\/word>/g)].map(w => w[1])
     const text = words.join(' ').replace(/([a-z])-\s+([a-z])/g, '$1$2')
+    // A Python example can split one docstring across several PDF
+    // blocks. Suppress only the nearby blocks after an explicit opening
+    // delimiter. Never suppress the rest of the page after a code sample.
+    const plain = text.replaceAll('&quot;', '"')
+    const start = /^(?:\d+\s+)?def\s+[A-Za-z_]\w*\s*\([^)]{0,180}\)\s*:\s*"""/.exec(plain)
+    if (start) {
+      docstring = plain.slice(start[0].length).includes('"""') ? 0 : 5
+      continue
+    }
+    if (docstring) {
+      docstring = plain.includes('"""') ? 0 : docstring - 1
+      if (/^(?:Notes?|Remarks?)\s*[.:]/.test(text)) continue
+    }
     if (!/^(?:(?:Notes?|Remarks?)\s*[.:]|(?:Figure|Table)\s+[A-Z]?\d+[.:]|We (?:thank|acknowledge|used)\b)/.test(text)) continue
     const lead = text.slice(0, 480)
     if (/[\u4e00-\u9fff]|https?:\/\/|www\.|\\[a-zA-Z]/.test(lead)) continue

@@ -492,7 +492,10 @@ function reserveOpeningFootnote(masked: string, source: string, edits: Edit[]) {
   const caption = rest.slice(0, close)
   if (!/\\caption\b/.test(caption) || !/\\footnotemark\b/.test(caption) ||
       /\\(?:includegraphics|begin)\b/.test(caption) || !source.startsWith('\\textwidth', start)) return
-  edits.push({ start, end: start, text: '0.90' })
+  // A long translated caption can otherwise leave just the footnote on
+  // a separate sheet. Keep the standard figure width on shorter captions.
+  const long = (caption.match(/\p{Script=Han}/gu) ?? []).length >= 96
+  edits.push({ start, end: start, text: long ? '0.80' : '0.90' })
 }
 
 /** A run of forced wide tables can be deferred to the last page all at
@@ -519,6 +522,18 @@ function compactTerminalTables(masked: string, edits: Edit[]) {
     '\\ifdim\\dblfloatsep>6pt\\relax\\setlength{\\dblfloatsep}{6pt plus 1pt minus 1pt}\\fi' })
 }
 
+// The natural line height in multirow can be smaller than two rows of
+// shortstack. Reserve a little more height inside the affected table only.
+function fitStackedHeaders(masked: string, edits: Edit[]) {
+  if (!masked.includes('\\multirow') || !masked.includes('\\shortstack')) return
+  for (const match of masked.matchAll(/\\begin\s*\{table\*?\}(?:\s*\[[^\]]*\])?\s*(?:\\centering\s*)?(?=\\begin\s*\{tabular\})/g)) {
+    const start = match.index + match[0].length
+    const head = masked.slice(start, start + 1200).split(/\\(?:midrule|end\s*\{tabular\})/, 1)[0]
+    if ((head.match(/\\multirow\s*\{2\}\s*\{\*\}\s*\{\\shortstack\b/g)?.length ?? 0) < 2) continue
+    edits.push({ start, end: start, text: '\\ifdim\\arraystretch pt<1.16pt\\relax\\renewcommand{\\arraystretch}{1.16}\\fi' })
+  }
+}
+
 /** Numbered notebook inputs are often an unbreakable minipage containing
  * a complete verbatim transcript. Tighten only very tall inputs. Never edit
  * the program, reduce its font size or affect subsequent notebook cells. */
@@ -532,6 +547,16 @@ function compactNotebook(masked: string, source: string, edits: Edit[]) {
   const setup = masked.slice(definition.cs, definition.ce)
   if (!/\\ttfamily\b/.test(setup) || !/\\begin\s*\{minipage\}/.test(setup) ||
       /\\(?:linespread|baselinestretch|fontsize)\b/.test(setup)) return
+  // Side labels leave just 80% for the transcript. Use one smaller
+  // standard size when long literal lines cannot wrap. Hooks also cover
+  // aliases for these environments, including output cells.
+  if (/\\begin\s*\{minipage\}(?:\[t\])?\s*\{0?\.8\\textwidth\}/.test(setup) &&
+      /\\newenvironment\s*\{joutput\}/.test(masked) &&
+      /\\begin\{verbatim\}(?:(?!\\end\{verbatim\})[^\n]*\n){1,250}[^\n]{68}/.test(source)) {
+    const begin = masked.search(/\\begin\s*\{document\}/)
+    if (begin >= 0) edits.push({ start: begin, end: begin, text:
+      '\\AddToHook{env/jinput/begin}{\\small}\\AddToHook{env/joutput/begin}{\\small}' })
+  }
   let start = -1
   for (const m of masked.matchAll(/^[ \t]*\\(begin|end)\s*\{jinput\}/gm)) {
     if (m.index < definition.end) continue
@@ -685,7 +710,7 @@ function keepHeadingWithFigure(source: string, edits: Edit[]) {
  * spreads only. Do not change cropping or the internal caption gap. */
 function wideImageMargins(source: string, code: string, start: number, edits: Edit[]) {
   const row = code.slice(start, start + 8192)
-  const prefix = /^\s*(?:\[[!htbp ]{1,16}\]\s*)?\\centering\b\s*/.exec(row)
+  const prefix = /^\s*(?:\[[!htbp ]{1,16}\]\s*)?(?:\\centering\b|(\\begin\s*\{center\}))\s*/.exec(row)
   if (!prefix) return
   const skip = /^\\vspace\*?[ \t]*\{[ \t]*-[ \t]*((?:\d{1,4}(?:\.\d{0,6})?|\.\d{1,6}))[ \t]*(pt|bp|mm|cm|in)[ \t]*\}/
   const head = prefix[0].length
@@ -694,6 +719,11 @@ function wideImageMargins(source: string, code: string, start: number, edits: Ed
   const graphic = /^\s*\\includegraphics\s*\[([^\[\]\r\n#%]{1,512})\]\s*\{[^\\#{}%\r\n]{1,512}\}\s*/.exec(row.slice(cursor))
   if (!graphic || /(?:^|,)\s*(?:angle|origin|viewport)\s*=/.test(graphic[1])) return
   cursor += graphic[0].length
+  if (prefix[1]) {
+    const center = /^\\end\s*\{center\}\s*/.exec(row.slice(cursor))
+    if (!center) return
+    cursor += center[0].length
+  }
   cursor += skip.exec(row.slice(cursor))?.[0].length ?? 0
   const caption = /^\s*\\caption\s*\{/.exec(row.slice(cursor))
   if (!caption) return
@@ -863,11 +893,54 @@ function boxedArtwork(value: string, aliases: ReturnType<typeof boxAliases>, at:
   return false
 }
 
+/** Only simple fixed-column tabu tables can be expressed as ordinary
+ * tabular. The obsolete package's rowfont cleanup fails with new array.
+ * Keep every cell, the column grammar and a uniform per-row font. */
+function fixedTabu(source: string, masked: string, edits: Edit[]) {
+  const opening = /\\begin\s*\{tabu\}\s*(?:\[([htbc]+)\]\s*)?(?=\{)/g
+  for (const m of masked.matchAll(opening)) {
+    const columns = readBraceGroup(masked, m.index + m[0].length)
+    if (!columns || masked[columns.ce] !== '}' ||
+        !/^(?:\s|[clr|]|@\{\}|\*\{\d{1,3}\}\{[clr]+\})+$/.test(masked.slice(columns.cs, columns.ce))) continue
+    const body = masked.slice(columns.end, columns.end + 65536)
+    const end = body.indexOf('\\end{tabu}')
+    if (end < 0) continue
+    const rows = body.slice(0, end)
+    if (/\\(?:begin|end|tabu(?!larnewline)|multicolumn|newcommand|def|verb|noalign|rowcolor)/.test(rows)) continue
+    const style = /\\rowfont\s*\{(\\(?:tiny|scriptsize|footnotesize|small|normalsize|large))\}/g
+    const patterns = Array.from(rows.matchAll(style))
+    const parts = rows.split(/\\tabularnewline\b/).filter(row => row.trim())
+    if (parts.length < 2 || parts.length !== patterns.length ||
+        parts.some(row => !row.trimStart().startsWith(patterns[0][0])) ||
+        patterns.some(p => p[1] !== patterns[0][1]) || source.slice(columns.end, columns.end + end) !== rows) continue
+    const placement = /^[tb]$/.test(m[1]) ? '[' + m[1] + ']' : ''
+    edits.push({ start: m.index, end: columns.end + end + '\\end{tabu}'.length,
+      text: '{' + patterns[0][1] + '\\begin{tabular}' + placement +
+        source.slice(columns.cs - 1, columns.end) + rows.replace(style, '') + '\\end{tabular}}' })
+  }
+}
+
+function fitRigidArtwork(masked: string, source: string, edits: Edit[]) {
+  // A centered, standalone primitive hbox around one image hides its
+  // width from the ordinary fitting hook. Never touch a saved TeX box.
+  for (const m of masked.matchAll(/\\centering\s*(\\hbox\s*\{\s*\\includegraphics\*?\s*(?:\[[^\]#%]{1,512}\]\s*)?\{[^\\#{}%\r\n]{1,512}\}\s*\})/g)) {
+    const start = m.index + m[0].indexOf('\\hbox')
+    if (!source.startsWith(m[1], start)) continue
+    edits.push({ start, end: start + 5, text: '\\ArxivZhGraphicBox' })
+  }
+  // Reserve the natural width of a rotated label in an otherwise
+  // zero-width multirow. Keep the rotation origin and row count.
+  for (const m of masked.matchAll(/\\multirow\s*\{[1-9]\d?\}\s*\{0(?:em|pt)\}(?=\s*\{\s*\\rotatebox(?:\[[^\]\n]{1,100}\])?\{(?:-?90|270)\}\{)/g)) {
+    const end = m.index + m[0].length - 1, start = m.index + m[0].lastIndexOf('{') + 1
+    if (source.startsWith(m[0], m.index)) edits.push({ start, end, text: '*' })
+  }
+}
+
 /** Fix only recognized structures in the build copy. Leave examples, source
  * comments, literal commands and the original mathematical tokens intact.
  */
 export function layoutSource(source: string, amsInMain = false) {
-  if (!/\$\$|\\(?:newenvironment\s*\{jinput\}|abstract\b|subfigure|subfloat|parbox|centerline|makebox|mbox|floatbox|halign|startlongtable|begin\s*\{(?:figure|table|tabularx|algorithm|eqnarray|array|longtable|deluxetable|widetext|flushleft|flushright|minipage|subfigure|subtable)|long(?:left|right))/.test(source)) return source
+  if (!/\$\$|\\(?:newenvironment\s*\{jinput\}|abstract\b|subfigure|subfloat|parbox|centerline|makebox|mbox|hbox|multirow|floatbox|halign|startlongtable|begin\s*\{(?:figure|table|tabularx|tabu\b|algorithm|eqnarray|array|longtable|deluxetable|widetext|flushleft|flushright|minipage|subfigure|subtable)|long(?:left|right))/.test(source)) return source
   const masked = visibleSource(source)
   const edits: Edit[] = []
   floatMargins(source, edits)
@@ -876,6 +949,9 @@ export function layoutSource(source: string, amsInMain = false) {
   protectArrayLines(masked, source, edits)
   drainClosingFigures(masked, edits)
   closeArticleAbstract(masked, edits)
+  fixedTabu(source, masked, edits)
+  fitRigidArtwork(masked, source, edits)
+  fitStackedHeaders(masked, edits)
   compactNotebook(masked, source, edits)
   keepHeadingWithFigure(source, edits)
   keepTableHeadings(source, edits)

@@ -49,8 +49,8 @@ test('带标题和额外段落的框、不对称间距、作者自定义间距�
   ]) assert.equal(layoutSource(raw), raw)
 })
 
-test('XeLaTeX 按已有框内距补足留白，无 FrameSep 时仍保持设定的上下留白', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 按已有框内距补足留白，无 FrameSep 时仍保持设定的上下留白', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-frame-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -61,7 +61,7 @@ test('XeLaTeX 按已有框内距补足留白，无 FrameSep 时仍保持设定�
     layoutSource(sample), tex`\FrameSep=1em`, layoutSource(sample), sample.replaceAll(gap, tex`\relax`),
     tex`\end{document}`].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { enableInstaller: false, draft: true })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
   assert.equal(run.code, 0, run.stdout.slice(-850))
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   const heights = [...log.matchAll(/^AZFRAME:(\d+)/gm)].map(m => Number(m[1]))

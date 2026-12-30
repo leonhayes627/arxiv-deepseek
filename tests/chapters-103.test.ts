@@ -16,7 +16,7 @@ test('章节原稿缺失时保留整篇校对译本，拦截收费和重编，�
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-chapter-check-'))
   t.after(() => fs.rm(dir, { recursive: true, maxRetries: 3, force: true }))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-chapters-test'
   const paths = await import('../src/lib/paths')
   assert.equal(paths.CACHE_ROOT, dir)

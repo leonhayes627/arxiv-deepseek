@@ -11,10 +11,12 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.dirname(here)
 const cache = path.join(root, '.cache', '_desktop')
 const downloads = path.resolve(process.env.ARXIV_DESKTOP_DOWNLOADS || path.join(cache, 'downloads'))
+const texCache = path.resolve(process.env.ARXIV_PDFTEX_DOWNLOADS || path.join(downloads, 'pdftex'))
+const texInputs = process.env.ARXIV_PDFTEX_INPUTS && path.resolve(process.env.ARXIV_PDFTEX_INPUTS)
 const out = path.join(root, 'release')
 const env = { ...process.env, ARXIV_DESKTOP_BUILD: '1', NEXT_TELEMETRY_DISABLED: '1' }
 for (const key of Object.keys(env)) {
-  if (/^(DEEPSEEK_|NEXT_PUBLIC_|ARXIV_CACHE_ROOT|ARXIV_DESKTOP_SESSION|NODE_OPTIONS|NODE_PATH|MIKTEX_BIN)/i.test(key)) delete env[key]
+  if (/^(DEEPSEEK_|NEXT_PUBLIC_|ARXIV_CACHE_ROOT|ARXIV_DESKTOP_SESSION|NODE_OPTIONS|NODE_PATH|MIKTEX_BIN|POPPLER_BIN|HJFY_|ARXIV_PDFTEX_|ARXIV_TEXMF)/i.test(key)) delete env[key]
 }
 const tools = path.join(env.SystemRoot, 'System32')
 const powershell = path.join(tools, 'WindowsPowerShell/v1.0/powershell.exe')
@@ -106,6 +108,9 @@ async function makePayload(work, inputs, sdk, node) {
   run(process.execPath, [env.npm_execpath, 'ci', '--no-audit', '--prefer-offline', '--no-fund'], source)
   run(process.execPath, ['node_modules/next/dist/bin/next', 'build'], source)
   await portable(source, path.join(payload, 'app'), legal)
+  console.log('Preparing the private pdfLaTeX tree')
+  run('python', ['-I', path.join(here, 'build-pdftex.py'), texCache, path.join(payload, 'pdftex'),
+    ...(texInputs ? ['--inputs', texInputs, '--offline'] : [])], root)
   run(process.execPath, [path.join(here, 'icon.mjs'), path.join(work, 'reader.ico')], source)
   ps(String.raw`
     $node=[IO.Compression.ZipFile]::OpenRead($env:NODEZIP)
@@ -126,7 +131,14 @@ async function makePayload(work, inputs, sdk, node) {
     [IO.Compression.ZipFile]::CreateFromDirectory($env:PAYLOAD, $env:ARCHIVE, [IO.Compression.CompressionLevel]::Optimal, $false)
   `, { NODEZIP: node, VERSION: runtime, WVZIP: sdk, PAYLOAD: payload, ARCHIVE: path.join(work, 'reader.zip') })
   const hashes = []
-  for (const name of ['node.exe', 'app/server.js', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll']) {
+  // Recheck code, format, font and configuration files on each start.
+  // The complete archive is verified before its first extraction.
+  for (const name of ['node.exe', 'app/server.js', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll',
+    'WebView2Loader.dll', 'pdftex/texmf.cnf', 'pdftex/texmf-dist/web2c/texmf.cnf', 'pdftex/texmf-dist/ls-R',
+    'pdftex/texmf-var/web2c/pdftex/pdflatex.fmt', 'pdftex/texmf-var/fonts/map/pdftex/updmap/pdftex.map',
+    'pdftex/cjk/NotoSerifCJKsc-Regular.otf', 'pdftex/cjk/NotoSansCJKsc-Bold.otf',
+    'pdftex/tlpkg/tlgs/bin/gswin64c.exe', 'pdftex/tlpkg/tlgs/bin/gsdll64.dll',
+    ...(await files(path.join(payload, 'pdftex/bin/windows'), 'pdftex/bin/windows/'))]) {
     hashes.push([name, await hash(path.join(payload, name))])
   }
   const bundle = await hash(path.join(work, 'reader.zip'))
@@ -138,7 +150,9 @@ async function makePayload(work, inputs, sdk, node) {
 async function build(work) {
   const inputs = ['package.json', 'package-lock.json', 'next.config.ts', 'tsconfig.json',
     ...(await files(path.join(root, 'src'), 'src/')).filter(n => /\.(?:tsx?|css|svg|woff2?)$/i.test(n))]
-  const manifest = await Promise.all([...inputs, 'desktop/build.mjs', 'desktop/icon.mjs'].map(async n => n + ':' + await hash(path.join(root, n))))
+  const buildFiles = ['desktop/build.mjs', 'desktop/icon.mjs', 'desktop/build-pdftex.py',
+    'desktop/pdftex.lock.json', 'desktop/THIRD_PARTY.md', ...(await files(path.join(here, 'licenses'), 'desktop/licenses/'))]
+  const manifest = await Promise.all([...inputs, ...buildFiles].map(async n => n + ':' + await hash(path.join(root, n))))
   const key = sha(manifest.join('\n')).slice(0, 20)
   const dest = path.join(cache, key)
   for (const dir of [downloads, out, dest]) await fs.mkdir(dir, { recursive: true })

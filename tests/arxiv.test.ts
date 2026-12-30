@@ -136,7 +136,9 @@ test('源码支持 tar、gzip 单文件和原始 TeX，正确识别 PDF 与错�
   }
   await assert.rejects(unpackSource(Buffer.from('%PDF-1.7'), root), /PDF/)
   await assert.rejects(unpackSource(Buffer.from('<html>Error</html>'), root), /源码/)
-  assert.ok(injectChinese(tex.toString()).tex.includes('\\documentclass{article}\n\\usepackage[UTF8'))
+  const native = injectChinese(tex.toString())
+  assert.ok(native.injected && native.tex.includes('\\documentclass{article}'))
+  assert.ok(native.tex.includes('% arxiv-zh: float layout') && !native.tex.includes('{ctex}'))
   assert.ok(scanLatex('% \\begin{document}\nThis is an included section.').segments.length)
 })
 

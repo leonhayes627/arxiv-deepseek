@@ -41,7 +41,8 @@ test('高亮说明只替换中文编译副本，模板自定义、数字、代�
   const before = structuredClone(row)
   assert.equal(collectMacroSpecs([sample]).get('hl')?.mode, 'highlight')
   const main = assembleWithMap(sample, [row], true).text
-  assert.ok(main.includes('\\ArxivZhHighlight{' + Chinese + '}'))
+  assert.ok(main.includes('\\ArxivZhHighlight{该}\\allowbreak{}\\ArxivZhHighlight{仪}'))
+  assert.ok(main.replaceAll('\\allowbreak{}', '').replace(/\\ArxivZhHighlight\{([^{}]*)\}/g, '$1').includes(Chinese))
   assert.ok(assembleWithMap(sample, [row]).text.includes('\\hl{' + Chinese + '}'))
   assert.deepEqual(before, row)
   for (const header of ['% \\usepackage{soul}', '', tex`\usepackage{soul}\renewcommand{\hl}[1]{\textbf{#1}}`,
@@ -66,8 +67,20 @@ test('高亮说明只替换中文编译副本，模板自定义、数字、代�
   assert.equal(fresh.reviewed, true)
 })
 
-test('XeLaTeX 实编带原色的多行中文高亮表格，不出现 SOUL Reconstruction failed', {
-  skip: !resolveBin('xelatex') && '未安装 XeLaTeX',
+test('子文件中的高亮段落独立换行，同时保留转义字符和英文单词', () => {
+  const row = translated()
+  const child = row.origLatex
+  assert.ok(child)
+  const text = tex`\hl{中文 DeepSeek-V4.1 的增长为五十\%，比对照组更高。}`
+  const output = assembleWithMap(child, [{ ...row, file: 'section.tex', start: 0, end: child.length, zhLatex: text }], true)
+  assert.ok(output.text.includes(tex`\ArxivZhHighlight{中}\allowbreak{}\ArxivZhHighlight{文}`))
+  assert.ok(output.text.includes(tex`\ArxivZhHighlight{DeepSeek-V4.1}`))
+  assert.ok(output.text.includes(tex`\ArxivZhHighlight{\%，}`))
+  assert.equal(output.text.replaceAll('\\allowbreak{}', '').replace(/\\ArxivZhHighlight\{([^{}]*)\}/g, '$1').trim(), text.slice(4, -1))
+})
+
+test('hjfy-pdflatex 实编带原色的多行中文高亮表格，不出现 SOUL Reconstruction failed', {
+  skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex',
 }, async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'arxiv-highlight-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }))
@@ -76,7 +89,7 @@ test('XeLaTeX 实编带原色的多行中文高亮表格，不出现 SOUL Recons
   assert.ok(full.includes('\\sethlcolor{exampleyellow}'))
   assert.ok(full.includes('\\SOUL@hlcolor'))
   await writeFile(path.join(dir, file), full)
-  const run = await runLatex('xelatex', dir, file, { draft: true, enableInstaller: false })
+  const run = await runLatex('hjfy-pdflatex', dir, file, { draft: true })
   if (run.code && /File .soul\.sty. not found/.test(run.stdout)) return t.skip('此环境没有可选的 soul 宏包')
   assert.equal(run.code, 0, run.stdout.slice(-850))
   assert.doesNotMatch(await readFile(path.join(dir, 'main.log'), 'utf8'), /Overfull \\hbox|Reconstruction failed|Undefined control sequence/)

@@ -13,7 +13,7 @@ test('同一论文两个进程的自动与原页模式不会并发翻译同一 P
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-pdf-modes-'))
   process.env.ARXIV_CACHE_ROOT = dir
   process.env.DEEPSEEK_API_KEY = 'offline-pdf-writer'
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
   const { paperAction, activeJobCount, getState } = await import('../src/lib/pipeline')

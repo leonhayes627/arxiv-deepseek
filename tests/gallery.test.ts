@@ -116,8 +116,8 @@ test('普通照片、独立子图编号、宏参数、手工编排和不完整�
   ]) assert.ok(flowSmallPanels(source) === source)
 })
 
-test('XeLaTeX 续图保留全部图片和图号，后一张图仍按顺序编号',
-  { skip: !resolveBin('xelatex') && '未安装 XeLaTeX' }, async t => {
+test('hjfy-pdflatex 续图保留全部图片和图号，后一张图仍按顺序编号',
+  { skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex' }, async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-gallery-'))
     t.after(() => fs.rm(dir, { recursive: true, force: true }))
     // Keep this fixture independent of installed CJK fonts and image files.
@@ -132,7 +132,7 @@ test('XeLaTeX 续图保留全部图片和图号，后一张图仍按顺序编号
 \typeout{AZPICTURES:\the\pictures}
 \end{document}`)
     await fs.writeFile(path.join(dir, 'main.tex'), doc)
-    const result = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     if (/File .subcaption\.sty. not found/.test(result.stdout)) return t.skip('未安装 subcaption')
     assert.equal(result.code, 0, result.stdout.slice(-1100))
     const aux = await fs.readFile(path.join(dir, 'main.aux'), 'utf8')

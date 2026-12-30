@@ -21,7 +21,7 @@ test('部分译文的离线重编、断点恢复和已确认的补译范围', { 
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-partial-101-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-partial-fixture'
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   t.after(async () => {

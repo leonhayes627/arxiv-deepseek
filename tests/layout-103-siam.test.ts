@@ -15,7 +15,7 @@ test('旧 SIAM 仅在主文档导入特定类前设置一次性兼容钩子', ()
   const s = injectChinese(journal).tex
   assert.ok(s.indexOf(tex`\let\ArxivZhSiamStep`) >= 0)
   assert.ok(s.indexOf(tex`\let\ArxivZhSiamStep`) < s.indexOf(tex`\documentclass`))
-  assert.ok(s.indexOf(tex`\documentclass[review]{siamart1116}`) < s.indexOf('{ctex}'))
+  assert.ok(s.includes(tex`\documentclass[review]{siamart1116}`) && !s.includes('{ctex}'))
   assert.equal(injectChinese(s).tex.split(tex`\let\ArxivZhSiamStep`).length, 2)
   for (const other of [
     journal.replace('siamart1116', 'siamart220329'), journal.replace('review', 'bakoma'),
@@ -28,9 +28,9 @@ test('仅为网址内的数学波浪号补字形，普通地址、正文和作�
   for (const command of ['url', 'nolinkurl']) {
     const value = '\\' + command + '{https://example.invalid/∼name}'
     const { tex: s, notes } = sample(value)
-    assert.ok(s.includes(value))
-    assert.ok(s.includes(tex`\ifdefined\XeTeXversion\ifdefined\UrlSpecials`))
-    assert.ok(s.includes(tex`\@ifpackageloaded{url}`))
+    assert.ok(s.includes(tex`\ensuremath{\sim}`))
+    if (command === 'url') assert.ok(s.includes(tex`\href{https://example.invalid/∼name}`))
+    else assert.ok(!s.includes(tex`\href{https://example.invalid/∼name}`))
     assert.ok(notes.some(note => note.includes('链接地址不变')))
   }
   for (const value of [
@@ -38,11 +38,11 @@ test('仅为网址内的数学波浪号补字形，普通地址、正文和作�
     tex`Use ∼ in the paragraph. \url{https://example.invalid/other}`,
     tex`\verb|\url{https://example.invalid/∼name}|`, tex`\href{https://example.invalid/∼name}{Documentation}`,
     tex`\def\UrlSpecials{}\url{https://example.invalid/∼name}`,
-  ]) assert.ok(!sample(value).tex.includes(tex`\do∼`), value)
+  ]) assert.ok(!sample(value).tex.includes(tex`\ensuremath{\sim}`), value)
 })
 
-test('Xe 在精确匹配的旧 SIAM 环境内恢复原计数器，离开类后恢复宏包策略', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('旧 SIAM 只恢复已知的计数器，保留模板自己的包和图片配置', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-siam-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -70,21 +70,21 @@ test('Xe 在精确匹配的旧 SIAM 环境内恢复原计数器，离开类后�
 \if@nohypdvips\typeout{AZ:NOHYPDVIPS}\fi
 \def\Gin@extensions{.eps}`
     await write('siamart1116.cls', cls)
-    const run = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     assert.equal(run.code, 0, run.stdout.slice(-900))
     const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
     const match = date === '2016/11/15' && !custom
     assert.equal(log.includes('AZ:KERNEL'), match)
-    assert.equal(log.includes('AZ:NOHYPDVIPS'), match)
-    assert.equal(log.includes('AZ:BREAKURL'), !match)
-    assert.ok(log.includes('AZ:EXT=' + (match ? '.pdf,.png' : '.eps')))
+    assert.ok(!log.includes('AZ:NOHYPDVIPS'))
+    assert.ok(log.includes('AZ:BREAKURL'))
+    assert.ok(log.includes('AZ:EXT=.eps'))
     assert.ok(log.includes('AZ:RESTORED'))
     assert.equal(await fs.readFile(path.join(dir, 'siamart1116.cls'), 'utf8'), cls)
   }
 })
 
-test('Xe 生成的实际 PDF 同时保留 U+223C 和 ASCII 波浪号地址，无 url 宏包也可编译', {
-  skip: (!resolveBin('xelatex') || !resolveBin('pdfinfo') || !resolveBin('pdftotext')) && '需要 XeLaTeX 和 Poppler',
+test('原生 PDF 同时保留 U+223C 和 ASCII 波浪号地址，无 url 宏包也可编译', {
+  skip: (!resolveBin('hjfy-pdflatex') || !resolveBin('pdfinfo') || !resolveBin('pdftotext')) && '需要 hjfy-pdflatex 和 Poppler',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-url-glyph-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -95,7 +95,7 @@ test('Xe 生成的实际 PDF 同时保留 U+223C 和 ASCII 波浪号地址，无
 \url{` + target + tex`}\par\url{` + ordinary + tex`}
 \end{document}`
     await fs.writeFile(path.join(dir, 'main.tex'), injectChinese(src).tex)
-    const result = await runLatex('xelatex', dir, 'main.tex', { draft, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft })
     assert.equal(result.code, 0, result.stdout.slice(-800))
     const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
     assert.doesNotMatch(log, /Missing character: There is no ∼/)

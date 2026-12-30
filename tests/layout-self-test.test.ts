@@ -28,34 +28,20 @@ test('layout self-test only allows a local POST with an empty object, never pape
 })
 
 test('missing local compiler is actionable, multiple windows share a single check', async () => {
-  const old = process.env.MIKTEX_BIN
+  const old = process.env.ARXIV_PDFTEX_ROOT
   try {
-    process.env.MIKTEX_BIN = path.join(os.tmpdir(), 'not-a-tex-installation-' + process.pid)
+    process.env.ARXIV_PDFTEX_ROOT = path.join(os.tmpdir(), 'not-a-tex-installation-' + process.pid)
     const first = testLocalLayout()
     assert.equal(first, testLocalLayout())
     const result = await first
     assert.equal(result.status, 'error')
-    assert.match(result.message, /MiKTeX/)
+    assert.match(result.message, /hjfy-pdflatex/)
     assert.doesNotMatch(result.message, /not-a-tex-installation/)
     const next = testLocalLayout()
     assert.notEqual(next, first)
     await next
   } finally {
-    if (old === undefined) delete process.env.MIKTEX_BIN
-    else process.env.MIKTEX_BIN = old
+    if (old === undefined) delete process.env.ARXIV_PDFTEX_ROOT
+    else process.env.ARXIV_PDFTEX_ROOT = old
   }
-})
-
-test('Windows 缺少任一中文字体时选择 Fandol，完整字体集保留系统字体', async t => {
-  const fs = await import('node:fs/promises')
-  const { chineseFontset } = await import('../src/lib/latex/preamble')
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'arxiv-fonts-'))
-  t.after(() => fs.rm(dir, { recursive: true, force: true }))
-  await fs.mkdir(path.join(dir, 'Fonts'))
-  for (const file of ['simsun.ttc', 'simhei.ttf', 'simkai.ttf', 'simfang.ttf']) {
-    assert.equal(chineseFontset('win32', dir), 'fandol')
-    await fs.writeFile(path.join(dir, 'Fonts', file), '')
-  }
-  assert.equal(chineseFontset('win32', dir), 'windows')
-  assert.equal(chineseFontset('linux', dir), 'fandol')
 })

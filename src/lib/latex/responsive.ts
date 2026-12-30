@@ -33,7 +33,7 @@ export const responsiveLayout = String.raw`\makeatletter
   \begingroup
   \ifdefined\az@inmath
     \setlength{\az@width}{#1}%
-    \ifdim\az@width<100pt
+    \ifdim\az@width<180pt
       \edef\az@key{99999:\number\az@width}%
       \typeout{AZCELL:\az@key}%
       \ifcsname azw:\az@key\endcsname
@@ -99,6 +99,14 @@ export const responsiveLayout = String.raw`\makeatletter
     \ifdim\emergencystretch<6em\emergencystretch=6em\fi
   \fi
 }
+% A REVTeX bibliography may start in the final few lines of a column.
+% Detect a failed split at that boundary before reserving any extra room.
+\@ifclassloaded{revtex4-2}{\let\az@rev\@empty}{\@ifclassloaded{revtex4-1}{\let\az@rev\@empty}{}}
+\ifdefined\az@rev\ifdefined\bibliography
+  \AddToHook{cmd/bibliography/before}{\typeout{AZREVBIB}%
+    \ifdefined\az@bibgap\par\addvspace{1.5\baselineskip}\fi}
+  \AddToHook{cmd/bibliography/after}{\typeout{AZREVBIBEND}}
+\fi\fi
 \newcount\az@longserial
 \AddToHook{env/longtable/begin}{%
   \global\advance\az@longserial\@ne
@@ -109,21 +117,26 @@ export const responsiveLayout = String.raw`\makeatletter
     \@tempdima=\csname azl:\the\az@longserial\endcsname pt\relax
     \@tempdima=\arraystretch\@tempdima
     \edef\arraystretch{\strip@pt\@tempdima}%
+    \ifdefined\az@rev\ifdefined\LTpre
+      \ifdim\LTpre>.5\baselineskip\LTpre=.5\baselineskip\fi
+    \fi\fi
     \typeout{arxiv-zh-fit: longtable line \the\inputlineno}%
   \fi}
 \AddToHook{env/longtable/after}{\typeout{AZLONGEND}}
 \ifdefined\maketitle
 \AddToHook{cmd/maketitle/before}{%
+  \typeout{AZTITLESTART}%
   \let\az@title\@empty
   \ifdefined\az@compacttitle
     \let\az@origspread\baselinestretch
     \@tempdima=.965pt
-    \ifdefined\az@talltitle\@tempdima=.90pt\fi
+    \ifdefined\az@talltitle\@tempdima=.88pt\fi
     \@tempdima=\baselinestretch\@tempdima
     \edef\baselinestretch{\strip@pt\@tempdima}\selectfont
     \typeout{arxiv-zh-fit: title line \the\inputlineno}%
   \fi}
 \AddToHook{cmd/maketitle/after}{%
+  \typeout{AZTITLEEND}%
   \let\az@title\@undefined
   \ifdefined\az@origspread
     \let\baselinestretch\az@origspread\selectfont
@@ -227,9 +240,11 @@ export function measureColumns(log: string, previous: ReadonlyMap<string, number
     if (line === 'AZEND') { nested.pop(); continue }
     if (line.startsWith('AZCELL:')) {
       if (nested.length >= 32) break
-      const cell = /^AZCELL:([1-9]\d{0,4}):([1-9]\d{0,6})$/.exec(line)
+      const cell = /^AZCELL:([1-9]\d{0,4}):([1-9]\d{0,7})$/.exec(line)
       const size = Number(cell?.[2])
-      nested.push(cell && size >= 2 * sp && size < 100 * sp ? cell[1] + ':' + cell[2] : undefined)
+      // A fixed math annotation can be wider than a normal table column.
+      const limit = cell?.[1] === '99999' ? 180 : 100
+      nested.push(cell && size >= 2 * sp && size < limit * sp ? cell[1] + ':' + cell[2] : undefined)
       continue
     }
     const key = nested.at(-1)
@@ -238,7 +253,9 @@ export function measureColumns(log: string, previous: ReadonlyMap<string, number
     if (!Number.isFinite(excess) || excess < .25) continue
     const width = Number(key.split(':')[1])
     const extra = (previous.get(key) ?? 0) + Math.ceil((excess + .16) * sp)
-    if (extra > Math.min(20 * sp, width * .8) || (next.size >= 256 && !next.has(key))) continue
+    // A 0.1 cm stub can need an additional 3–4 pt for a rotated
+    // multirow label. Bound the adjustment to a small fixed allowance.
+    if (extra > Math.min(20 * sp, Math.max(width * .8, 4 * sp)) || (next.size >= 256 && !next.has(key))) continue
     next.set(key, Math.max(next.get(key) ?? 0, extra))
   }
   return next
@@ -247,6 +264,8 @@ export function measureColumns(log: string, previous: ReadonlyMap<string, number
 export type HeightPlan = {
   title: boolean
   compactAgain?: boolean
+  compactToc?: boolean
+  bibliographyGap?: boolean
   longTables: ReadonlySet<number>
   longTablePass?: ReadonlyMap<number, number>
   floats?: ReadonlyMap<string, number>
@@ -261,7 +280,26 @@ function measureCrowdedFloats(log: string, previous?: ReadonlyMap<string, number
   if (!log.includes('Overfull \\vbox')) return plan
   let excess = 0, remaining = 0, width = 0, height = 0
   let best = 0, key = ''
+  // Several individually short figures can jointly overflow the same
+  // column. Never add adjacent columns or unrelated pages together.
+  const groups = new Map<string, { count: number; sum: number; max: number; target: string }>()
   const save = () => {
+    if (!key && height) {
+      // A spanning figure consumes height in *both* columns. Pair it
+      // with each column independently. Do not add side-by-side boxes.
+      const wide = groups.get('wide')
+      for (const group of groups.values()) {
+        const header = wide === group ? undefined : wide
+        const count = group.count + (header?.count ?? 0)
+        const sum = group.sum + (header?.sum ?? 0)
+        const largest = header && header.max > group.max ? header : group
+        if (count < 2 || sum < .88 * height || sum > 1.04 * height ||
+            largest.max < .17 * height || largest.max <= best) continue
+        best = largest.max
+        key = largest.target
+      }
+    }
+    groups.clear()
     if (key && plan.size < 48 && excess > 0 && excess < .06 * best) plan.set(key, excess)
     best = 0
     key = ''
@@ -281,10 +319,23 @@ function measureCrowdedFloats(log: string, previous?: ReadonlyMap<string, number
       height = remaining = +dimensions[2]
       width = +dimensions[1]
     } else if (height && line.startsWith('AZB:F:')) {
-      const box = /^AZB:F:([1-9]\d{0,6}):(\d+):([1-9]\d{0,8}):\d+:-?\d+:-?\d+$/.exec(line)
+      const box = /^AZB:F:([1-9]\d{0,6}):(\d+):([1-9]\d{0,8}):\d+:(-?\d+):-?\d+$/.exec(line)
       if (!box) continue
       const h = +box[3]
-      if (h > height || h < .17 * height) continue
+      if (h > height) continue
+      const column = Math.abs(+box[2] - width) < sp ? 'wide' :
+        Math.round(+box[2] / sp) + ':' + Math.round(+box[4] / sp)
+      if (groups.has(column) || groups.size < 16) {
+        const group = groups.get(column) ?? { count: 0, sum: 0, max: 0, target: '' }
+        group.count++
+        group.sum += h
+        if (h > group.max) {
+          group.max = h
+          group.target = box[1] + ':' + box[3]
+        }
+        groups.set(column, group)
+      }
+      if (h < .17 * height) continue
       if (h >= .82 * remaining && h > best) {
         best = h
         key = box[1] + ':' + box[3]
@@ -302,11 +353,33 @@ export function measureHeights(log: string, previous?: HeightPlan): HeightPlan {
   const longTables = new Set(previous?.longTables)
   const longTablePass = new Map(previous?.longTablePass)
   let current = 0, firstPage = true, tallTitle = false, largeOutput = false, floatsOnly = false
+  let inTitle = false, continuedTitle = false
+  let atReferences = false, bibliographyGap = previous?.bibliographyGap
+  let tocPages = -1, compactToc = previous?.compactToc
   for (const line of log.split(/\r?\n/)) {
-    if (line.startsWith('AZLONG:')) current = Number(/^AZLONG:([1-9]\d{0,3})$/.exec(line)?.[1]) || 0
+    if (line === 'AZTOCSTART') tocPages = 0
+    else if (tocPages >= 0 && line.startsWith('AZP:')) tocPages++
+    else if (tocPages >= 0 && line.startsWith('AZTOCEND:')) {
+      const match = /^AZTOCEND:(\d{1,9}):(\d{1,9})$/.exec(line)
+      if (match && Number(match[2]) > 0) {
+        const fraction = Number(match[1]) / Number(match[2])
+        // A page break can still be queued when the .toc file ends.
+        if ((tocPages === 0 && fraction > 1 && fraction < 1.12) ||
+            (tocPages === 1 && fraction > 0 && fraction < .13)) compactToc = true
+      }
+      tocPages = -1
+    }
+    if (line === 'AZREVBIB') atReferences = true
+    if (line === 'AZREVBIBEND' || line.startsWith('AZP:')) atReferences = false
+    if (line === 'AZTITLESTART') inTitle = true
+    else if (line === 'AZTITLEEND') inTitle = false
+    else if (line.startsWith('AZLONG:')) current = Number(/^AZLONG:([1-9]\d{0,3})$/.exec(line)?.[1]) || 0
     else if (line === 'AZLONGEND') current = 0
     else if (line.startsWith('AZP:')) firstPage = false
-    else if (firstPage && /Optional argument of \\twocolumn\s+too tall on page/.test(line)) tallTitle = true
+    else if (/Optional argument of \\twocolumn\s+too tall on page/.test(line)) {
+      if (firstPage) tallTitle = true
+      else if (inTitle) continuedTitle = true
+    }
     else if (firstPage && /^LaTeX Warning: Text page .+ contains only floats\./.test(line)) floatsOnly = true
     else if (line.startsWith('Overfull ')) {
       const bad = /^Overfull \\vbox \(([\d.]+)pt too high\) has occurred while \\output is active/.exec(line)
@@ -317,13 +390,14 @@ export function measureHeights(log: string, previous?: HeightPlan): HeightPlan {
           longTablePass.set(current, Math.min(2, (previous?.longTablePass?.get(current) ?? -1) + 1))
           longTables.add(current)
         }
+        else if (atReferences) bibliographyGap = true
         else if (firstPage) largeOutput = true
       }
     }
   }
-  return { title: !!previous?.title || (tallTitle && (largeOutput || floatsOnly)), longTables, longTablePass,
+  return { title: !!previous?.title || continuedTitle || (tallTitle && (largeOutput || floatsOnly)), longTables, longTablePass,
     compactAgain: !!previous?.compactAgain || (!!previous?.title && tallTitle && floatsOnly),
-    floats: measureCrowdedFloats(log, previous?.floats) }
+    ...(compactToc && { compactToc }), ...(bibliographyGap ? { bibliographyGap } : {}), floats: measureCrowdedFloats(log, previous?.floats) }
 }
 
 /** One replacement line keeps source lines stable for the repair loop. */
@@ -338,9 +412,11 @@ export function applyLayoutPlan(source: string, plan: ReadonlyMap<string, number
       commands.push('\\expandafter\\def\\csname aznatural:' + key.slice(5) + '\\endcsname{}')
       continue
     }
-    if (!/^[1-9]\d{0,4}:[1-9]\d{0,6}$/.test(key) || !Number.isSafeInteger(value) || value < 1 || value > 20 * sp) continue
+    if (!/^(?:[1-9]\d{0,4}:[1-9]\d{0,6}|99999:1\d{7})$/.test(key) || !Number.isSafeInteger(value) || value < 1 || value > 20 * sp) continue
     commands.push('\\expandafter\\def\\csname azw:' + key + '\\endcsname{' + value + '}')
   }
+  if (heights?.compactToc) commands.push('\\let\\ArxivZhCompactToc\\@empty')
+  if (heights?.bibliographyGap) commands.push('\\let\\az@bibgap\\@empty')
   if (heights?.title) commands.push('\\let\\az@compacttitle\\@empty')
   if (heights?.title && heights.compactAgain) commands.push('\\let\\az@talltitle\\@empty')
   for (const id of heights?.longTables ?? []) {

@@ -132,8 +132,8 @@ test('只有纸面确实印有明确留白声明才能免除页底孤行提示�
   assert.equal(issues[0].kind, 'blank')
 })
 
-test('真实 XeLaTeX 和 Poppler 识别无浮动体的页码孤页和真空页，保留书籍分隔和声明页', {
-  skip: (!resolveBin('xelatex') || !resolveBin('pdftotext') || !resolveBin('pdftoppm')) && '需 XeLaTeX 与 Poppler',
+test('真实 hjfy-pdflatex 和 Poppler 识别无浮动体的页码孤页和真空页，保留书籍分隔和声明页', {
+  skip: (!resolveBin('hjfy-pdflatex') || !resolveBin('pdftotext') || !resolveBin('pdftoppm')) && '需 hjfy-pdflatex 与 Poppler',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-folio-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -146,7 +146,7 @@ test('真实 XeLaTeX 和 Poppler 识别无浮动体的页码孤页和真空页�
     tex`\clearpage\thispagestyle{empty}\begin{center}7\end{center}\clearpage`,
     body, tex`\end{document}`].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { enableInstaller: false })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { })
   assert.equal(run.code, 0, run.stdout.slice(-1000))
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   const pdf = path.join(dir, 'main.pdf')

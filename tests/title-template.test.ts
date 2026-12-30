@@ -62,7 +62,7 @@ Our method is called \ModelSymbol{} and is based on prior work.
   assert.equal(rows[0].tokens[0].raw, '\\ModelSymbol')
 })
 
-test('pdfTeX metadata stays out of prose and only literal fields go to hyperref', () => {
+test('pdfTeX metadata stays out of prose and retains native primitives and macro fields', () => {
   const source = tex`\begin{document}
 \pdfinfo{
  /Author (A Team)
@@ -75,8 +75,8 @@ The study uses two different cameras.
   assert.equal(scanLatex(source).segments.length, 1)
   const out = sanitizePreamble(source).tex
   assert.equal(out.split('\n').length, source.split('\n').length)
-  assert.match(out, /\\hypersetup\{pdfauthor=\{A Team\},pdfsubject=\{Robotics\}\}/)
-  assert.doesNotMatch(out, /@title|\\macro|\\pdfinfo/)
+  assert.equal(out, source)
+  assert.doesNotMatch(out, /\\hypersetup/)
   const sample = tex`% \pdfinfo{/Author (Anyone)}
 \begin{verbatim}
 \pdfinfo{/Author (Anyone)}
@@ -126,8 +126,8 @@ test('verbatim measurement leaves notebook cells, literal examples and exact ide
   }
 })
 
-test('XeLaTeX honors the declared Unicode mapping and fits a long verbatim list locally',
-  { skip: !resolveBin('xelatex') && '未安装 XeLaTeX' }, async t => {
+test('hjfy-pdflatex honors the declared Unicode mapping and fits a long verbatim list locally',
+  { skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex' }, async t => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'arxiv-names-'))
     t.after(() => rm(dir, { recursive: true, force: true }))
     const source = tex`\documentclass{article}
@@ -141,7 +141,7 @@ ${list}
 \end{document}`
     const out = sanitizePreamble(source).tex
     await writeFile(path.join(dir, 'main.tex'), out, 'utf8')
-    const run = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     assert.equal(run.code, 0, run.stdout.slice(-900))
     const log = await readFile(path.join(dir, 'main.log'), 'utf8')
     assert.match(log, /^AZ-MINUS-PRINTED/m)

@@ -37,8 +37,8 @@ test('JSS 只调整显式按行宽缩放的单个表格的紧邻表注，标题�
   assert.ok(!injectChinese(make(sample, journal + tex`\pagestyle{custom}`)).tex.includes('ArxivZhJssHead'))
 })
 
-test('Xe 仅在旧 JSS 完整宏包列表中略过 ae，保留作者三个字体族、后续包和真实溢出', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('pdfLaTeX 保留旧 JSS 的 ae、作者字体族和真实溢出，只有受影响的版本修订表注宽度', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-jss-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -69,14 +69,14 @@ test('Xe 仅在旧 JSS 完整宏包列表中略过 ae，保留作者三个字体
       tex`\AtBeginDocument{\markboth{\centerline{Left}}{\centerline{Right}}\pagestyle{myheadings}}`,
     ].join('\n')
     await write('jss.cls', cls)
-    const run = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     assert.equal(run.code, 0, run.stdout.slice(-950))
     const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
-    const active = date === '2015/09/01' && request === packages
-    assert.equal(log.includes('AZ:AELOADED'), !active)
+    const active = date === '2015/09/01'
+    assert.ok(log.includes('AZ:AELOADED'))
     assert.equal(log.includes('AZ:NOTESFIT'), active)
     assert.ok(log.includes('AZ:AFTER'))
-    assert.ok(log.includes('AZ:FONT:TU,lmr,lmss,lmtt'))
+    assert.ok(log.includes('AZ:FONT:T1,lmr,lmss,lmtt'))
     assert.match(log, /Overfull \\hbox \(35(?:\.0+)?pt too wide\)/)
     if (active) assert.doesNotMatch(log, /Overfull \\hbox [^\n]*\\output is active/)
     assert.equal(await fs.readFile(path.join(dir, 'jss.cls'), 'utf8'), cls)

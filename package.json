@@ -1,6 +1,6 @@
 {
   "name": "arxiv-translator",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "private": true,
   "engines": {
     "node": ">=22"
@@ -9,6 +9,7 @@
     "dev": "next dev -H 127.0.0.1 -p 3000",
     "build": "next build",
     "build:desktop": "node desktop/build.mjs",
+    "prepare:pdftex": "python -I desktop/build-pdftex.py .cache/_desktop/downloads/pdftex .cache/_desktop/pdftex",
     "start": "next start -H 127.0.0.1 -p 3000",
     "test": "tsx scripts/test-quality.ts && tsx --test --test-concurrency=4 tests/*.test.ts",
     "typecheck": "tsc --noEmit",

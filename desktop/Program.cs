@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("arXiv 译读")]
 [assembly: AssemblyProduct("arXiv 译读")]
 [assembly: AssemblyDescription("DeepSeek 论文翻译与中英对照阅读")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 internal static class Program {
     internal const string Title = "arXiv 译读";
@@ -105,7 +105,7 @@ internal static class Program {
             // Keep a damaged version untouched. Never erase any part of the paper library.
             folder = Path.Combine(parent, stem + "-" + (++attempt));
         }
-        status.Report("正在展开本地组件，首次打开需要几秒钟…");
+        status.Report("正在校验窗口和 pdfLaTeX 排版组件，首次启动需要一些时间…");
         string temp = Path.Combine(parent, "setup-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         try {
@@ -113,7 +113,10 @@ internal static class Program {
                 if (input == null || Hash(input) != Bundle.Id) throw new InvalidDataException("安装包校验失败，请重新获取完整的 EXE。");
                 input.Position = 0;
                 using (var zip = new ZipArchive(input, ZipArchiveMode.Read)) {
+                    int completed = 0;
                     foreach (var entry in zip.Entries) {
+                        if (++completed % 400 == 1)
+                            status.Report("正在安装本地组件 " + (100 * completed / zip.Entries.Count) + "%    仅首次启动需要展开文件");
                         stop.ThrowIfCancellationRequested();
                         string target = Path.GetFullPath(Path.Combine(temp, entry.FullName));
                         if (entry.FullName.Contains(":") || !target.StartsWith(temp + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))

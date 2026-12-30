@@ -103,7 +103,7 @@ test('免费检查只预报，免费重编离线修复并保留恢复原缓存�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-cached-call-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   delete process.env.DEEPSEEK_API_KEY
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }))
   const calls = t.mock.method(globalThis, 'fetch', async () => { throw new Error('network forbidden') })

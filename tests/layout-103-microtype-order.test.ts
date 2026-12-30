@@ -14,17 +14,17 @@ const sample = tex`\documentclass{article}
 \usepackage{microtype}
 \begin{document}A short document.\end{document}`
 
-test('旧字体模板在间接载入 microtype 前传递 Xe 选项，保留其余参数，重复处理不叠加', () => {
+test('原生排版保留 microtype 和旧字体选项，重复处理不叠加', () => {
   const input = sample.replace('{microtype}', '[tracking=true]{microtype}')
   const preamble = sanitizePreamble(input).tex
-  assert.ok(preamble.startsWith(early + tex`\documentclass`))
-  assert.equal(preamble.split('protrusion=false').length, 2)
+  assert.equal(preamble, input)
+  assert.ok(!preamble.includes('protrusion=false'))
   assert.ok(preamble.includes(tex`\usepackage[tracking=true]{microtype}`))
   assert.equal(sanitizePreamble(preamble).tex, preamble)
   const full = injectChinese(input)
   assert.ok(full.injected)
-  assert.ok(full.tex.indexOf(early) < full.tex.indexOf(tex`\documentclass`))
-  assert.ok(full.tex.includes('{ctex}'))
+  assert.ok(!full.tex.includes(early))
+  assert.ok(full.tex.includes('{times}') && !full.tex.includes('{ctex}'))
 })
 
 test('显式控制悬挂和联合激活的选项优先，普通类、注释和正文示例不触发', () => {
@@ -41,8 +41,8 @@ test('显式控制悬挂和联合激活的选项优先，普通类、注释和�
   ]) assert.ok(!sanitizePreamble(input).tex.includes(early), input)
 })
 
-test('Xe 中先由样式加载的 microtype 已收到 protrusion=false，用户选项不被覆盖', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('由样式先加载的 microtype 默认不禁用悬挂，用户选项保持生效', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-micro-first-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -51,9 +51,9 @@ test('Xe 中先由样式加载的 microtype 已收到 protrusion=false，用户�
 \@ifpackagewith{microtype}{protrusion=false}{\typeout{AZ:FALSE}}{\typeout{AZ:OTHER}}`)
   for (const input of [sample, tex`\PassOptionsToPackage{protrusion=true}{microtype}` + sample]) {
     await fs.writeFile(path.join(dir, 'main.tex'), sanitizePreamble(input).tex)
-    const result = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     assert.equal(result.code, 0, result.stdout.slice(-800))
     const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
-    assert.ok(log.includes(input === sample ? 'AZ:FALSE' : 'AZ:OTHER'))
+    assert.ok(log.includes('AZ:OTHER') && !log.includes('AZ:FALSE'))
   }
 })

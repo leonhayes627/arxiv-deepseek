@@ -295,6 +295,42 @@ function resolveInput(file: FileInput, definitions: InputDefinitions): FileInput
   return { ...file, target, directory, dynamic: computed.test((directory ?? '') + target) }
 }
 
+/** Some submissions store complete floats in a separate declarations
+ * file. Expose only a parameterless, unambiguous definition followed by
+ * a direct invocation in the document. An unused example must stay local. */
+export function floatMacroEvents(file: string, source: string, exists?: FileExists) {
+  const text = activeSource(source, exists)
+  const groupAt = groupReader(text)
+  const commands = /\\([A-Za-z@]+|.)|[{}]/g
+  const result: { file: string; start: number; name: string; kind: 'definition' | 'other' | 'call' | 'document' }[] = []
+  let braces = 0
+  for (let m; (m = commands.exec(text));) {
+    const start = m.index, end = commands.lastIndex, name = m[1]
+    if (!name) { braces += m[0] === '{' ? 1 : -1; continue }
+    const entry = definition(text, name, end, groupAt)
+    if (entry) {
+      const body = entry.body
+      const literal = !braces && !entry.args && /^(?:newcommand|def|gdef)$/.test(name) &&
+        body.length < 131072 && !/#[1-9]/.test(body) && /\\caption(?:of)?\b/.test(body) &&
+        /^\s*(?:\\renewcommand\s*\{\\[A-Za-z]+\}\s*\{(?:[^{}]|\{[^{}]{0,48}\}){1,96}\}\s*){0,12}\\begin\s*\{(?:figure|table)\*?\}/.test(body) &&
+        /\\end\s*\{(?:figure|table)\*?\}\s*$/.test(body)
+      result.push({ file, start, name: entry.name, kind: literal ? 'definition' : 'other' })
+      commands.lastIndex = entry.end
+      continue
+    }
+    commands.lastIndex = skipLiteral(text, name, end)
+    if (braces || commands.lastIndex !== end) continue
+    if (name === 'begin' && /^\s*\{document\}/.test(text.slice(end, end + 48))) {
+      result.push({ file, start, name, kind: 'document' })
+    } else if (/^[A-Za-z]{2,64}$/.test(name) && /^[ \t]*(?:\{\})?[ \t]*(?:\r?\n|$)/.test(text.slice(end, end + 256)) &&
+        /(?:^|\n)[ \t]*$/.test(text.slice(Math.max(0, start - 256), start))) {
+      result.push({ file, start, name, kind: 'call' })
+    }
+    if (result.length > 16384) return []
+  }
+  return result
+}
+
 /** A generator lets definitions read from a preamble file take effect when
  * returning to its caller. Never visit the body of an unused macro. */
 export function* inputEvents(source: string, definitions: InputDefinitions, exists?: FileExists): Generator<FileInput, number> {

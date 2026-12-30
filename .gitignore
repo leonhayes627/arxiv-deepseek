@@ -2,6 +2,8 @@ node_modules/
 .next/
 .cache/
 *.tsbuildinfo
+__pycache__/
+*.pyc
 next-env.d.ts
 .DS_Store
 .env*

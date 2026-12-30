@@ -55,8 +55,8 @@ test('不改手工留白、非相邻行、嵌套、宏定义和无法跟随栏�
   ]) assert.equal(layoutSource(raw), raw)
 })
 
-test('XeLaTeX 编译非等宽带连接空格的子图，超宽消失且两份子标签均能写入', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 编译非等宽带连接空格的子图，超宽消失且两份子标签均能写入', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-tied-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -66,7 +66,7 @@ test('XeLaTeX 编译非等宽带连接空格的子图，超宽消失且两份子
 \IfFileExists{subcaption.sty}{\usepackage{subcaption}}{\typeout{AZSKIP-SUBCAPTION}\stop}
 \begin{document}`, body, tex`\end{document}`].join('\n')
     await fs.writeFile(path.join(dir, name + '.tex'), input)
-    const run = await runLatex('xelatex', dir, name + '.tex', { draft: true, enableInstaller: false })
+    const run = await runLatex('hjfy-pdflatex', dir, name + '.tex', { draft: true })
     const log = await fs.readFile(path.join(dir, name + '.log'), 'utf8')
     if (log.includes('AZSKIP-SUBCAPTION')) return t.skip('需要 subcaption 宏包')
     assert.equal(run.code, 0, run.stdout.slice(-750))

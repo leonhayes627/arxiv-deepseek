@@ -10,7 +10,7 @@ test('离线重编前检查正文译文，只有标题时保留可续译的断�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-partial-recompile-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = ''
   t.after(async () => {
     if (path.dirname(dir) === parent && path.basename(dir).startsWith('arxiv-partial-recompile-')) {

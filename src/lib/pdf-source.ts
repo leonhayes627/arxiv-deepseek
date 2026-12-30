@@ -430,7 +430,7 @@ function* parsedBlocks(xml: string, width: number, height: number) {
 
 async function extract(file: string) {
   const binary = resolveBin('pdftotext')
-  if (!binary) throw new Error('没有找到 pdftotext。请安装包含此工具的 Poppler 或 MiKTeX。')
+  if (!binary) throw new Error('缺少 PDF 文字提取工具 pdftotext。请重新打开完整的窗口版，或在源码版准备排版组件。')
   let xml: string
   try {
     const result = await promisify(execFile)(binary, [
@@ -1222,7 +1222,7 @@ const escapes: Record<string, string> = {
   '%': '\\%', '$': '\\$', '&': '\\&', '_': '\\_', '#': '\\#', '{': '\\{', '}': '\\}',
 }
 
-// Fixed math commands work with the default XeTeX fonts. Each math run
+// Fixed math commands use the bundled math fonts. Each math run
 // becomes a protected token before any text is sent for translation.
 const symbols: Record<string, string> = {
   'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'δ': 'delta', 'ε': 'varepsilon', 'ϵ': 'epsilon',

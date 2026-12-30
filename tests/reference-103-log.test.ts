@@ -81,8 +81,8 @@ test('日志摘要丢失明细时不编造标签，普通日志文本和截断�
   assert.doesNotMatch(fallback.join(''), /\d/)
 })
 
-test('真实 XeLaTeX 复核长标签、重复文献键和失效内部链接', {
-  skip: !resolveBin('xelatex') && '需 XeLaTeX',
+test('真实 hjfy-pdflatex 复核长标签、重复文献键和失效内部链接', {
+  skip: !resolveBin('hjfy-pdflatex') && '需 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-ref-log-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -101,7 +101,7 @@ test('真实 XeLaTeX 复核长标签、重复文献键和失效内部链接', {
 \end{document}`.replaceAll('PLACEHOLDER', key)
   await fs.writeFile(path.join(dir, 'main.tex'), tex)
   for (let pass = 0; pass < 2; pass++) {
-    const result = await runLatex('xelatex', dir, 'main.tex', { enableInstaller: false, draft: true })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     if (result.code && /(?:natbib|hyperref)\.sty['’] not found/.test(result.stdout)) {
       t.skip('需 natbib 和 hyperref')
       return

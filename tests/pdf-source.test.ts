@@ -172,6 +172,53 @@ test('PDF 入口拒绝错误格式和非空目录，保留已有用户文件', a
   assert.deepEqual(await fs.readdir(dir), ['main.tex'])
 })
 
+test('首次下载发现明确要求其他引擎的宏包时，优先保留同一版本原页', needsPoppler, async t => {
+  const dir = await workspace(t)
+  const pdf = fixture([[
+    [56, 104, 'We describe experimental observations in the following section.'],
+    [56, 118, 'These results indicate that the model is stable in practice.'],
+  ]])
+  const source = (style: string) => Buffer.from('\\documentclass{article}\n' + style +
+    '\n\\begin{document}\nA complete document with some ordinary English sentences.\n\\end{document}')
+  const automatic = path.join(dir, 'automatic')
+  const calls: string[] = []
+  const result = await downloadSource('2401.12345', '3', automatic, false, async url => {
+    calls.push(url)
+    return url.includes('/src/') ? source('\\usepackage{amsmath, fontspec}') : pdf
+  })
+  assert.deepEqual(calls, ['https://arxiv.org/src/2401.12345v3', 'https://arxiv.org/pdf/2401.12345v3'])
+  assert.equal(result.kind, 'pdf')
+  assert.deepEqual(await fs.readFile(path.join(automatic, 'original.pdf')), pdf)
+  const retained = path.join(dir, 'retained')
+  const latex = source('\\RequirePackage[math-style=TeX]{unicode-math}')
+  const original = await downloadSource('2401.12345', '3', retained, false, async url => {
+    if (url.includes('/src/')) return latex
+    throw new Error('PDF unavailable')
+  })
+  assert.equal(original.kind, 'single-tex')
+  assert.deepEqual(await fs.readFile(path.join(retained, 'main.tex')), latex)
+  assert.equal(await copyCachedSource(retained, path.join(dir, 'new')), false)
+  assert.equal(await copyCachedSource(retained, path.join(dir, 'old'), true), true)
+})
+
+test('多引擎模板、注释、宏定义和未启用的包均保留源码', async t => {
+  const dir = await workspace(t)
+  const variants = ['% \\usepackage{fontspec}', '\\iffalse\\usepackage{unicode-math}\\fi',
+    '\\newcommand{\\activate}{\\RequirePackage{fontspec}}',
+    '\\usepackage{iftex}\\ifPDFTeX\\usepackage[T1]{fontenc}\\else\\usepackage{fontspec}\\fi',
+    '\\usepackage[utf8]{inputenc}\\usepackage{amsmath}']
+  for (const [id, style] of variants.entries()) {
+    const calls: string[] = []
+    const result = await downloadSource('2401.12345', '3', path.join(dir, String(id)), false, async url => {
+      calls.push(url)
+      return Buffer.from('\\documentclass{article}\n' + style +
+        '\n\\begin{document}\nAn example of selectable font packages.\n\\end{document}')
+    })
+    assert.deepEqual(calls, ['https://arxiv.org/src/2401.12345v3'])
+    assert.equal(result.kind, 'single-tex')
+  }
+})
+
 test('双站无源码或返回异常内容时采用同一版本的原版 PDF，原页模式直接取 PDF', needsPoppler, async t => {
   const root = await workspace(t)
   const pdf = fixture([[

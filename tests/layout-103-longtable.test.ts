@@ -53,8 +53,8 @@ test('不猜测长表未知列、自定义间距、双线、绝对尺寸和示�
   assert.equal(layoutSource(literal), literal)
 })
 
-test('XeLaTeX 长表各页不溢出，保留数据顺序、行数和表外间距', {
-  skip: !resolveBin('xelatex') && '未安装 XeLaTeX',
+test('hjfy-pdflatex 长表各页不溢出，保留数据顺序、行数和表外间距', {
+  skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-longtable-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -76,7 +76,7 @@ test('XeLaTeX 长表各页不溢出，保留数据顺序、行数和表外间距
   ].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
   for (let n = 0; n < 2; n++) {
-    const result = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     assert.equal(result.code, 0, result.stdout.slice(-1000))
   }
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')

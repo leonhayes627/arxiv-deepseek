@@ -91,7 +91,7 @@ test('整条流水线在补译时断网，重启后只提交一条缺句，先�
   const dir = await local(t)
   t.mock.method(undici, 'fetch', async () => { throw new Error('Offline test') })
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-sentence-storage'
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const files = await import('../src/lib/paths')

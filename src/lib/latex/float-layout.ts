@@ -350,8 +350,15 @@ export const floatLayout = String.raw`
   \AddToHook{env/table*/begin}{\az@activate}
   \AddToHook{env/listing/begin}{\az@activate}
   \AddToHook{env/listing*/begin}{\az@activate}
-  \az@protectenv{tabular}{table}{\az@titleTabular}
-  \az@protectenv{tabular*}{table}{\az@capture{author}}
+  % threeparttable owns the inner tabular box and uses aftergroup to
+  % measure its width before typesetting the caption. Fit the completed
+  % unit once, without introducing a group inside its measurement.
+  \az@protectenv{threeparttable}{table}{\az@capture{author}}
+  \AddToHook{env/threeparttable/begin}{\let\az@tpt\@empty}
+  \AddToHook{env/tabular/before}{\ifdefined\az@tpt\else\ifdefined\az@title\az@titleTabular\else\az@capture{table}\fi\fi}
+  \AddToHook{env/tabular/after}{\ifdefined\az@tpt\else\az@finish\fi}
+  \AddToHook{env/tabular*/before}{\ifdefined\az@tpt\else\ifdefined\az@title\az@capture{author}\else\az@capture{table}\fi\fi}
+  \AddToHook{env/tabular*/after}{\ifdefined\az@tpt\else\az@finish\fi}
   \ifdefined\@IEEEauthorhalign
     % IEEE conference authors form a vtop, rather than a tabular.
     % Use the actual title width before scaling any long, rigid row.
@@ -379,12 +386,30 @@ export const floatLayout = String.raw`
     % it is visible iff there is still an enclosing float.
     \let\az@floatreset\@floatboxreset
     \def\@floatboxreset{\az@floatreset\let\az@insidefloat\@empty}%
+    \def\az@measurefloat{%
+      \az@fitfloat
+      \global\setbox\@currbox\vbox{\hbox{\az@record{\@currbox}{F}\box\@currbox}}}
+    \let\az@floatready\az@measurefloat
+    % floatrow adds its captions and frame after the kernel closes the
+    % body box. Measure the final assembly just before the kernel checks
+    % its height. In-place [H] floats bypass that check.
+    \@ifpackageloaded{floatrow}{%
+      \let\az@largecheck\@largefloatcheck
+      \def\az@floatready{%
+        \expandafter\ifx\csname end\@currenvir\endcsname\float@endH
+          \az@measurefloat
+        \else\let\az@deferfloat\@empty\fi}
+      \def\@largefloatcheck{%
+        \ifdefined\az@deferfloat
+          \az@measurefloat
+          \let\az@deferfloat\@undefined
+        \fi
+        \az@largecheck}}{}%
     \let\az@endfloatbox\@endfloatbox
     \def\@endfloatbox{%
       \az@endfloatbox
       \ifdefined\az@active\ifdefined\az@insidefloat\else
-        \az@fitfloat
-        \global\setbox\@currbox\vbox{\hbox{\az@record{\@currbox}{F}\box\@currbox}}%
+        \az@floatready%
       \fi\fi}}
 \fi
 \makeatother`

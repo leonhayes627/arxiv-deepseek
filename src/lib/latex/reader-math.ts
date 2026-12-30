@@ -1,6 +1,14 @@
 import { readBraceGroup, skipSpaces, visibleSource } from './lex'
 
-type Definition = { args: number; value: string; paired?: boolean; numericArray?: boolean; coordinate?: boolean }
+type Definition = {
+  args: number
+  value: string
+  paired?: boolean
+  numericArray?: boolean
+  coordinate?: boolean
+  optional?: boolean
+  hiddenSign?: boolean
+}
 
 // These are only used in the text reader. They never change a translation,
 // a cached token or a LaTeX build. Treat source as data, never execute TeX.
@@ -24,6 +32,8 @@ function expression(body: string) {
     .replace(/\\(?:xspace|allowbreak)\b/g, '')
     .replace(/^\\parbox\{#1\}\{\\begin\{flushleft\}\s*#2\s*\\end\{flushleft\}\}$/, '\\parbox{#1}{#2}')
     .replace(/\\ensuremath\s*(?=\{)/g, '')
+    .replace(/^\\ifmmode\s*\\,\s*\\([A-Za-z]+)\$([A-Za-z]{1,4})\$\s*\\else\s*\\,\s*\$\\\1\$\s*\\hbox\{\2\}\s*\\fi$/,
+      (raw, prefix: string, unit: string) => greek.test(prefix) ? '\\,\\' + prefix + '\\mathrm{' + unit + '}' : raw)
     .replace(/^\\ifmmode\s*(\{\\rm\s+#1\})\s*\\else\s*#1\s*\\fi$/, '$1')
     .replace(/^\\raise\s*[\d.]+(?:ex|em|pt)\s*\\hbox\s*\{\$\\scriptstyle\s*(\\[a-zA-Z]+)\$\}$/, '$1')
     .replace(/^\\scalebox\s*\{\s*(\d+|\d*\.\d+)\s*\}\s*\{\s*\$\s*(\\[a-zA-Z]+)\s*\$\s*\}$/,
@@ -53,6 +63,7 @@ function layerArray(body: string, args: number) {
 
 function mathAliases(sources: Iterable<string>) {
   const defs = new Map<string, Definition>()
+  const delimiters = new Map<string, string>()
   const alias = new Set(['newcommand', 'providecommand', 'renewcommand', 'DeclareRobustCommand'])
   let astronomy = false, uprightGreek = false
   for (const source of sources) {
@@ -64,7 +75,7 @@ function mathAliases(sources: Iterable<string>) {
       if (m[2] === 'newcommand') alias.add(m[1])
       else if (!reserved.test(m[1]) && !builtin(m[1]) && defs.size < 2048) defs.set(m[1], { args: 0, value: '\\' + m[2] })
     }
-    const pattern = /\\([a-zA-Z]+)\*?\s*(?:\{\s*\\([a-zA-Z]+)\s*\}|\\([a-zA-Z]+))\s*(?:(?:\[\s*([0123])\s*\]|(#1(?:#2(?:#3)?)?))\s*)?(?=\{)/g
+    const pattern = /\\([a-zA-Z]+)\*?\s*(?:\{\s*\\([a-zA-Z]+)\s*\}|\\([a-zA-Z]+))\s*(?:(?:\[\s*([0123])\s*\]|(#1(?:#2(?:#3)?)?))\s*)?(\[\s*\]\s*)?(?=\{)/g
     let m: RegExpExecArray | null
     while ((m = pattern.exec(text))) {
       const command = m[1], name = m[2] ?? m[3]
@@ -82,6 +93,17 @@ function mathAliases(sources: Iterable<string>) {
       let args = Number(m[4] ?? (m[5]?.length ?? 0) / 2)
       if (args === 1 && /^(?:timeform|TF)$/.test(name) && value === '\\@timeform\\' + name + '{#1}') {
         defs.set(name, { args, value: '#1', coordinate: true })
+        continue
+      }
+      // A common shorthand selects between the starred and explicit
+      // sizes of the same mathtools delimiter. No general TeX conditionals.
+      const pair = /^\\@ifnextchar\s*\[\s*\{\\([A-Za-z]+)\}\s*\{\\\1\*\}$/.exec(value)
+      if (!args && pair && delimiters.size < 256) { delimiters.set(name, pair[1]); continue }
+      if (m[6] && (!alias.has(command) || !args)) continue
+      // Only a literal revision mark may be omitted. Never swallow a
+      // number, variable or expression passed to an empty macro.
+      if (name === 'Remove' && args === 1 && value === '{}' && !m[6]) {
+        defs.set(name, { args: 1, value, hiddenSign: true })
         continue
       }
       const array = layerArray(value, args)
@@ -110,8 +132,12 @@ function mathAliases(sources: Iterable<string>) {
       // a macro which discards an argument or duplicates an arbitrarily long one.
       const slots = [...value.replace(/\\#/g, '').matchAll(/#(\d?)/g)].map(a => Number(a[1]))
       if (slots.length !== args || new Set(slots).size !== args || slots.some(n => !n || n > args)) continue
-      defs.set(name, { args, value, paired })
+      defs.set(name, { args, value, paired, optional: !!m[6] })
     }
+  }
+  for (const [name, target] of delimiters) {
+    const def = defs.get(target)
+    if (!defs.has(name) && def?.paired && defs.size < 2048) defs.set(name, def)
   }
   if (uprightGreek) {
     const letters = 'alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega'
@@ -179,6 +205,7 @@ function forKatex(tex: string) {
     // math line. Keep the starred row terminator (two backslashes) intact.
     .replace(/(?<!\\)\\\*/g, ' ')
     .replace(/\\vspace\*?\s*\{\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|mm|cm|in|em|ex|bp|px)\s*\}/g, ' ')
+    .replace(/(?<!\\)\\(?:no)?linebreak\b(?:\s*\[[0-4]\])?/g, ' ')
     .replace(/\\arraycolsep\s*=?\s*[\d.]+\s*(?:pt|mm|cm|em|ex)\b/g, '')
     .replace(/\\def\s*\\arraystretch\s*\{\s*[\d.]+\s*\}/g, '')
     .replace(/(\\begin\s*\{array\}\s*)\{((?:[lcr|\s]|@\{\}){1,160})\}/g,
@@ -186,6 +213,10 @@ function forKatex(tex: string) {
     .replace(/(\\begin\s*\{array\}\s*)\{\*\{(\d{1,2})\}\{([clr]{1,4})\}\}/g,
       (raw, begin, count, align) => +count && +count <= 32 ? begin + '{' + align.repeat(+count) + '}' : raw)
     .replace(/\\parbox\s*\{\s*[\d.]+\s*(?:pt|mm|cm|em|ex)\s*\}\s*(?=\{)/g, '\\text')
+    // A paragraph in a text box can contain manual line breaks. Use
+    // spaces only for plain text, never remove an aligned math row break.
+    .replace(/\\begin\s*\{(flushleft|flushright)\}([\s\S]{0,1024}?)\\end\s*\{\1\}/g,
+      (raw, _env, body: string) => /\\(?:begin|end)\b|[$#]/.test(body) ? raw : body.replace(/\\\\/g, ' ').trim())
     .replace(/\\pmb\s*\{\s*\$([^$\r\n]+)\$\s*\}/g, '\\boldsymbol{$1}')
     .replace(/\\hdots\b/g, '\\cdots')
     .replace(/\\vmathbb(?=\s*\{\s*1\s*\})/g, '\\mathbb')
@@ -222,6 +253,15 @@ export function mathNotation(sources: Iterable<string>) {
           }
         }
         const args: string[] = []
+        if (def.optional) {
+          end = skipSpaces(input, end)
+          if (input[end] === '[') {
+            const option = /^\[([a-zA-Z0-9+*, -]{0,24})\]/.exec(input.slice(end, end + 26))
+            if (!option) continue
+            args.push(option[1])
+            end += option[0].length
+          } else args.push('')
+        }
         while (args.length < def.args) {
           const start = skipSpaces(input, end)
           const group = readBraceGroup(input, start)
@@ -237,6 +277,7 @@ export function mathNotation(sources: Iterable<string>) {
           }
         }
         if (args.length !== def.args) continue
+        if (def.hiddenSign && !/^[+-]$/.test(args[0])) continue
         if (def.numericArray && args.some(arg => !/^\s*\d{1,8}\s*$/.test(arg) || arg.length > 16)) continue
         const body = def.coordinate ? coordinateNotation(args[0]) :
           def.value.replace(/#([123])/g, (_, n) => args[Number(n) - 1])

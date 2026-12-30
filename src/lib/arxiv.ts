@@ -138,6 +138,35 @@ async function publishedPdf(fullId: string, request: RequestFile) {
   return pdf
 }
 
+/** These packages cannot run under the bundled pdfTeX. */
+export function incompatibleStyle(file: string) {
+  return /^(?:fontspec|unicode-math|mathspec|xltxtra|xeCJK|xunicode|luacode|luatexja|luaotfload)\.sty$/i.test(file)
+}
+
+/** Recognise an unconditional dependency on another engine. Leave
+ * multi-engine templates, comments, macro bodies and local replacement
+ * packages alone. Do not run a compiler or a package installer to decide. */
+function requiresOtherEngine(text: string, docClass: string) {
+  const begin = /\\begin\s*\{document\}/.exec(text)
+  if (!begin || begin.index > 512 * 1024) return
+  if (/^ctex(?:art|book|rep|beamer)$/i.test(docClass) && !process.env.ARXIV_TEXMF) return docClass + '.cls'
+  const preamble = text.slice(0, begin.index)
+  let braces = 0
+  for (const token of preamble.matchAll(/\\(?:[a-zA-Z@]+|.)|[{}]/g)) {
+    const name = token[0]
+    if (name === '{') { braces++; continue }
+    if (name === '}') { if (--braces < 0) return; continue }
+    if (braces) continue
+    // Unknown conditional branches can provide a working pdfTeX path.
+    if (/^\\(?:if|If|unless|else|fi|newif|@if)/.test(name)) return
+    if (name !== '\\usepackage' && name !== '\\RequirePackage') continue
+    const args = preamble.slice(token.index + name.length, token.index + name.length + 1024)
+    const group = /^\s*(?:\[[^\]]{0,512}\]\s*)?\{([\w.,\s-]+)\}/.exec(args)
+    const pkg = group?.[1].split(',').map(p => p.trim()).find(p => incompatibleStyle(p + '.sty'))
+    if (pkg) return pkg + '.sty'
+  }
+}
+
 /** A few submissions have a TeX cover whose entire body includes one
  * full-length PDF. Match only an explicit, whole-document include. Never
  * pick a PDF by size or try to resolve an arbitrary path from TeX. */
@@ -155,9 +184,14 @@ async function sourceAlternative(dir: string, main: Awaited<ReturnType<typeof fi
     // A TeX cover or an image-only submission is not a text fallback.
     const prose = body && !body.includes('\\includepdf') &&
       (/(?:\b[A-Za-z]{2,}\s+){4}[A-Za-z]{2,}\b/.test(body) || /\\(?:input|include|subfile)\b/.test(body))
-    return prose ? 'legacy' : 'published'
+    return prose ? 'prefer-pdf' : 'published'
   }
-  if (!text.includes('\\includepdf')) return
+  if (!text.includes('\\includepdf')) {
+    const dependency = requiresOtherEngine(text, main.docClass)
+    if (dependency && !(await listFiles(dir)).some(file =>
+      path.posix.basename(file).toLowerCase() === dependency.toLowerCase())) return 'prefer-pdf'
+    return
+  }
   const begin = /\\begin\s*\{document\}/.exec(text)
   if (!begin) return
   const wrapper = /^\s*\\includepdf\s*(?:\[([^\]]{0,512})\]\s*)?\{([^{}]{1,512})\}\s*\\end\s*\{document\}/
@@ -180,10 +214,10 @@ async function sourceAlternative(dir: string, main: Awaited<ReturnType<typeof fi
 
 /** Copy only source data from a cached submission into a fresh directory.
  * The caller can download the published PDF when this returns false. */
-export async function copyCachedSource(from: string, to: string, keepLegacyText = false) {
+export async function copyCachedSource(from: string, to: string, keepSourceText = false) {
   const main = await findMainTex(from)
   const alternative = await sourceAlternative(from, main)
-  if (alternative === 'published' || (alternative === 'legacy' && !keepLegacyText)) return false
+  if (alternative === 'published' || (alternative === 'prefer-pdf' && !keepSourceText)) return false
   if (Buffer.isBuffer(alternative)) {
     await ensureDir(to)
     await importPdf(alternative, to)
@@ -250,8 +284,8 @@ export async function downloadSource(
   if (!parsed || paperId(parsed.id, parsed.version) !== fullId) throw new Error('arXiv 编号或版本无效。')
   await ensureDir(path.dirname(destDir))
 
-  // Only a legacy document with real prose can take this path. Keep the
-  // original extraction intact until PDF text extraction succeeds. Errors
+  // Keep the original extraction intact until PDF text extraction succeeds.
+  // This runs only for a fresh download, before segmentation or billing. Errors
   // installing the selected source must still surface to the caller.
   const preferPdf = async () => {
     const { resolveBin } = await import('./latex/compile')
@@ -281,7 +315,7 @@ export async function downloadSource(
       if (result.kind !== 'pdf') {
         const alternative = await sourceAlternative(staging, main)
         if (alternative === 'published') throw new MissingTexMain('原稿需要使用 arXiv 的原版 PDF')
-        if (alternative === 'legacy') {
+        if (alternative === 'prefer-pdf') {
           const preferred = await preferPdf()
           if (preferred) return preferred
         } else if (alternative) return await stage(alternative)

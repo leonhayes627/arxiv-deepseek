@@ -62,57 +62,49 @@ test('不改模型名、引用键、注释、源码示例、路径、复合表�
   ]) assert.equal(graphicPixels(raw), raw)
 })
 
-test('子文件清洗可使用主文件提供的单位宏，已有中文模板、重复注入和自定义像素比例受保护', () => {
+test('原生 px 在子文件、已有中文模板、重复注入和自定义像素比例下保留', () => {
   const child = sanitizePreamble(tex`\includegraphics[width=15px]{plot}`)
-  assert.ok(child.tex.includes(px('15')))
-  assert.equal(child.notes.filter(n => n.includes('px')).length, 1)
+  assert.ok(child.tex.includes('width=15px'))
+  assert.equal(child.notes.filter(n => n.includes('px')).length, 0)
   const input = tex`\documentclass{ctexart}\begin{document}\input{child}\end{document}`
   const result = injectChinese(input)
-  const helper = graphicPixelSupport(input)
-  assert.ok(result.tex.includes(helper) && result.tex.indexOf(helper) < result.tex.indexOf('\\input{child}'))
-  assert.equal(injectChinese(result.tex).tex.split(helper).length, 2)
+  assert.ok(result.tex.includes('\\input{child}') && !result.tex.includes('ArxivZhGraphicPx'))
+  assert.equal(injectChinese(result.tex).tex, result.tex)
   const custom = input.replace('\\input', '\\pxdimen=0.75bp\\input')
   const saved = injectChinese(custom).tex
-  assert.ok(saved.includes(graphicPixelSupport(custom)))
-  assert.ok(!saved.includes(helper))
+  assert.ok(saved.includes('\\pxdimen=0.75bp\\input{child}'))
+  assert.ok(!saved.includes('ArxivZhGraphicPx'))
 })
 
-test('XeLaTeX 可按实际像素宽度排图，LuaTeX 对默认和自定像素宽度及裁剪保持逐 sp 一致', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('pdfLaTeX 按原生 px 单位测量图形和裁剪，保留作者设置的像素宽度', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-pixels-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
   const graphic = tex`\documentclass{article}\begin{document}\rule{60pt}{35pt}\end{document}`
   await fs.writeFile(path.join(dir, 'chart.tex'), graphic)
-  const make = await runLatex('xelatex', dir, 'chart.tex', { draft: false, enableInstaller: false })
+  const make = await runLatex('hjfy-pdflatex', dir, 'chart.tex', { draft: false })
   assert.equal(make.code, 0, make.stdout.slice(-800))
   const sample = tex`\measure{W}{\includegraphics[width=360px]{chart.pdf}}
 \measure{C}{\includegraphics[trim={12px 23px % previous 17px
   -4px 9.5px},clip]{chart.pdf}}`
-  for (const engine of ['xelatex', 'lualatex'] as const) {
+  for (const engine of ['hjfy-pdflatex'] as const) {
     if (!resolveBin(engine)) continue
-    const fixed = graphicPixels(sample)
+    const fixed = sanitizePreamble(sample).tex
     const src = [
-      tex`\documentclass{article}\usepackage{graphicx}`, graphicPixelSupport(''),
+      tex`\documentclass{article}\usepackage{graphicx}`,
       tex`\newcommand{\measure}[2]{\setbox0=\hbox{#2}\typeout{AZ#1:\number\wd0:\number\ht0}}
 \begin{document}`, fixed,
-      engine === 'xelatex' ? tex`\dimen0=1bp\typeout{AZBP:\number\dimen0}` :
-        [sample, tex`\ifdefined\pxdimen\pxdimen=.75bp\else\pdfpxdimen=.75bp\fi`, fixed, sample].join('\n'),
+      [sample, tex`\ifdefined\pxdimen\pxdimen=.75bp\else\pdfpxdimen=.75bp\fi`, fixed, sample].join('\n'),
       tex`\end{document}`,
     ].join('\n')
     await fs.writeFile(path.join(dir, engine + '.tex'), src)
-    const run = await runLatex(engine, dir, engine + '.tex', { enableInstaller: false, draft: true })
+    const run = await runLatex(engine, dir, engine + '.tex', { draft: true })
     assert.equal(run.code, 0, run.stdout.slice(-800))
     const log = await fs.readFile(path.join(dir, engine + '.log'), 'utf8')
     const dimensions = [...log.matchAll(/^AZ[WC]:(\d+):(\d+)/gm)].map(m => [Number(m[1]), Number(m[2])])
-    if (engine === 'xelatex') {
-      assert.equal(dimensions.length, 2)
-      assert.equal(dimensions[0][0], 360 * Number(/^AZBP:(\d+)/m.exec(log)?.[1]))
-      assert.ok(dimensions[1].every(d => d > 0))
-    } else {
-      assert.equal(dimensions.length, 8)
-      for (const n of [0, 1, 4, 5]) assert.deepEqual(dimensions[n], dimensions[n + 2])
-      assert.notDeepEqual(dimensions[0], dimensions[4])
-    }
+    assert.equal(dimensions.length, 8)
+    for (const n of [0, 1, 4, 5]) assert.deepEqual(dimensions[n], dimensions[n + 2])
+    assert.notDeepEqual(dimensions[0], dimensions[4])
   }
 })

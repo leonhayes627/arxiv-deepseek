@@ -61,8 +61,8 @@ test('避开非对称边距、用户宏、整页插图、手工列间隔、嵌�
   ]) assert.equal(layoutSource(raw), raw)
 })
 
-test('XeLaTeX 原表越出纸边，修复后的表头和两端列均在正文内且表外间距不变', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 原表越出纸边，修复后的表头和两端列均在正文内且表外间距不变', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-expanded-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -84,7 +84,7 @@ test('XeLaTeX 原表越出纸边，修复后的表头和两端列均在正文内
     tex`\clearpage\typeout{AZAFTER:\the\tabcolsep}\setlength{\tabcolsep}{1pt}`,
     layoutSource(table.replace('tab:test', 'tab:narrow')), tex`\end{document}`].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   assert.equal(run.code, 0, run.stdout.slice(-600))
   const { frames, issues } = inspectLog(log)

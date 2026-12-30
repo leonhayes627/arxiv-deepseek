@@ -21,7 +21,7 @@ test('任务重试和译本恢复不会越过已确认的范围', { timeout: 300
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-queue-test-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = fakeKey
   t.after(async () => {
     if (path.dirname(dir) === parent && path.basename(dir).startsWith('arxiv-queue-test-')) {

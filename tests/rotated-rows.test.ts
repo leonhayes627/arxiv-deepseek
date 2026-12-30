@@ -38,8 +38,8 @@ test('旋转表头在引擎中测量，保留作者设定的行数、角度和�
   assert.match(layoutDiagnostics('arxiv-zh-fit: row line 17').notes[0], /1 处跨行/)
 })
 
-test('XeLaTeX 只缩放放不下的旋转单元格，逆向旋转可借用基线空间，图片不重复缩放',
-  { skip: !resolveBin('xelatex') && '未安装 XeLaTeX' }, async t => {
+test('hjfy-pdflatex 只缩放放不下的旋转单元格，逆向旋转可借用基线空间，图片不重复缩放',
+  { skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex' }, async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-rotated-'))
     t.after(() => fs.rm(dir, { recursive: true, force: true }))
     const source = tex`\documentclass[11pt]{article}
@@ -47,7 +47,7 @@ test('XeLaTeX 只缩放放不下的旋转单元格，逆向旋转可借用基线
 \renewcommand{\includegraphics}[1]{\rule{12pt}{64pt}}
 ` + floatLayout + '\n' + body
     await fs.writeFile(path.join(dir, 'main.tex'), source)
-    const result = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+    const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
     if (/File .multirow\.sty. not found/.test(result.stdout)) return t.skip('未安装 multirow')
     assert.equal(result.code, 0, result.stdout.slice(-1200))
     const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')

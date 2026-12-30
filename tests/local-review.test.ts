@@ -90,7 +90,7 @@ test('离线校对服务拒绝旧窗口、跨域和预览，先验证再提交�
   const parent = await fs.realpath(os.tmpdir())
   const root = await fs.mkdtemp(path.join(parent, 'arxiv-corrections-'))
   process.env.ARXIV_CACHE_ROOT = root
-  process.env.MIKTEX_BIN = path.join(root, 'without-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(root, 'without-tex')
   delete process.env.DEEPSEEK_API_KEY
   t.after(async () => {
     if (path.dirname(root) === parent && path.basename(root).startsWith('arxiv-corrections-')) {

@@ -1,5 +1,5 @@
 // Render a local synthetic paper. In particular, wrapfig can silently draw
-// below the physical page even when XeLaTeX exits successfully.
+// below the physical page even when pdfLaTeX exits successfully.
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -7,7 +7,7 @@ import os from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { checkAdvanced } from './check-layout-extra'
 import { auditPdf } from '../src/lib/latex/pdf-audit'
-import { compilePaper } from '../src/lib/latex/compile'
+import { compilePaper, resolveBin } from '../src/lib/latex/compile'
 import { injectChinese } from '../src/lib/latex/preamble'
 import { layoutDiagnostics } from '../src/lib/latex/float-layout'
 
@@ -109,6 +109,9 @@ STANDALONE\par
 见\cref{fig:wrap}。${prose.repeat(3)}
 \end{document}`
 
+// The two scaled figures have a 1pt gap. Sample below point size so
+// raster rounding cannot join separate figures before we check their shape.
+const scale = 3
 function inspectPage(data: Buffer, page: number) {
   const match = /^P6\s+(\d+)\s+(\d+)\s+255\s/.exec(data.subarray(0, 64).toString('ascii'))
   assert.ok(match, '无法读取 Poppler 输出的 PPM 图片')
@@ -120,7 +123,7 @@ function inspectPage(data: Buffer, page: number) {
     for (let x = 0; x < width; x++, i += 3) {
       const [r, g, b] = [data[i], data[i + 1], data[i + 2]]
       if (g > 190) continue
-      if (x < 41 || x > 379 || y < 41 || y > 499) assert.fail(`第 ${page} 页内容越界 (${x},${y})`)
+      if (x < 41 * scale || x > 379 * scale || y < 41 * scale || y > 499 * scale) assert.fail(`第 ${page} 页内容越界 (${x},${y})`)
       if (r < 210 || g > 35 || b > 35) continue
       const last = blocks.at(-1)
       if (!last || y > last.bottom + 1) blocks.push({ top: y, bottom: y, left: x, right: x })
@@ -132,9 +135,9 @@ function inspectPage(data: Buffer, page: number) {
     }
   }
   return blocks.map(block => {
-    const w = block.right - block.left + 1
-    const h = block.bottom - block.top + 1
-    assert.ok(Math.abs(w - 2 * h) <= 4, `第 ${page} 页图片被裁切或变形 ${w}×${h}`)
+    const w = (block.right - block.left + 1) / scale
+    const h = (block.bottom - block.top + 1) / scale
+    assert.ok(Math.abs(w - 2 * h) <= 4 / scale, `第 ${page} 页图片被裁切或变形 ${w}×${h}`)
     return w
   })
 }
@@ -153,13 +156,13 @@ async function main() {
     assert.deepEqual(warnings, [])
     assert.doesNotMatch(result.log, /undefined references|Overfull \\hbox|arxiv-zh-fit: block line/)
     const opts = { cwd: dir, windowsHide: true }
-    const pages = execFileSync('pdftotext', ['-layout', 'layout.pdf', '-'], opts).toString().split('\f')
+    const pages = execFileSync(resolveBin('pdftotext'), ['-layout', 'layout.pdf', '-'], opts).toString().split('\f')
     const at = (marker: string) => {
       const page = pages.findIndex(text => text.includes(marker))
       assert.ok(page >= 0, '缺少图表或图注 ' + marker)
       return page
     }
-    execFileSync('pdftoppm', ['-r', '72', 'layout.pdf', 'render'], opts)
+    execFileSync(resolveBin('pdftoppm'), ['-r', String(72 * scale), 'layout.pdf', 'render'], opts)
     const files = (await fs.readdir(dir)).filter(s => s.endsWith('.ppm')).sort((a, b) =>
       a.localeCompare(b, 'en', { numeric: true }))
     const widths = await Promise.all(files.map(async (f, i) => inspectPage(await fs.readFile(path.join(dir, f)), i + 1)))

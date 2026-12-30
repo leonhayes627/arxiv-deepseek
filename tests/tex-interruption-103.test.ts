@@ -13,11 +13,11 @@ function render(t: test.TestContext, pass: (round: number, file: (ext: string) =
   stderr: (round: number) => string[] = () => []) {
   const temp = fs.realpathSync(os.tmpdir())
   const cwd = fs.mkdtempSync(path.join(temp, 'arxiv-tex-retry-'))
-  const old = process.env.MIKTEX_BIN
-  process.env.MIKTEX_BIN = path.join(cwd, 'isolated-tex')
+  const old = process.env.ARXIV_PDFTEX_ROOT
+  process.env.ARXIV_PDFTEX_ROOT = path.join(cwd, 'isolated-tex')
   t.after(() => {
-    if (old === undefined) delete process.env.MIKTEX_BIN
-    else process.env.MIKTEX_BIN = old
+    if (old === undefined) delete process.env.ARXIV_PDFTEX_ROOT
+    else process.env.ARXIV_PDFTEX_ROOT = old
     if (path.dirname(cwd) === temp && path.basename(cwd).startsWith('arxiv-tex-retry-')) {
       fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3 })
     }
@@ -36,7 +36,7 @@ function render(t: test.TestContext, pass: (round: number, file: (ext: string) =
     })
     return child
   })
-  return compilePaper({ cwd, mainFile: 'main.tex', withBibtex: false, enableInstaller: false })
+  return compilePaper({ cwd, mainFile: 'main.tex', withBibtex: false })
 }
 
 const valid = '%PDF-1.5\nrendered page\n%%EOF\n'

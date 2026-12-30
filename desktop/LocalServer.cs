@@ -84,6 +84,8 @@ internal sealed class LocalServer : IDisposable {
         env["NODE_ENV"] = "production";
         env["NEXT_TELEMETRY_DISABLED"] = "1";
         env["ARXIV_CACHE_ROOT"] = library;
+        env["ARXIV_PDFTEX_ROOT"] = Path.Combine(Program.Runtime, "pdftex");
+        env.Remove("HJFY_BIN");
         env["ARXIV_DESKTOP_SESSION"] = session;
         child = Process.Start(start);
         job = JobObject.Attach(child);

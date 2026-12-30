@@ -33,19 +33,19 @@ const fixture = String.raw`\documentclass{article}
 \end{table}
 \end{document}`
 
-const names = { xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }
+const names = { 'hjfy-pdflatex': 'hjfy-pdflatex' }
 const error = (message: string): LayoutSelfTest => ({ status: 'error', message })
 
 export function explainTestFailure(log: string, timedOut: boolean) {
-  if (timedOut) return '试编译超时。请先完成 TeX 的首次初始化，再重新自检。'
+  if (timedOut) return '试编译超时。请确认磁盘空间和临时目录可用，然后重启窗口版再自检。'
   const errors = parseLog(log)
   if (errors[0]?.kind === 'font-map' || errors[0]?.kind === 'disk-full') return errors[0].message
   const missing = missingDependency(errors)
-  if (missing) return '缺少或无法加载 ' + missing + '。请用 TeX 发行版的宏包管理器补齐依赖，更新后重新自检。'
+  if (missing) return '缺少或无法加载 ' + missing + '。请使用完整的窗口版，源码版请重新准备排版组件。'
   if (errors.some(e => e.kind === 'missing-font') || /fontspec error|ctex error|fontset .*unavailable/i.test(log)) {
-    return '中文字体加载失败。请检查 ctex、fontspec 和 Fandol 字体包。Windows 也可安装简体中文补充字体后重新自检。'
+    return '中文字体加载失败。请检查窗口版自带字体或系统中文字体，然后重新自检。'
   }
-  return '中文样张编译失败。请更新 TeX 发行版及宏包，刷新格式文件后重试。'
+  return '中文样张编译失败。请检查临时目录，重启完整窗口版后再自检。源码版请重新准备排版组件。'
 }
 
 async function verifyPage(engine: TexEngine, pdf: string, log: string): Promise<LayoutSelfTest> {
@@ -56,7 +56,7 @@ async function verifyPage(engine: TexEngine, pdf: string, log: string): Promise<
   if (report.incomplete) return { status: 'limited', message: ready + report.incomplete }
   if (report.status !== 'pass' || report.pages !== 1 || report.boxes !== 2 ||
       report.rendered !== 1 || report.textPages !== 1) {
-    const details = report.issues[0]?.kind === 'font' ? '请检查 ctex 和中文字体。' : '请检查 TeX 宏包与 Poppler 工具。'
+    const details = report.issues[0]?.kind === 'font' ? '请检查中文字体。' : '请检查 TeX 宏包与 Poppler 工具。'
     return { status: 'limited', message: ready + '样张未通过版面检查。' + details }
   }
   const bin = resolveBin('pdftotext')
@@ -74,7 +74,7 @@ async function probe(engine: TexEngine) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'arxiv-check-'))
   try {
     await fs.writeFile(path.join(dir, 'check.tex'), injectChinese(fixture).tex)
-    const r = await runLatex(engine, dir, 'check.tex', { timeoutMs: 30000, enableInstaller: false })
+    const r = await runLatex(engine, dir, 'check.tex', { timeoutMs: 30000 })
     const log = await fs.readFile(path.join(dir, 'check.log'), 'utf8').catch(() => r.stdout)
     const pdf = path.join(dir, 'check.pdf')
     if (r.timedOut || r.code !== 0 || !existsSync(pdf)) return error(explainTestFailure(log + '\n' + r.stdout, r.timedOut))
@@ -91,7 +91,7 @@ async function testInstallation() {
     if (result.status !== 'error') return result
     first ??= result
   }
-  return first ?? error('未找到 XeLaTeX 或 LuaLaTeX。请安装 MiKTeX 或 TeX Live 和中文宏包 ctex，然后重启软件。')
+  return first ?? error('未找到 hjfy-pdflatex。请重新打开完整窗口版，源码版请先准备排版组件。')
 }
 
 // Rapid clicks in multiple windows share the running check.

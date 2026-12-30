@@ -10,7 +10,7 @@ test('环境密钥或模型改变后旧窗口不能提交翻译，版本不携�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-session-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   const key = 'simulated-account-a'
   const other = 'simulated-account-b'
   process.env.DEEPSEEK_API_KEY = key

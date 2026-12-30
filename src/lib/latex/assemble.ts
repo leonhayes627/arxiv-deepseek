@@ -1,4 +1,12 @@
 import type { Segment } from '../types'
+import { pdftexProse } from './pdftex-prose'
+
+// Break only the translated span, before joining it into a main file or
+// an \input. Keep TeX escapes, words and attached punctuation together.
+function highlightSpan(value: string) {
+  const pieces = value.match(/\s+|(?:\\[&%_#$]|[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*|.)[，。！？；：、）】」』,.!?;:]*/gu) ?? []
+  return pieces.map(piece => /^\s+$/.test(piece) ? piece : '\\ArxivZhHighlight{' + piece + '}').join('\\allowbreak{}')
+}
 
 export interface SegmentRange {
   segId: number
@@ -33,14 +41,14 @@ export function assembleWithMap(
     const original = source.slice(s.start, s.end)
     const prefix = s.reviewed && s.kind === 'cell' ? source.slice(Math.max(0, s.start - 8192), s.start) : gap
     const translated = s.status === 'fallback' || s.zhLatex === original ? original
-      : (original.match(/^\s*/)?.[0] ?? '') + typesetEntry(s, s.zhLatex!.trim(), prefix) + (original.match(/\s*$/)?.[0] ?? '')
+      : (original.match(/^\s*/)?.[0] ?? '') + typesetEntry(s, pdftexProse(s, s.zhLatex!.trim()), prefix) + (original.match(/\s*$/)?.[0] ?? '')
     // A literal closing bracket from Chinese prose must not terminate the
     // optional argument or turn the remaining text into a figure body.
     let insert = s.optionalCaption && translated !== original && /[[\]]/.test(translated)
       ? '{' + translated + '}' : normalizeInsert(out, translated)
     if (highlight && translated !== original && s.tokens.some(t => t.raw === '\\hl{')) {
       insert = insert.replace(/\\hl\{((?:[^{}\\%]|\\[&%_#$])+)\}/gu, (raw, text: string) =>
-        /\p{Script=Han}/u.test(text) ? '\\ArxivZhHighlight{' + text + '}' : raw)
+        /\p{Script=Han}/u.test(text) ? highlightSpan(text) : raw)
     }
     const segStartLine = line
     out += insert
@@ -89,7 +97,7 @@ function typesetEntry(s: Segment, value: string, prefix: string) {
   return value.replace(phrase.test(value) ? phrase : tail, '\\mbox{$1}')
 }
 
-/** XeTeX 里汉字是 catcode 11，`\noindent中文` 会被咽成一个控制序列名 */
+/** 避免连续命令与中文混在一起，`\noindent中文` 会被咽成一个控制序列名 */
 function normalizeInsert(before: string, insert: string): string {
   // 只在插入内容以汉字开头时补空格；否则 `\section*{...}` 会被拆成 `\section *{...}`
   if (/\\[A-Za-z]+$/.test(before) && /^[\u4e00-\u9fff]/.test(insert)) return ` ${insert}`

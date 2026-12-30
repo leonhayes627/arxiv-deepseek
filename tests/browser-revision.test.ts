@@ -11,7 +11,7 @@ test('旧标签页缺少版本时不能写设置或触发收费，免费入口�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-browser-revision-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-compiler')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-compiler')
   delete process.env.DEEPSEEK_API_KEY
   delete process.env.DEEPSEEK_MODEL
   t.after(async () => {

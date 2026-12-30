@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { localFonts } from '../src/lib/latex/local-fonts'
-import { guardEngineCommands, localizeStyle, sanitizePreamble } from '../src/lib/latex/preamble'
+import { localizeStyle, sanitizePreamble } from '../src/lib/latex/preamble'
 import { canOmitNiceMatrix, canOmitSecondaryLatin, omitNiceMatrixDeclaration, omitSecondaryLatin } from '../src/lib/latex/optional-package'
 import { displayPayloads } from '../src/lib/latex/table-label'
 import { literalLabel, prepareSegments } from '../src/lib/latex/segments'
@@ -19,19 +19,14 @@ const driver = [
 
 test('local class driver hooks preserve branches, comments and source line numbers', () => {
   const out = localizeStyle(driver)
-  assert.ok(out.includes('\\ifdefined\\pdfoutput\\pdfoutput=1\\relax\\fi % keep'))
-  assert.ok(out.includes('\\ifdefined\\pdfminorversion\\pdfminorversion 7\\relax\\fi'))
-  assert.ok(out.includes('\\ifdefined\\pdfmapline\\pdfmapline{'))
-  assert.ok(out.includes('\\ifdefined\\pdfmapfile\\pdfmapfile{'))
-  assert.ok(out.includes('\\ifdefined\\XeTeXversion\\else\\DisableLigatures[f]{family=sf*}\\fi'))
-  assert.equal(out.split('\n').length, driver.split('\n').length)
-  assert.equal(guardEngineCommands(out), out)
+  assert.equal(out, driver)
+  assert.equal(localizeStyle(out), out)
   const example = ['% \\pdfoutput=1', '\\begin{verbatim}', driver, '\\end{verbatim}',
     '\\def\\pdfoutput#1{}', '\\pdfoutput=\\count10', '\\pdfmapline{+name < #1}', '\\verb|\\pdfoutput=2|',
     '\\pdfoutput=1\\ifx\\foo\\bar', '\\DisableLigatures{family=\\myfont}'].join('\n')
-  assert.equal(guardEngineCommands(example), example)
+  assert.equal(localizeStyle(example), example)
   const joined = '\\pdfoutput=1\\documentclass{article}'
-  assert.equal(sanitizePreamble(joined).tex,'\\ifdefined\\pdfoutput\\pdfoutput=1\\relax\\fi\\documentclass{article}')
+  assert.equal(sanitizePreamble(joined).tex, joined)
 })
 
 test('two optional dependencies can be removed in succession only when unused', () => {

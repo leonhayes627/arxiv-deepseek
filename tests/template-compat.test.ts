@@ -208,12 +208,12 @@ test('旧式罗马体声明不会把大写希腊数学字母映射成缺失的�
   const formula = tex`$\rm{i}\Omega t-\Gamma(t)$`
   const input = tex`\documentclass{elsarticle}\begin{document}` + formula + tex`\end{document}`
   const result = injectChinese(input).tex
-  assert.ok(result.includes(tex`\PassOptionsToPackage{no-math}{fontspec}`))
+  assert.ok(!result.includes('{fontspec}') && !result.includes('{ctex}'))
   assert.ok(result.includes(formula))
   assert.equal(injectChinese(input.replace('\\rm', '\\mathrm')).tex.includes('no-math'), false)
   for (const greek of [tex`\mathbf{\mathrm\Sigma}`, tex`\mathsf \Omega`, tex`\mathrm{\Gamma}`]) {
     const prepared = injectChinese(input.replace(formula, '$' + greek + '$')).tex
-    assert.ok(prepared.includes('no-math'))
+    assert.ok(!prepared.includes('{fontspec}'))
     assert.ok(prepared.includes(greek))
   }
 })
@@ -443,7 +443,7 @@ test('旧式引用排序和图片更新只在明确的包声明和参数上启�
   assert.ok(out.includes(tex`\cite[Sec.~2]{second,first}`))
   assert.equal(out.split('\n').length, source.split('\n').length)
   assert.ok(out.includes('% ' + tex`\epstopdfsetup{update}`))
-  assert.equal((out.match(/\\epstopdfsetup/g) || []).length, 1)
+  assert.equal((out.match(/\\epstopdfsetup/g) || []).length, 2)
   for (const original of [
     tex`\usepackage[custom]{citesort}`, tex`\usepackage{citesort}[2022]`,
     tex`\usepackage{foo,citesort}`, tex`\usepackage[keeplastbox]{other}`,
@@ -453,10 +453,10 @@ test('旧式引用排序和图片更新只在明确的包声明和参数上启�
 
 test('保留 IEEE 多文件论文的希腊字形与重音，并只翻译期刊固定标签', () => {
   const paper = tex`\documentclass[journal]{IEEEtran}\begin{document}\input{content.tex}\end{document}`
-  assert.ok(injectChinese(paper).tex.includes(tex`\PassOptionsToPackage{no-math}{fontspec}`))
+  assert.ok(!injectChinese(paper).tex.includes('{fontspec}'))
   const other = paper.replace('IEEEtran', 'article')
   assert.ok(!injectChinese(other).tex.includes('no-math'))
-  assert.ok(injectChinese(other.replace('\\input{content.tex}', tex`$\mathbf{\Theta}$`)).tex.includes('no-math'))
+  assert.ok(injectChinese(other.replace('\\input{content.tex}', tex`$\mathbf{\Theta}$`)).tex.includes(tex`$\mathbf{\Theta}$`))
   const style = tex`\newenvironment{keywords}{{\bf Keywords:}}{}
 \def\@starteditor{\noindent \small {\bf Editor:~}}
 % {\bf Editor:~}
@@ -471,7 +471,7 @@ test('旧 ACM 的西文字体切换同步中文标题字号，并尊重作者自
   const fixed = injectChinese(source).tex
   assert.ok(fixed.includes(tex`\let\az@sig@ttlfnt\ttlfnt`))
   assert.ok(fixed.includes(tex`\the\fontdimen6\font`))
-  assert.ok(fixed.includes(tex`\heiti\az@sig@secfnt`))
+  assert.ok(fixed.includes(tex`\bfseries\az@sig@secfnt`))
   assert.ok(!fixed.includes(tex`\az@sig@subsecfnt`))
   assert.ok(!injectChinese(source.replace('sig-alternate-05-2015', 'acmart')).tex.includes('az@sig@'))
 })

@@ -25,6 +25,13 @@ export function inspectLog(log: string) {
   const issues: LayoutIssue[] = []
   let frame: PageFrame | undefined
   let boxes = 0, malformed = false, wrapRisk = false
+  const waiting = new Map<number, number>()
+  function trackWrap(line: number, delta: number) {
+    if (waiting.size >= 4096 && !waiting.has(line)) { malformed = true; return }
+    const count = (waiting.get(line) ?? 0) + delta
+    if (count) waiting.set(line, count)
+    else waiting.delete(line)
+  }
   const messages = new Set<string>()
   const add = (issue: LayoutIssue) => {
     const key = [issue.page, issue.line, issue.message].join('/')
@@ -93,8 +100,11 @@ export function inspectLog(log: string) {
         if (line[4] === 'W' || frame.floats.some(b => b.wrap && overlaps(b))) wrapRisk = true
         add({ kind: 'collision', page, message: '图表区域相互重叠，请检查图片与图注。' })
       }
+      if (line[4] === 'W') trackWrap(dims[0] * SP, -1)
       frame.floats.push({ left, top, right, bottom, wrap: line[4] === 'W' })
       boxes++
+    } else if (/^arxiv-zh-fit: (wrap|block) line \d+$/.test(line)) {
+      trackWrap(Number(line.slice(line.lastIndexOf(' ') + 1)), 1)
     } else if (/^AZTINY:math:\d+$/.test(line)) {
       add({ kind: 'size', line: Number(line.slice(12)), message: '公式缩小至原尺寸的 68% 以下，请检查可读性。' })
     } else if (line.startsWith('Overfull ')) {
@@ -128,6 +138,13 @@ export function inspectLog(log: string) {
   const pages = Number(output?.[1]) || frames.length
   if (!frames.length || pages !== frames.length ||
       frames.some(f => f.bottom <= f.top || f.right <= f.left)) malformed = true
+  // A deferred wrap can disappear without a collision warning, e.g. at
+  // a page or section break. Compare constructed boxes with shipout marks.
+  if (!malformed) for (const [line, count] of waiting) {
+    if (count <= 0) continue
+    wrapRisk = true
+    add({ kind: 'wrap', line, message: '有环绕图表未在成品页定位到，请检查图表和引用是否完整。' })
+  }
   return { issues, frames, boxes, pages, malformed, wrapRisk }
 }
 

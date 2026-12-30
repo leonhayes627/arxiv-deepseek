@@ -133,14 +133,14 @@ test('均无法核对方向时保留原始内容，并在提取统计里说明',
 })
 
 test('横竖原页交替编译，缺少 pdflscape 时自动以竖排保留全部页面',
-  { skip: !(text && info && resolveBin('xelatex')) && '未安装 Poppler 或 XeLaTeX' }, async t => {
+  { skip: !(text && info && resolveBin('hjfy-pdflatex')) && '未安装 Poppler 或 hjfy-pdflatex' }, async t => {
     const { dir, tex } = await convert(t, [{ rotate: 270 }, { portrait: true }, { rotate: 90, inset: 30 }])
     // Keep this test independent of local CJK font packages.
     const body = balanceReaderPages(tex).replace(/[^\x00-\x7f]+/g, 'Page')
     for (const name of ['regular', 'fallback']) {
       const source = name === 'regular' ? body : body.replace('pdflscape.sty', 'missing-rotation-test.sty')
       await fs.writeFile(path.join(dir, name + '.tex'), source)
-      const result = await runLatex('xelatex', dir, name + '.tex', { enableInstaller: false, timeoutMs: 60_000 })
+      const result = await runLatex('hjfy-pdflatex', dir, name + '.tex', { timeoutMs: 60_000 })
       assert.equal(result.code, 0, result.stdout.slice(-750))
       const log = await fs.readFile(path.join(dir, name + '.log'), 'utf8')
       assert.doesNotMatch(log, /Overfull \\[vh]box/)

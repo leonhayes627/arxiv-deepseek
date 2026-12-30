@@ -54,7 +54,7 @@ test('旧版中遗漏的新文件先做免费预检和重编，旧段落校对�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-input-recovery-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-cannot-charge'
   const paths = await import('../src/lib/paths')
   assert.equal(paths.CACHE_ROOT, dir)

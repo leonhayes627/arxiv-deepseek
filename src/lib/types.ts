@@ -1,7 +1,9 @@
 // Increment when new readable content can be found in a previously
 // completed scan. Never infer scanner capabilities from wall-clock time.
 export const PATH_SCAN_REVISION = 3
-export const SCAN_REVISION = PATH_SCAN_REVISION
+// Revision 4 also reads captions stored in invoked float definitions and
+// text in conditional camera-ready wrappers. File paths are unchanged.
+export const SCAN_REVISION = 4
 
 /** 论文处理阶段。degraded 表示"只出双语对照，未出中文 PDF"。 */
 export type Stage =
@@ -165,6 +167,8 @@ export interface CompileResult {
   ok: boolean
   rounds: number
   log: string
+  /** Nonfatal BibTeX errors must not trigger translation retries. */
+  bibliographyWarning?: string
   /** 从日志解析出的错误 */
   errors: CompileError[]
   pdfPath?: string

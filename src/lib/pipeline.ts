@@ -3,17 +3,17 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { copyCachedSource, downloadSource, fetchMetadata, findCachedMain, findMainTex, installSource, parseArxivId, shouldTranslateFile } from './arxiv'
+import { copyCachedSource, downloadSource, fetchMetadata, findCachedMain, findMainTex, incompatibleStyle, installSource, parseArxivId, shouldTranslateFile } from './arxiv'
 import { assembleWithMap } from './latex/assemble'
 import { collectMacroSpecs } from './latex/scan'
 import { explicitDisplays } from './latex/math-alias'
 import { balanceReaderPages } from './latex/reader-layout'
-import { compilePaper, installedEngines, missingDependency, type TexEngine } from './latex/compile'
+import { compilePaper, installedEngines, missingDependency, blockedRepair } from './latex/compile'
 import { auditPdf } from './latex/pdf-audit'
 import { referenceWarnings } from './latex/layout-log'
 import { layoutDiagnostics } from './latex/float-layout'
 import { graphicResolver } from './latex/graphics'
-import { localFonts } from './latex/local-fonts'
+import { prepareEps } from './latex/eps'
 import {
   canOmitNiceMatrix, canOmitSecondaryLatin, niceMatrixVersionError, omitNiceMatrixDeclaration, omitSecondaryLatin,
 } from './latex/optional-package'
@@ -1091,6 +1091,11 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     requireChapters(requiredSources, sources)
     const original = await checkedOriginal(state, srcDir, sources.get(main.rel))
     state.pdfSource = original?.stats
+    if (original && !state.preservePages) {
+      const notice = '已自动采用原页对照，保留原版 PDF 的图表和公式，中文段落另页排版。'
+      state.notes ??= []
+      if (!state.notes.includes(notice)) state.notes.push(notice)
+    }
     const cached = state.preview ? [] : await getSegments(id)
     const byFile = prepareSegments(sources, cached, state.meta, main.rel)
     const all = documentOrder(main.rel, sources, [...byFile.values()].flat())
@@ -1246,11 +1251,11 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     if (fallbackCount) state.warnings.push(`${fallbackCount} 段未通过翻译校验或缺少译文，已保留英文原文。`)
     if (!state.preview) state.scanRevision = SCAN_REVISION
 
-    // ---- 5. 组装 + 注入 ctex ----
+    // ---- 5. 组装 + 原生 pdfLaTeX 排版 ----
     await update({ stage: 'assembling' })
     const engines = installedEngines()
     const noCompiler = async () => {
-      state.warnings.push('未找到 XeLaTeX 或 LuaLaTeX。安装 MiKTeX 或 TeX Live 和中文宏包 ctex 后，请重启软件' +
+      state.warnings.push('未找到 hjfy-pdflatex 或配套格式文件。请重新打开完整窗口版，源码版请先准备排版组件' +
         (state.preview ? '并重新试排。' : '并点击重新编译，无需重新翻译。当前可逐段阅读或导出文本。'))
       await update({ stage: 'degraded', error: undefined, pdfPath: undefined, compileRounds: 0 })
     }
@@ -1262,18 +1267,25 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     }
     // 翻译结束前保留旧编译目录，API 失败时原有引用编号仍可用。
     await rmrf(buildDir)
-    await copyDir(srcDir, buildDir)
-    const useLocalFonts = localFonts(files, main.rel)
+    // Keep engine binaries, format dumps and configuration out of the
+    // paper's working directory, including nested source packages.
+    await copyDir(srcDir, buildDir, name => !/\.(?:exe|dll|com|scr|vbs|cmd|ps1|bat|fmt|pif|cpl|so|dylib)$/i.test(name) &&
+      !/^texmf\.cnf$/i.test(name))
     for (const file of files.filter(f => /\.(sty|cls)$/i.test(f))) {
       const target = path.join(buildDir, file)
       const original = decodeTex(await fs.readFile(target))
-      const localized = useLocalFonts(localizeStyle(original))
+      const localized = localizeStyle(original)
       if (localized !== original) await fs.writeFile(target, localized, 'utf8')
     }
 
     const root = joinSplitMain(main.rel, sources.get(main.rel) ?? '', name => sources.get(name))
     const amsInMain = usesAmsMath(root)
-    const resolveGraphics = graphicResolver(files, main.rel, root)
+    const graphics = await prepareEps(buildDir, files, signal)
+    if (graphics.converted) {
+      state.notes ??= []
+      state.notes.push('已在本地将 ' + graphics.converted + ' 幅 PostScript 插图转换为矢量 PDF。')
+    }
+    const resolveGraphics = graphicResolver(graphics.files, main.rel, root)
     const buildMacros = collectMacroSpecs(sources.values())
     const highlight = buildMacros.get('hl')?.mode === 'highlight' && all.some(row =>
       row.status === 'done' && row.tokens.some(t => t.raw === '\\hl{') && row.zhLatex && /\p{Script=Han}/u.test(row.zhLatex))
@@ -1290,7 +1302,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       for (const rel of sources.keys()) {
         const entry = assemble(rel)!
         const assembled = rel === main.rel ? joinSplitMain(rel, entry, assemble) : entry
-        const { text, count } = resolveGraphics(useLocalFonts(explicitDisplays(assembled, buildMacros)))
+        const { text, count } = resolveGraphics(explicitDisplays(assembled, buildMacros))
         recovered += count
         let finalText = text
         if (rel === main.rel) {
@@ -1353,13 +1365,11 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       }
     }
 
-    // ---- 6. 编译（含修复循环 + 引擎回退）----
+    // ---- 6. 编译（仅在同一引擎内修复）----
     await update({ stage: 'compiling', compileRounds: 0 })
-    const compileNow = (engine: TexEngine, probeOnly = false) =>
-      compilePaper({ cwd: buildDir, mainFile: main.rel, sourceFiles: files, engine, probeOnly })
-    const firstPassFailure = new Set<TexEngine>()
-    let selected: TexEngine = engines[0]
-    let result = await compileNow(selected)
+    const compileNow = (probeOnly = false) =>
+      compilePaper({ cwd: buildDir, mainFile: main.rel, sourceFiles: files, probeOnly })
+    let result = await compileNow()
     // One missing optional dependency can hide the next one. Only patch
     // a dependency named by the compiler, at most once per transformation.
     while (!result.ok) {
@@ -1384,49 +1394,35 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       state.notes.push(latin
         ? '本机缺少拉丁语支持，已在编译副本中跳过未使用的 babel 拉丁语选项，保留英语。'
         : '本机 LaTeX 与 nicematrix 版本不兼容，已在编译副本中跳过未使用的宏包。')
-      result = await compileNow(selected)
+      result = await compileNow()
     }
-    const firstDependency = !result.ok && result.rounds === 1 ? missingDependency(result.errors) : undefined
-    // Switching engines can recover a missing XeTeX font map. Removing
-    // translated sentences cannot install the missing PDF fonts or free disk.
-    const noFontMap = new Set<TexEngine>()
-    const recordFailure = () => {
-      if (result.ok) return
-      if (result.rounds === 1) firstPassFailure.add(selected)
-      if (result.errors[0]?.kind === 'font-map') noFontMap.add(selected)
-    }
-    recordFailure()
-    if (!result.ok && engines.length > 1 && result.errors[0]?.kind !== 'disk-full') {
-      selected = engines[1]
-      result = await compileNow(selected)
-      recordFailure()
-    }
-    const blocked = firstDependency && !result.ok && result.rounds === 1 &&
-      firstDependency === missingDependency(result.errors)
-    const repairable = engines.filter(engine => !noFontMap.has(engine))
-    if (!result.ok && !blocked && !niceMatrixVersionError(result.log) && repairable.length && result.errors[0]?.kind !== 'disk-full') {
-      for (const engine of repairable) {
-        selected = engine
-        result = await repairTranslations(all, async probeOnly => {
-          signal.throwIfAborted()
-          state.compileRounds++
-          await saveState(state)
-          await writeBuild()
-          const attempt = await compileNow(engine, probeOnly && firstPassFailure.has(engine))
-          if (!attempt.ok && attempt.rounds !== 1) firstPassFailure.delete(engine)
-          return attempt
-        })
-        if (result.ok || result.errors[0]?.kind === 'disk-full') break
-      }
+    // Only content errors can benefit from segment-level repair. A missing
+    // dependency, an unavailable format or a failed driver must never cost a
+    // translated paragraph, and does not justify another model call.
+    if (!result.ok && !blockedRepair(result) && !niceMatrixVersionError(result.log)) {
+      let firstPass = result.rounds === 1
+      result = await repairTranslations(all, async probeOnly => {
+        signal.throwIfAborted()
+        state.compileRounds++
+        await saveState(state)
+        await writeBuild()
+        const attempt = await compileNow(probeOnly && firstPass)
+        if (!attempt.ok && attempt.rounds !== 1) firstPass = false
+        return attempt
+      })
       if (!result.ok) await writeBuild()
     }
-    if (result.ok && selected === 'lualatex') state.notes?.push('已使用 LuaLaTeX 引擎编译成功。')
+    if (result.ok) {
+      state.notes ??= []
+      state.notes.push('已用 hjfy-pdflatex 在本机完成中文排版。')
+    }
     const rolled = all.filter(s => s.status === 'fallback' && s.zhPayload).length
     state.pdfFallbackCount = rolled
     if (rolled) state.warnings.push(rolled + ' 段译文未能排入 PDF，已保留原文。' +
       (state.preview ? '请检查样张。' : '可在逐段对照中校对译文，或免费重新编译。'))
     if (result.ok && result.pdfPath) {
       await update({ stage: 'checking' })
+      if (result.bibliographyWarning) state.warnings.push(result.bibliographyWarning)
       const layout = layoutDiagnostics(result.log)
       state.notes?.push(...layout.notes)
       const notePages = !state.preview && !state.preservePages ? [] as number[] : undefined
@@ -1447,7 +1443,7 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
       if (changedSource) {
         const delta = matchLocalScan(snapshot.rows, all, sources, true, legacyInput(snapshot.previous, main.rel))
         if (!delta) state.warnings.push('部分原文段落的内容、顺序或位置已变化，已保留旧译本。请核对正文是否完整。')
-        else if (delta.added) state.warnings.push('新识别出 ' + delta.added + ' 段标题、说明或表格文字，已保留旧译本。可在逐段对照中核对。')
+        else if (delta.added) state.warnings.push('当前版本比保留的旧译本多识别了 ' + delta.added + ' 段标题、说明或表格文字。可在逐段对照中核对。')
       }
       const keepPrevious = !!state.previousAvailable && (!!state.resetBackup || !previous || state.layout.status !== 'pass' ||
         !!changedSource || !!changedReview || artifacts.length > 0 || fixedCalls > 0 || rolled > 0 || fallbackCount > (previous.fallbackCount ?? 0))
@@ -1464,8 +1460,10 @@ async function runPipeline({ state, controller, resume, review, keyDigest, gloss
     const firstErr = result.errors[0]
     const packageName = missingDependency(result.errors)
     state.warnings.push(
-      packageName
-        ? '本机缺少或无法加载 ' + packageName + '。请在 TeX 发行版中补齐依赖后重新编译，无需重新翻译。'
+      incompatibleStyle(packageName ?? '')
+        ? '此模板需要其他引擎，当前仅用 hjfy-pdflatex。已有译文可在逐段对照中阅读，也可以免费试排原页对照。'
+        : packageName
+        ? '本机缺少或无法加载 ' + packageName + '。请将所缺文件放入自定义 TEXMF 目录或补齐本地宏包再免费重编。'
         : niceMatrixVersionError(result.log)
         ? '中文 PDF 生成失败。此模板依赖 nicematrix，请更新 LaTeX 内核与宏包并刷新格式文件，再点击重新编译。无需重新翻译。'
         : firstErr

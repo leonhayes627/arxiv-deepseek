@@ -6,8 +6,7 @@ import path from 'node:path'
 /**
  * 缓存根目录。
  *
- * 实测 MiKTeX 25.12 在含中文的 Windows 路径下编译正常，所以默认放在项目内，
- * 好处是自包含、可写、用户容易检查和清理。
+ * 源码版默认使用项目下的 .cache，窗口版通过 ARXIV_CACHE_ROOT 复用本机论文库。
  * 如果项目被挪到含 `&` `%` 等 TeX 特殊字符的路径，可用 ARXIV_CACHE_ROOT 指到 C:\arxiv-cache。
  */
 // 在运行时统一解析缓存路径。单独拼接一个静态默认路径会使构建器

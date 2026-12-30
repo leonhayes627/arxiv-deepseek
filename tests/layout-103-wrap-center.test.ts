@@ -39,8 +39,8 @@ test('居中图不与普通图、自己的子图、相邻页或只接触边框�
   assert.equal(independent.wrapRisk, false)
 })
 
-test('XeLaTeX 对真正相撞的独立图启动环绕回退，保留图注标签和引用，小图继续环绕', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('hjfy-pdflatex 对真正相撞的独立图启动环绕回退，保留图注标签和引用，小图继续环绕', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-wrap-center-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -65,7 +65,7 @@ See Figure~\ref{fig:panel}.`,
   for (const [name, ratio, conflict] of [['large', '1.2', true], ['small', '.18', false]] as const) {
     const mainFile = name + '.tex'
     await fs.writeFile(path.join(dir, mainFile), sample.replace('RATIO', ratio))
-    const run = await runLatex('xelatex', dir, mainFile, { enableInstaller: false, draft: true })
+    const run = await runLatex('hjfy-pdflatex', dir, mainFile, { draft: true })
     if (run.code && /(?:wrapfig|hyperref)\.sty['’] not found/.test(run.stdout)) {
       t.skip('需要 wrapfig 和 hyperref')
       return
@@ -74,7 +74,7 @@ See Figure~\ref{fig:panel}.`,
     const initial = await fs.readFile(path.join(dir, name + '.log'), 'utf8')
     assert.equal([...initial.matchAll(/^AZB:I:/gm)].length, 1)
     assert.equal(inspectLog(initial).wrapRisk, conflict)
-    const result = await compilePaper({ cwd: dir, mainFile, engine: 'xelatex', enableInstaller: false, withBibtex: false })
+    const result = await compilePaper({ cwd: dir, mainFile, engine: 'hjfy-pdflatex', withBibtex: false })
     assert.equal(result.ok, true, result.log.slice(-1200))
     assert.equal(result.log.includes('arxiv-zh-fit: block line'), conflict)
     const parsed = inspectLog(result.log)

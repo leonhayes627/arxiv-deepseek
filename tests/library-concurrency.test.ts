@@ -12,7 +12,7 @@ test('共享论文库的两个进程不会重复翻译，异常退出后可继�
   const parent = await fs.realpath(os.tmpdir())
   const dir = await fs.mkdtemp(path.join(parent, 'arxiv-shared-'))
   process.env.ARXIV_CACHE_ROOT = dir
-  process.env.MIKTEX_BIN = path.join(dir, 'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-double-instance'
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const p = await import('../src/lib/paths')

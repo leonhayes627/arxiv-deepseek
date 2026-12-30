@@ -70,19 +70,17 @@ An additional description.
   for (const row of rows) assert.doesNotMatch(source.slice(row.start, row.end), /textwidth|-.723|\.5,0|dimexpr|\[0,1\]/)
 })
 
-test('microtype 联合激活字宽调整时仅对 XeTeX 关闭扩展，保留字距和其他选项', () => {
+test('原生 microtype 保留联合激活、字距及扩展选项', () => {
   const input = tex`\usepackage[
     activate={true,nocompatibility},
     tracking=true % keep the setting
   ]{microtype}`
   const fixed = sanitizePreamble(input)
-  const command = tex`\ifdefined\XeTeXversion\PassOptionsToPackage{expansion=false}{microtype}\fi`
-  assert.equal(fixed.tex, tex`\PassOptionsToPackage{activate={true,nocompatibility},tracking=true}{microtype}` +
-    command + tex`\usepackage{microtype}`)
+  assert.equal(fixed.tex, tex`\usepackage[activate={true,nocompatibility},tracking=true]{microtype}`)
   assert.equal(sanitizePreamble(fixed.tex).tex, fixed.tex)
   for (const line of [tex`\RequirePackage[expansion=true]{microtype}`, tex`\usepackage[activate]{microtype}`,
     tex`\PassOptionsToPackage{activate={true,nocompatibility}}{microtype}`]) {
-    assert.ok(sanitizePreamble(line).tex.includes(command))
+    assert.equal(sanitizePreamble(line).tex, line)
   }
   for (const line of [tex`\usepackage[activate=true,expansion=false]{microtype}`,
     tex`\usepackage[activate=false,tracking=true]{microtype}`, tex`\usepackage[activate=true]{other}`,
@@ -91,11 +89,11 @@ test('microtype 联合激活字宽调整时仅对 XeTeX 关闭扩展，保留字
   }
 })
 
-test('旧 CVPR 的 Times 字体避免 microtype 查询非原生字形，作者选项保留', () => {
+test('旧 CVPR 的 Times 和 microtype 保留作者的完整选项', () => {
   const cvpr = tex`\usepackage[final]{cvpr}
 \usepackage{microtype}`
   const fix = sanitizePreamble(cvpr).tex
-  assert.ok(fix.includes(tex`\PassOptionsToPackage{protrusion=false}{microtype}\usepackage{microtype}`))
+  assert.equal(fix, cvpr)
   assert.equal(sanitizePreamble(fix).tex, fix)
   for (const source of ['% ' + cvpr, cvpr.replace('cvpr', 'booktabs'),
     cvpr.replace('{microtype}', '[protrusion=false]{microtype}')]) {
@@ -213,7 +211,7 @@ test('旧模板的版式调整保留类选项、独立子图包与行内其他�
   assert.ok(r.tex.includes(tex`\documentclass[twocolumn,letterpaper]{revtex4-2}`))
   const lncs = injectChinese(tex`\documentclass{llncs}
 \begin{document}Test\end{document}`).tex
-  assert.ok(lncs.includes(tex`\PassOptionsToPackage{no-math}{fontspec}`))
+  assert.ok(!lncs.includes('{fontspec}'))
   const style = tex`\ProvidesClass{sig-alternate-05-2015}
 \csname #1mark\endcsname{#7}%
   \vskip -12pt % section head spacing
@@ -221,7 +219,7 @@ test('旧模板的版式调整保留类选项、独立子图包与行内其他�
 \vskip -1pt`
   const changed = localizeStyle(style)
   assert.doesNotMatch(changed, /-12pt/)
-  assert.match(changed, /\\ifdefined\\pdfpagewidth/)
+  assert.ok(changed.includes(tex`\pdfpagewidth=8.5in`))
   assert.ok(changed.endsWith(tex`\vskip -1pt`))
   assert.equal(localizeStyle(style.replace('sig-alternate', 'other')).includes('-12pt'), true)
   assert.equal(layoutSource(tex`\begin{figure*}[!ct] \begin{table}[c] \begin{table}[bh]`),
@@ -485,11 +483,11 @@ Ordinary text.`
   const a = injectChinese(tex`\documentclass[twocolumn]{aastex631}
 \newcommand{\jmp}[1]{#1}
 \begin{document}\appendix ` + source + tex`\end{document}`).tex
-  assert.ok(a.includes(tex`\let\jmp\relax`))
+  assert.ok(a.includes(tex`\newcommand{\jmp}[1]{#1}`))
   assert.ok(a.includes(tex`\csname if@two@col@app\endcsname\else`))
   const jhep = injectChinese(tex`\documentclass{article}
 \usepackage{jheppub}\begin{document}Sample.\end{document}`).tex
-  assert.ok(jhep.includes(tex`\PassOptionsToPackage{no-math}{fontspec}`))
+  assert.ok(jhep.includes('{jheppub}') && !jhep.includes('{fontspec}'))
 })
 
 test('graphics preserve exact paths, repair unique case variants and leave conflicting images untouched', () => {

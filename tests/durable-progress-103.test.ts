@@ -35,7 +35,7 @@ test('跨进程强制退出后，已报告的翻译进度可续、可导出、�
   const temp = await fs.realpath(os.tmpdir())
   const root = await fs.mkdtemp(path.join(temp,'arxiv-paid-results-'))
   process.env.ARXIV_CACHE_ROOT = root
-  process.env.MIKTEX_BIN = path.join(root,'no-tex')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(root,'no-tex')
   process.env.DEEPSEEK_API_KEY = 'offline-checkpoint'
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const p = await import('../src/lib/paths')

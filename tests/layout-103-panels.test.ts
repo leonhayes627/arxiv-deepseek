@@ -112,8 +112,8 @@ test('正文、大小混排、用户覆盖和不明确的图组维持原状', ()
   assert.equal(layoutSource(code), code)
 })
 
-test('XeLaTeX 在边框占满栏宽时整体缩放，原本能放下的图片保留原尺寸和弹性间距', {
-  skip: !resolveBin('xelatex') && '未安装 XeLaTeX',
+test('hjfy-pdflatex 在边框占满栏宽时整体缩放，原本能放下的图片保留原尺寸和弹性间距', {
+  skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-panels-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -131,7 +131,7 @@ test('XeLaTeX 在边框占满栏宽时整体缩放，原本能放下的图片保
 \end{document}`,
   ].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
   assert.equal(run.code, 0, run.stdout.slice(-1000))
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   assert.doesNotMatch(log, /^Overfull /m)

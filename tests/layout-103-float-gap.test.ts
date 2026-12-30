@@ -78,8 +78,8 @@ test('双栏跨栏图叠放时消除两幅图外侧累积的大负间距，保�
   ]) assert.equal(layoutSource(raw), raw)
 })
 
-test('真实 XeLaTeX 仅回收超过图文分隔及半行的大负间距，其他高度保持原样', {
-  skip: !resolveBin('xelatex') && '需要 XeLaTeX',
+test('真实 hjfy-pdflatex 仅回收超过图文分隔及半行的大负间距，其他高度保持原样', {
+  skip: !resolveBin('hjfy-pdflatex') && '需要 hjfy-pdflatex',
 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-gap-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -92,7 +92,7 @@ test('真实 XeLaTeX 仅回收超过图文分隔及半行的大负间距，其�
     ...inputs.map(content => layoutSource(figure(content)) + '\n\\clearpage'),
     tex`\end{document}`].join('\n')
   await fs.writeFile(path.join(dir, 'main.tex'), source)
-  const run = await runLatex('xelatex', dir, 'main.tex', { enableInstaller: false, draft: true })
+  const run = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
   assert.equal(run.code, 0, run.stdout.slice(-1000))
   const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
   const frames = inspectLog(log).frames

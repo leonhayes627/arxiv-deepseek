@@ -68,9 +68,9 @@ test('段落与公式同时溢出时，旧模板全局调整，AMS 仅在证明�
     /\\ifdefined\\az@mathpending[^]*?\\ifdefined\\az@relaxlines\s+\\ifdefined\\az@eqserial\s+\\AddToHook\{env\/proof\/begin\}[^]*?\\else\s+\\AddToHook\{begindocument\/end\}[^]*?\\fi\s+\\fi\s+\\fi/)
 })
 
-const xelatex = { skip: !resolveBin('xelatex') && '未安装 XeLaTeX' }
+const xelatex = { skip: !resolveBin('hjfy-pdflatex') && '未安装 hjfy-pdflatex' }
 for (const ams of [false, true]) {
-  test('XeLaTeX 保留短式、星号、跳号和标签，修复整栏越界' + (ams ? '（AMS）' : '（旧模板）'), xelatex, async t => {
+  test('hjfy-pdflatex 保留短式、星号、跳号和标签，修复整栏越界' + (ams ? '（AMS）' : '（旧模板）'), xelatex, async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'az-equations-'))
     t.after(() => fs.rm(dir, { recursive: true, force: true }))
     const source = [
@@ -82,7 +82,7 @@ for (const ams of [false, true]) {
     ].join('\n')
     const run = async (input: string) => {
       await fs.writeFile(path.join(dir, 'main.tex'), input)
-      const result = await runLatex('xelatex', dir, 'main.tex', { draft: true, enableInstaller: false })
+      const result = await runLatex('hjfy-pdflatex', dir, 'main.tex', { draft: true })
       assert.equal(result.code, 0, result.stdout.slice(-1000))
       const log = await fs.readFile(path.join(dir, 'main.log'), 'utf8')
       const aux = await fs.readFile(path.join(dir, 'main.aux'), 'utf8')

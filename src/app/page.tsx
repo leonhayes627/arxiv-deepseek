@@ -2,7 +2,7 @@ import NewPaperForm from '@/components/NewPaperForm'
 import PaperHistory from '@/components/PaperHistory'
 import { listPaperHistory } from '@/lib/pipeline'
 import { existsSync } from 'node:fs'
-import { resolveBin } from '@/lib/latex/compile'
+import { resolveBin, installedEngines } from '@/lib/latex/compile'
 
 export const dynamic = 'force-dynamic'
 
@@ -27,7 +27,7 @@ function SignalPlot() {
 export default async function HomePage() {
   const history = await listPaperHistory()
   const installed = (tool: string) => existsSync(resolveBin(tool))
-  const tex = installed('xelatex') || installed('lualatex')
+  const tex = installedEngines().length > 0
   const text = installed('pdftotext')
   const render = installed('pdftoppm')
   return (
@@ -35,9 +35,9 @@ export default async function HomePage() {
       <section className="hero">
         <SignalPlot />
         <h1>翻译 arXiv 论文</h1>
-        <p>生成中文 PDF 和逐段中英对照，保留公式、图表与引用。</p>
+        <p>仅使用 DeepSeek 翻译，hjfy-pdflatex 在本机排版。支持中文 PDF 和逐段中英对照。</p>
         {(!tex || !text || !render) && <div className="notice" role="status">
-          {!tex && <div>未找到 LaTeX 编译器。试排和原版式 PDF 需要安装 MiKTeX 或 TeX Live。译文仍可逐段阅读和打印。</div>}
+          {!tex && <div>未找到 hjfy-pdflatex。请重新打开完整窗口版，源码版请先准备排版组件。译文仍可逐段阅读和打印。</div>}
           {!text && <div>保留原页模式和正文检查需要 Poppler 的 pdftotext。</div>}
           {!render && <div>PDF 逐页渲染检查需要 Poppler 的 pdftoppm。</div>}
         </div>}

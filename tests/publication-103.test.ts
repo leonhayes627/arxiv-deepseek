@@ -19,7 +19,7 @@ const edited = '这种方法提高了准确率。'
 test('跨窗口读取不会永久停在撤销的排队或恢复状态', { timeout: 30000 }, async t => {
   const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'arxiv-publication-'))
   process.env.ARXIV_CACHE_ROOT = root
-  process.env.MIKTEX_BIN = path.join(root, 'no-compiler')
+  process.env.ARXIV_PDFTEX_ROOT = path.join(root, 'no-compiler')
   process.env.DEEPSEEK_API_KEY = 'offline-local-publication'
   const requests = t.mock.method(globalThis, 'fetch', async () => { throw new Error('禁止调用模型') })
   const p = await import('../src/lib/paths')

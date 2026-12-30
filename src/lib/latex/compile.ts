@@ -1,47 +1,107 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { inspectLog } from './layout-log'
 import { alternateJobName, texExtension } from './document'
 import { visibleSource } from './lex'
 import { measureDisplays } from './math-layout'
 import { applyLayoutPlan, measureColumns, measureHeights, type HeightPlan } from './responsive'
-import { CACHE_ROOT } from '../paths'
 import { writeFileAtomic } from '../fsx'
 import type { CompileError, CompileResult } from '../types'
 
-export function resolveBin(name: string): string {
+/** The only typesetter. A stock pdflatex binary does not implement the
+ * CJK node and font handling required by our generated documents. */
+export const ENGINE = 'hjfy-pdflatex' as const
+export type TexEngine = typeof ENGINE
+
+function privateRoot(): string | undefined {
+  const selected = process.env.ARXIV_PDFTEX_ROOT
+  if (selected) return path.resolve(selected)
+  if (process.env.HJFY_BIN) return
+  const prepared = path.resolve('.cache', '_desktop', 'pdftex')
+  if (existsSync(path.join(prepared, 'texmf.cnf'))) return prepared
+}
+
+function systemTool(name: string) {
   const exe = process.platform === 'win32' ? name + '.exe' : name
-  if (process.env.MIKTEX_BIN) {
-    const configured = path.resolve(process.env.MIKTEX_BIN, exe)
-    if (!['pdftoppm', 'pdfinfo', 'pdftotext'].includes(name) || existsSync(configured)) return configured
-  }
-  const roots = [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles]
-  const dirs = roots.filter((r): r is string => !!r).map(r => path.join(r, 'MiKTeX', 'miktex', 'bin', 'x64'))
-  dirs.push(...(process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir)))
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir))
   return dirs.map(dir => path.join(dir, exe)).find(p => existsSync(p)) ?? ''
 }
 
-export function compilerEnv(bin: string, startupFile?: string) {
-  // 论文源码来自外部。编译器只继承正常启动、字体和 TeX 安装所需的变量。
+export function resolveBin(name: string): string {
+  const exe = process.platform === 'win32' ? name + '.exe' : name
+  if (name === ENGINE || name === 'bibtex') {
+    const root = privateRoot()
+    if (root) return path.join(root, 'bin', 'windows', exe)
+    if (process.env.HJFY_BIN) {
+      const bin = path.resolve(process.env.HJFY_BIN, exe)
+      if (name === ENGINE || existsSync(bin)) return bin
+    }
+    return systemTool(name)
+  }
+  // Poppler utilities only read or render an existing PDF. Never select
+  // any other TeX executable from MiKTeX or the system PATH.
+  if (!['pdftoppm', 'pdfinfo', 'pdftotext'].includes(name)) return ''
+  const bundled = privateRoot()
+  if (bundled) {
+    const tool = path.join(bundled, 'bin', 'windows', exe)
+    if (existsSync(tool)) return tool
+  }
+  const roots = [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles]
+  const dirs = roots.filter((r): r is string => !!r).map(r => path.join(r, 'MiKTeX', 'miktex', 'bin', 'x64'))
+  if (process.env.MIKTEX_BIN) dirs.unshift(process.env.MIKTEX_BIN)
+  if (process.env.POPPLER_BIN) dirs.unshift(process.env.POPPLER_BIN)
+  return dirs.map(dir => path.resolve(dir, exe)).find(p => existsSync(p)) ?? systemTool(name)
+}
+
+export function installedEngines(): TexEngine[] {
+  const root = privateRoot()
+  if (root && !['texmf.cnf', 'texmf-dist/web2c/texmf.cnf', 'texmf-var/web2c/pdftex/pdflatex.fmt'].every(
+    file => existsSync(path.join(root, file)))) return []
+  return existsSync(resolveBin(ENGINE)) ? [ENGINE] : []
+}
+
+export function compilerEnv(bin: string, location = privateRoot()) {
   const env: NodeJS.ProcessEnv = { NODE_ENV: process.env.NODE_ENV }
   for (const [name, value] of Object.entries(process.env)) {
-    if (/^(?:APPDATA|LOCALAPPDATA|PROGRAMDATA|USERPROFILE|HOME|USERNAME|TEMP|TMP|TMPDIR|LANG|LC_\w+|SystemRoot|SystemDrive|ComSpec|Windir|PATHEXT|ProgramFiles(?:\(x86\))?|CommonProgramFiles|OS|PROCESSOR_ARCHITECTURE|MIKTEX_\w+|TEXMF\w*)$/i.test(name)) {
+    if (/^(?:APPDATA|LOCALAPPDATA|PROGRAMDATA|USERPROFILE|HOME|USERNAME|TEMP|TMP|TMPDIR|LANG|LC_\w+|SystemRoot|SystemDrive|ComSpec|Windir|PATHEXT|ProgramFiles(?:\(x86\))?|CommonProgramFiles|OS|PROCESSOR_ARCHITECTURE)$/i.test(name)) {
       env[name] = value
     }
   }
-  env.PATH = path.dirname(bin) + path.delimiter + (process.env.PATH ?? '')
-  if (startupFile) env.MIKTEX_USERSTARTUPFILE = env.MIKTEX_COMMONSTARTUPFILE = startupFile
+  const typesetting = /^(?:hjfy-pdflatex|bibtex)(?:\.exe)?$/i.test(path.basename(bin))
+  const root = typesetting && location
+  const dirs = root ? [path.dirname(bin), path.resolve(process.env.SystemRoot ?? 'C:\\Windows', 'System32')] :
+    [path.dirname(bin), ...(process.env.PATH ?? '').split(path.delimiter).filter(p => path.isAbsolute(p))]
+  env.PATH = dirs.join(path.delimiter)
+  if (!typesetting) return env
+  Object.assign(env, {
+    openin_any: 'p', openout_any: 'p', shell_escape: 'f', parse_first_line: 'f',
+    MKTEXPK: '0', MKTEXMF: '0', MKTEXTFM: '0', MKTEXFMT: '0', MKTEXTEX: '0',
+    max_print_line: '900', error_line: '210', half_error_line: '119', NoDefaultCurrentDirectoryInExePath: '1',
+  })
+  if (root) {
+    // Pin Kpathsea to the read-only runtime. Neither the current paper
+    // nor an unrelated TeX installation may supply a format or config.
+    const dir = root.replaceAll('\\', '/')
+    env.TEXMFROOT = dir
+    env.TEXMFCNF = dir + ';' + dir + '/texmf-dist/web2c'
+    env.TEXFORMATS = dir + '/texmf-var/web2c/pdftex'
+    env.HJFY_NO_AUTO_FMT = '1'
+    if (path.basename(bin).toLowerCase() === ENGINE + '.exe') Object.assign(env, fontEnvironment(dir))
+  }
+  const local = process.env.ARXIV_TEXMF
+  if (local && path.isAbsolute(local) && !/[;{}\r\n]/.test(local)) env.TEXMFHOME = local.replaceAll('\\', '/')
   return env
 }
 
 interface RunOpts {
   cwd: string
   timeoutMs: number
-  enableInstaller?: boolean
   draft?: boolean
   jobName?: string
+  location?: string
 }
 
 interface RunResult {
@@ -50,7 +110,7 @@ interface RunResult {
   stdout: string
 }
 
-/** 杀进程树：Windows 上 child.kill() 只杀父进程，xelatex 派生的子进程会残留占住 .aux 句柄 */
+/** 杀进程树：Windows 上 child.kill() 只杀父进程，pdfLaTeX 派生的子进程会残留占住 .aux 句柄 */
 function killTree(pid: number) {
   return new Promise<void>((resolve) => {
     if (process.platform !== 'win32') {
@@ -64,20 +124,20 @@ function killTree(pid: number) {
   })
 }
 
-function runProcess(bin: string, args: string[], opts: RunOpts, startupFile?: string): Promise<RunResult> {
+function runProcess(bin: string, args: string[], opts: RunOpts): Promise<RunResult> {
   return new Promise((resolve) => {
     let settled = false
     let stdout = ''
     let timedOut = false
 
     if (!bin) {
-      resolve({ code: -1, timedOut, stdout: '[spawn error] 未找到 LaTeX 程序，请安装 MiKTeX 或配置 MIKTEX_BIN。' })
+      resolve({ code: -1, timedOut, stdout: '[spawn error] 未找到排版组件。请重新解压窗口版或检查 HJFY_BIN。' })
       return
     }
     const child = spawn(bin, args, {
       cwd: opts.cwd,
       windowsHide: true,
-      env: compilerEnv(bin, startupFile),
+      env: compilerEnv(bin, opts.location),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -123,139 +183,62 @@ function runProcess(bin: string, args: string[], opts: RunOpts, startupFile?: st
   })
 }
 
-let cachedProfile: Promise<string> | undefined
-
-/** 服务进程无法写用户配置时，把 MiKTeX 的配置、数据和新增宏包放到项目缓存。 */
-async function createProfile(bin: string): Promise<string> {
-  const root = path.join(CACHE_ROOT, '_miktex')
-  const file = path.join(root, 'miktexstartup.ini')
-  const installed = path.resolve(path.dirname(bin), '../../..')
-  const roots = [installed, ...[process.env.LOCALAPPDATA, process.env.APPDATA]
-    .filter((dir): dir is string => !!dir).map(dir => path.join(dir, 'MiKTeX'))]
-  const pkgConfig = path.join(root, 'packages', 'miktex', 'config')
-  await fs.mkdir(pkgConfig, { recursive: true })
-  // 自动安装缺包时 MiKTeX 从当前安装树读取清单，不会去额外的只读树查包名。
-  const manifest = 'package-manifests.ini'
+/** MinGW kpathsea reads configuration paths through the Windows ANSI
+ * environment. A relative ASCII path works even with 8.3 names disabled.
+ * Keep temporary directory junctions outside the document, remove only
+ * the junction itself, never traverse the packaged tree. */
+export async function toolRoot<T>(cwd: string, use: (location?: string) => Promise<T>) {
+  const root = privateRoot()
+  if (!root || process.platform !== 'win32' || !/[^\x20-\x7e]|[;{},$]/.test(root)) return use(root)
+  const relative = path.relative(cwd, root)
+  if (relative && !/[^\x20-\x7e]|[;{},$]/.test(relative) && !path.isAbsolute(relative)) return use(relative)
+  const side = await fs.mkdtemp(path.join(path.dirname(cwd), 'arxiv-tools-'))
+  const alias = path.join(side, 'tex')
   try {
-    await fs.copyFile(path.join(installed, 'miktex', 'config', manifest), path.join(pkgConfig, manifest), fs.constants.COPYFILE_EXCL)
-  } catch (error) {
-    if (!['EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+    await fs.symlink(root, alias, 'junction')
+    try { return await use(path.relative(cwd, alias)) }
+    finally { await fs.rmdir(alias) }
+  } finally { await fs.rmdir(side) }
+}
+
+// The Windows binary also accepts TeX arguments directly. Use its documented
+// environment interface so paths with spaces do not become TeX options.
+function fontEnvironment(dir: string) {
+  const win = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'Fonts')
+  if (existsSync(path.join(win, 'simsun.ttc')) &&
+      (existsSync(path.join(win, 'simhei.ttf')) || existsSync(path.join(win, 'msyh.ttc')))) return {}
+  const regular = dir + '/cjk/NotoSerifCJKsc-Regular.otf'
+  const bold = dir + '/cjk/NotoSansCJKsc-Bold.otf'
+  return {
+    HJFY_CJK_SERIF: regular, HJFY_CJK_SERIF_BOLD: bold, HJFY_CJK_SANS: regular,
+    HJFY_CJK_SANS_BOLD: bold, HJFY_CJK_MONO: regular,
   }
-  const configDir = path.join(root, 'config', 'miktex', 'config')
-  await fs.mkdir(configDir, { recursive: true })
-  try {
-    await fs.writeFile(path.join(configDir, 'miktex.ini'), '[Core]\nNoRegistry=true\nSharedSetup=false\n', { flag: 'wx' })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-  }
-  const lines = ['[Auto]', 'Config=Regular', '[Paths]', 'UserConfig=config', 'UserData=data',
-    'UserInstall=packages', `OtherUserRoots=${roots.join(';')}`]
-  await writeFileAtomic(file, lines.join('\n') + '\n')
-  const init = await runProcess(path.join(path.dirname(bin), 'miktex.exe'), ['--disable-installer', '--quiet', 'fndb', 'refresh'],
-    { cwd: root, timeoutMs: 120_000 }, file)
-  if (init.code !== 0) throw new Error(`初始化 MiKTeX 缓存失败：${init.stdout.trim() || '文件索引未生成'}`)
-  return file
 }
 
-async function run(bin: string, args: string[], opts: RunOpts): Promise<RunResult> {
-  if (cachedProfile) return runProcess(bin, args, opts, await cachedProfile)
-  const result = await runProcess(bin, args, opts)
-  if (result.code === 0 || process.platform !== 'win32' || !isMiKTeX(bin) ||
-      process.env.MIKTEX_USERSTARTUPFILE || process.env.MIKTEX_COMMONSTARTUPFILE ||
-      !/fresh TeX installation|RegCreateKeyExW|CreateDirectoryW/.test(result.stdout)) return result
-  cachedProfile ??= createProfile(bin).catch(error => { cachedProfile = undefined; throw error })
-  return runProcess(bin, args, opts, await cachedProfile)
-}
-
-export type TexEngine = 'xelatex' | 'lualatex'
-
-export function installedEngines(): TexEngine[] {
-  return (['xelatex', 'lualatex'] as const).filter(engine => existsSync(resolveBin(engine)))
-}
-
-const XELATEX_ARGS = [
-  '-interaction=nonstopmode',
-  '-halt-on-error',
-  '-c-style-errors',
-  '-max-print-line=10000',
-  '-no-shell-escape',
-]
-
-// lualatex 不支持 -max-print-line，单独一套参数
-const LUALATEX_ARGS = [
-  '-interaction=nonstopmode',
-  '-halt-on-error',
-  '-c-style-errors',
-  '-no-shell-escape',
-]
-
-function isMiKTeX(bin: string) {
-  return !!bin && (/miktex/i.test(bin) || existsSync(path.join(path.dirname(bin), 'miktex.exe')))
-}
-
-// Disabling only the package installer can still start a background
-// database refresh on a fresh profile. Keep probes and local runs local.
-const LOCAL_MIKTEX = ['--miktex-disable-maintenance', '--miktex-disable-diagnose', '--disable-installer']
-
-export async function runLatex(
-  engine: TexEngine,
-  cwd: string,
-  mainFile: string,
-  opts: Partial<RunOpts> = {},
-) {
-  const bin = resolveBin(engine)
-  const args = isMiKTeX(bin)
-    ? [...(opts.enableInstaller ? ['--enable-installer'] : LOCAL_MIKTEX),
-      ...(engine === 'lualatex' ? LUALATEX_ARGS : XELATEX_ARGS)]
-    : ['-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-no-shell-escape']
-  // Only the last pass needs a PDF. In particular this keeps xdvipdfmx
-  // from decoding and recompressing every large figure three times.
-  if (opts.draft) args.push(engine === 'xelatex' ? '-no-pdf' : '--draftmode')
-  if (opts.jobName && /^arxivzh[1-9]\d*$/.test(opts.jobName)) args.push('-jobname=' + opts.jobName)
-  args.push('./' + mainFile)
-  return run(bin, args, {
-    cwd,
-    timeoutMs: opts.timeoutMs ?? 240_000,
+export async function runLatex(engine: TexEngine, cwd: string, mainFile: string, opts: Partial<RunOpts> = {}) {
+  if (engine !== ENGINE) throw new Error('只支持 hjfy-pdflatex。')
+  return toolRoot(cwd, location => {
+    const args = ['-progname=pdflatex', '-fmt=pdflatex', '-interaction=nonstopmode',
+      '-halt-on-error', '-file-line-error', '-no-shell-escape', '-no-parse-first-line']
+    if (opts.draft) args.push('-draftmode')
+    if (opts.jobName && /^arxivzh[1-9]\d*$/.test(opts.jobName)) args.push('-jobname=' + opts.jobName)
+    args.push('./' + mainFile)
+    return runProcess(resolveBin(ENGINE), args, { cwd, location, timeoutMs: opts.timeoutMs ?? 240_000 })
   })
 }
 
-/** 兼容旧调用 */
-export async function runXelatex(cwd: string, mainFile: string, opts: Partial<RunOpts> = {}) {
-  return runLatex('xelatex', cwd, mainFile, opts)
+export async function runBibtex(cwd: string, baseName: string) {
+  if (!baseName || /^[-]/.test(baseName) || /[\\/:*?"<>|\r\n%]/.test(baseName)) throw new Error('参考文献文件名无效。')
+  return toolRoot(cwd, location => runProcess(resolveBin('bibtex'), [baseName], { cwd, location, timeoutMs: 60_000 }))
 }
 
-// Some packages ship dependencies as .tex or .def files (e.g. binhex.tex).
-// Only a run entry in the installed distribution can identify such a name.
-// Never open a path from the log or mistake documentation for a runtime file.
-async function distributedFile(bin: string, name: string) {
-  if (!/^[\w][\w.+-]{0,95}\.(?:tex|def|fd|clo|cfg|bst)$/i.test(name)) return false
-  const manifest = path.resolve(path.dirname(bin), '../../../miktex/config/package-manifests.ini')
-  const stat = await fs.lstat(manifest).catch(() => undefined)
-  if (!stat?.isFile() || stat.size > 48 * 1024 * 1024) return false
-  const entries = await fs.readFile(manifest).catch(() => undefined)
-  if (!entries) return false
-  const prefix = name.endsWith('.bst') ? 'run[]=texmf/bibtex/bst/' : 'run[]=texmf/tex/'
-  const suffix = Buffer.from('/' + name)
-  let at = 0
-  while ((at = entries.indexOf(suffix, at)) !== -1) {
-    const start = entries.lastIndexOf(10, at) + 1
-    at += suffix.length
-    if (at < entries.length && entries[at] !== 10 && entries[at] !== 13) continue
-    if (entries.toString('latin1', start, start + prefix.length) === prefix) return true
-  }
-  return false
-}
-
-export async function runBibtex(cwd: string, baseName: string, allowInstall = false) {
-  const bin = resolveBin('bibtex')
-  const miktex = isMiKTeX(bin)
-  const opts = { cwd, timeoutMs: 60_000 }
-  const result = await run(bin, miktex ? [...LOCAL_MIKTEX, baseName] : [baseName], opts)
-  if (allowInstall && miktex && result.code && !result.timedOut) {
-    const file = /^I couldn't open style file ([\w.+-]+\.bst)\s*$/m.exec(result.stdout)?.[1]
-    if (file && await distributedFile(bin, file)) return run(bin, ['--enable-installer', baseName], opts)
-  }
-  return result
+function bibtexWarning(run: RunResult) {
+  if (run.timedOut) return '参考文献整理超时。已保留正文，请核对书目和引用编号，可免费重新编译。'
+  if (run.code === 0) return
+  // Do not echo absolute paths or raw BibTeX console output to the reader.
+  const file = /I couldn't open (?:style|database) file ([a-z0-9][\w.+-]{0,95}\.(?:bst|bib))\s*$/im.exec(run.stdout)?.[1]
+  const reason = file ? '参考文献缺少或无法读取 ' + file : '参考文献整理未完成'
+  return reason + '。已保留正文，请核对书目和引用编号，补齐文件后可免费重新编译。'
 }
 
 /** Detect the bibliography the compiler actually requested. A chapter may
@@ -300,6 +283,21 @@ export async function needsBibtex(cwd: string, base: string, root = cwd) {
  * italic word. Add discretionary breaks only for a path actually named
  * in an overflow diagnostic, never in \url, \href or a citation key. */
 export function fitBibliographyPaths(bbl: string, log: string) {
+  // Numeric journal locators can make a line overflow even when the
+  // author's URL fits. Add a break immediately after the volume separator
+  // only if this precise locator appeared in an overflowing paragraph.
+  const locators = new Set<string>()
+  for (const m of log.matchAll(/Overfull \\hbox \([\d.]+pt too wide\) in paragraph[^\r\n]*\r?\n([^\r\n]+)/g)) {
+    for (const hit of m[1].matchAll(/\b(\d{1,5}:\d{1,7})--/g)) {
+      if (locators.size < 100) locators.add(hit[1])
+    }
+  }
+  if (locators.size) {
+    const visible = visibleSource(bbl)
+    bbl = bbl.replace(/(, *|\\newblock +)(\d{1,5}:\d{1,7})(?=--\d)/g,
+      (raw, prefix, value: string, offset) => locators.has(value) && visible.startsWith(raw, offset)
+        ? prefix + value.replace(':', ':\\allowbreak{}') : raw)
+  }
   const paths = new Set<string>()
   for (const m of log.matchAll(/Overfull \\hbox \([\d.]+pt too wide\) in paragraph[^\r\n]*\r?\n([^\r\n]+)/g)) {
     for (const part of m[1].match(/[A-Za-z0-9./~-]{26,}/g) ?? []) {
@@ -322,6 +320,10 @@ function outputFailure(log: string): CompileError | undefined {
   if (/^(?:(?:x?dvipdfmx|(?:xe|lua|pdf)?latex)(?::fatal)?:[ \t]*)?(?:Error:[ \t]*)?(?:No space left on device|The disk is full|There is not enough space on the disk|磁盘空间不足)[.。 \t]*$/im.test(log)) {
     return { kind: 'disk-full', message: '磁盘空间不足，请为论文库和临时文件腾出空间后重试。' }
   }
+  // pdfTeX normally embeds fonts only on the final, non-draft pass.
+  // A missing font cannot be repaired by rolling back translated text.
+  const native = /^(?:[^\r\n]{1,300}:\d+: |!\s*)?pdfTeX error(?: \([^)\r\n]{1,50}\))?:[^\r\n]{0,180}?\bFont ([A-Za-z][\w.-]{0,63})(?: at \d+(?:\.\d+)?)? not found\b/im.exec(log)
+  if (native) return { kind: 'font-map', message: '无法嵌入字体 ' + native[1] + '。请补齐字体和映射文件后免费重新编译，已有译文仍可阅读。' }
   const fatal = /^x?dvipdfmx:fatal:[ \t]*Cannot proceed without \.vf or "physical" font for PDF output\b/im.exec(log)
   if (!fatal || !/^No output PDF file written\./im.test(log.slice(fatal.index))) return
   const context = log.slice(Math.max(0, fatal.index - 4096), fatal.index)
@@ -330,11 +332,11 @@ function outputFailure(log: string): CompileError | undefined {
   return { kind: 'font-map', message: '无法嵌入字体' + (name ? ' ' + name : '') + '。请在 TeX 发行版中补齐字体包并刷新字体映射后重试。' }
 }
 
-/** 解析 MiKTeX 日志：-c-style-errors 会把错误写成 `file.tex:123: message` */
+/** 解析 TeX 日志：-file-line-error 会把错误写成 `file.tex:123: message` */
 export function parseLog(log: string): CompileError[] {
   const failure = outputFailure(log)
   if (failure) return [failure]
-  // LuaTeX may wrap a long Windows path between the file suffix and
+  // TeX may wrap a long Windows path between the file suffix and
   // line number, or even between two of its digits. Join only the numeric
   // portion of an unambiguous file:line: diagnostic.
   log = log.replace(/(\.(?:tex|sty|cls|def|clo|cfg|bbl|aux|ltx|latex):\d{0,8})\r?\n(?=\d{1,8}:\s*\S)/gi, '$1')
@@ -377,7 +379,7 @@ export function parseLog(log: string): CompileError[] {
     if (detail) push({ kind: classify(detail[1]), message: detail[1] })
   }
 
-  // MiKTeX often prints the actionable error in a "!" line before the
+  // TeX can print the actionable error in a "!" line before the
   // file-line diagnostic "Emergency stop." that was parsed first.
   if (/^(?:Emergency stop|==> Fatal error)/i.test(errors[0]?.message ?? '')) {
     const specific = errors.findIndex(e => e.kind !== 'other')
@@ -403,8 +405,12 @@ function classify(msg: string): CompileError['kind'] {
   return 'other'
 }
 
-/** The same missing dependency in both engines cannot be repaired by
- * removing translated paragraphs. Only use explicitly named dependencies. */
+export function blockedRepair(result: CompileResult) {
+  if (result.errors.some(e => ['disk-full', 'missing-package', 'missing-font', 'font-map'].includes(e.kind))) return true
+  return /(?:\[spawn error\]|timedOut=true|I can't find the format file|cannot open encoding file|I can't write on file|File [^\n]{1,96}not found|requires (?:either )?(?:XeTeX|LuaTeX)|The fontspec package requires|TeX capacity exceeded)/i.test(result.log)
+}
+
+/** Only use explicitly named dependencies. */
 export function missingDependency(errors: CompileError[]) {
   const first = errors[0]
   if (first?.kind !== 'missing-package') return
@@ -422,10 +428,9 @@ export interface CompileOptions {
   withBibtex?: boolean
   /** 仅用于定位首轮报错的段落，不生成或交付 PDF。 */
   probeOnly?: boolean
-  /** 编译引擎：默认 xelatex，个别论文只有 lualatex 能过 */
+  /** 限制为支持中文的 hjfy-pdflatex */
   engine?: TexEngine
   timeoutMs?: number
-  enableInstaller?: boolean
 }
 
 /** A renderer that exits mid-page can leave a truncated log without a
@@ -492,17 +497,43 @@ async function outputStat(file: string) {
   return fs.lstat(file, { bigint: true }).catch(() => null)
 }
 
+// Windows pdfTeX may include "./" and a search prefix when checking
+// a graphic. Even a 258-character name can look missing. Give all child
+// processes the same shorter view of the build tree without moving files,
+// renaming author assets, or changing the paths returned to the caller.
+async function compilerDirectory<T>(opts: CompileOptions, use: (base: string) => Promise<T>): Promise<T> {
+  const root = path.resolve(opts.cwd)
+  if (process.platform !== 'win32' || (root.length + opts.mainFile.length < 244 &&
+      !opts.sourceFiles?.some(name => root.length + name.length >= 244))) return use(opts.cwd)
+  const temp = path.resolve(os.tmpdir())
+  const relative = path.relative(root, temp)
+  if (temp.length + 12 >= root.length || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) return use(opts.cwd)
+  const side = await fs.mkdtemp(path.join(temp, 'az-')).catch(() => '')
+  if (!side) return use(opts.cwd)
+  const alias = path.join(side, 'w')
+  try {
+    try { await fs.symlink(root, alias, 'junction') }
+    catch { return await use(opts.cwd) } // A non-NTFS temp drive may not support junctions.
+    try { return await use(alias) }
+    finally { await fs.rmdir(alias) } // Only the junction itself, never its contents.
+  } finally { await fs.rmdir(side).catch(() => {}) }
+}
+
 /**
- * 完整编译链：xelatex → (bibtex) → xelatex ×2
+ * 用同一 pdfLaTeX 引擎测量、处理文献与交叉引用并最终出图
  * 注意 cwd 就是论文目录，**不能用 -output-directory**，否则 \input / \includegraphics 相对路径全失效。
  */
 export async function compilePaper(opts: CompileOptions): Promise<CompileResult> {
+  return compilerDirectory(opts, base => compileAt(opts, path.join(base, path.dirname(opts.mainFile))))
+}
+
+async function compileAt(opts: CompileOptions, compilerCwd: string): Promise<CompileResult> {
   const cwd = path.join(opts.cwd, path.dirname(opts.mainFile))
   const mainFile = path.basename(opts.mainFile)
   if (!texExtension.test(mainFile) || !/^[^\\/:*?"<>|\r\n%-][^\\/:*?"<>|\r\n%]*$/.test(mainFile.replace(texExtension, ''))) {
     return { ok: false, rounds: 0, log: '', errors: [{ kind: 'other', message: '主文件名称不适合直接编译。' }] }
   }
-  const engine: TexEngine = opts.engine ?? 'xelatex'
+  const engine: TexEngine = opts.engine ?? ENGINE
   const jobName = await prepareOutputName(cwd, mainFile, opts.sourceFiles)
   const base = jobName ?? mainFile.replace(texExtension, '')
   const logPath = path.join(cwd, `${base}.log`)
@@ -511,16 +542,14 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   let priorPdf: Awaited<ReturnType<typeof outputStat>> = null
   let lastLog = ''
   let rounds = 0
-  /** undefined 按需重试 MiKTeX 安装，显式 false 始终禁用。 */
-  const installerRetries = new Set<string>()
   let interrupted = false
   let lists = opts.probeOnly ? undefined : await captureLists(cwd, base)
-  async function attempt(draft: boolean, enableInstaller = !!opts.enableInstaller) {
+  async function attempt(draft: boolean) {
     // A retry may inherit a PDF created just before the interrupted exit.
     // Compare against the start of this attempt, not the start of the job.
     if (!draft) priorPdf = await outputStat(pdfFile)
-    return runLatex(engine, cwd, mainFile, {
-      timeoutMs: opts.timeoutMs ?? 240_000, enableInstaller, draft, jobName,
+    return runLatex(engine, compilerCwd, mainFile, {
+      timeoutMs: opts.timeoutMs ?? 240_000, draft, jobName,
     })
   }
 
@@ -528,22 +557,6 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
     rounds++
     let r = await attempt(draft)
     lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
-
-    if (r.code !== 0 && r.code !== -1 && !r.timedOut && opts.enableInstaller === undefined) {
-      const bin = resolveBin(engine)
-      if (isMiKTeX(bin)) {
-        const missing = parseLog(lastLog).find(e => e.kind === 'missing-package' || e.kind === 'missing-font')
-        const file = /LaTeX Error: File [`'‘]([\w.+-]{1,96}\.(?:tex|def|fd|clo|cfg))['’] not found\./i.exec(lastLog)?.[1]
-        const dependency = missing?.message || (file && await distributedFile(bin, file) ? file : undefined)
-        // Limit installation to the actual retry. Later passes run locally.
-        if (dependency && !installerRetries.has(dependency) && installerRetries.size < 2) {
-          installerRetries.add(dependency)
-          if (lists) await restoreLists(lists)
-          r = await attempt(draft, true)
-          lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
-        }
-      }
-    }
 
     if (!opts.probeOnly && !interrupted && interruptedPass(r, lastLog)) {
       interrupted = true
@@ -560,7 +573,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   }
 
   // Restrict corrections to the generated main file, never the source
-  // tree. A retry with a different engine measures its own font metrics.
+  // tree. Every retry starts from the same measured source.
   const entry = path.join(cwd, mainFile)
   const supplied = await fs.readFile(entry, 'utf8')
   let plan = new Map<string, number>()
@@ -584,7 +597,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   await updatePlan(plan)
   let draft = true
   let ok1 = await runPass('pass1', draft)
-  if (!ok1 && /(?:unknown|unrecognized|invalid) (?:option|argument).*?(?:no-pdf|draftmode)/i.test(lastLog)) {
+  if (!ok1 && /(?:unknown|unrecognized|invalid) (?:option|argument).*?draftmode/i.test(lastLog)) {
     draft = false
     ok1 = await runPass('pass1')
   }
@@ -602,8 +615,9 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   // through the complete bibliography, layout and fresh-PDF checks.
   if (opts.probeOnly) return { ok: true, rounds, log: lastLog, errors: [] }
 
+  let bibliographyWarning: string | undefined
   if (opts.withBibtex ?? await needsBibtex(cwd, base, opts.cwd)) {
-    await runBibtex(cwd, base, opts.enableInstaller !== false)
+    bibliographyWarning = bibtexWarning(await runBibtex(compilerCwd, base))
   }
 
   // Reuse the cross-reference passes for fitting. Widths can change
@@ -616,7 +630,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
     relaxLines || /Overfull \\hbox \([\d.]+pt too wide\) in paragraph/.test(lastLog),
     measureHeights(lastLog, heights),
   )
-  const adjusted = () => !!(plan.size || equations.size || flowWrap || relaxLines || heights?.title || heights?.longTables.size || heights?.floats?.size)
+  const adjusted = () => !!(plan.size || equations.size || flowWrap || relaxLines || heights?.title || heights?.compactToc || heights?.bibliographyGap || heights?.longTables.size || heights?.floats?.size)
   await refine(false)
   const second = await runPass('pass2', draft)
   if (!second) {
@@ -684,7 +698,7 @@ export async function compilePaper(opts: CompileOptions): Promise<CompileResult>
   if (!ok && !errors.length) {
     errors.push({ kind: 'other', message: '本次编译未生成有效的新 PDF，请检查模板与依赖。' })
   }
-  return { ok, rounds, log: lastLog, errors, pdfPath: ok ? pdfFile : undefined }
+  return { ok, rounds, log: lastLog, errors, ...(bibliographyWarning && { bibliographyWarning }), pdfPath: ok ? pdfFile : undefined }
 }
 
 export function refreshReferences(log: string, recovered: boolean, adjusted: boolean) {
