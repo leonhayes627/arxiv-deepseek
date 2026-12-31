@@ -50,7 +50,7 @@ test('任务重试和译本恢复不会越过已确认的范围', { timeout: 300
       usage: { prompt_tokens: 6, completion_tokens: 4 } })
   })
   const p = await import('../src/lib/paths')
-  const { paperAction, getState, getSegments, enqueue, activeJobCount, listPapers, reviewPaper } = await import('../src/lib/pipeline')
+  const { paperAction, getState, getSegments, enqueue, activeJobCount, listPapers, reviewPaper } = await import('./text-pipeline')
   const { prepareSegments } = await import('../src/lib/latex/segments')
   assert.equal(p.CACHE_ROOT, dir)
   const write = (file: string, value: unknown) => fs.writeFile(file, JSON.stringify(value))

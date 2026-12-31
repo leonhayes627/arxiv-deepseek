@@ -45,6 +45,7 @@ test('Windows 桌面窗口离线回归', {
     port: '只在自建随机端口测试冲突，区分已启动的浏览器版和无关服务',
     status: '错误进程、超长与畸形响应均不视为空闲，慢流有总超时',
     startup: '含空格和中文的隔离运行目录可启动私有服务并正常回收',
+    expand: '首次展开组件能逐字节还原文件，拒绝越界、重复写入和取消后的文件',
   }
   for (const [mode, name] of Object.entries(cases)) {
     await t.test(name, async () => {
@@ -58,6 +59,7 @@ const harness = String.raw`
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -201,6 +203,43 @@ static class Probe {
             }
         } finally { listener.Stop(); }
     }
+    static void Unpack(string folder, CancellationToken cancellation, params string[] names) {
+        using (var memory = new MemoryStream()) {
+            using (var zip = new ZipArchive(memory, ZipArchiveMode.Create, true)) {
+                foreach (var name in names) {
+                    var item = zip.CreateEntry(name);
+                    if (name.EndsWith("/")) continue;
+                    using (var stream = item.Open()) {
+                        var contents = Encoding.UTF8.GetBytes(name + new string('x', 180015) + "正文");
+                        stream.Write(contents, 0, contents.Length);
+                    }
+                }
+            }
+            memory.Position = 0;
+            using (var zip = new ZipArchive(memory, ZipArchiveMode.Read)) {
+                Program.Expand(zip, folder, cancellation, new Progress<string>());
+            }
+        }
+    }
+    static void Expand() {
+        var top = Environment.GetEnvironmentVariable("ARXIV_CACHE_ROOT");
+        var folder = Path.Combine(top, "临时组件");
+        Directory.CreateDirectory(folder);
+        var names = new[] { "tex/", "tex/first.sty", "tex/second.sty", "app/sub/程序.js" };
+        Unpack(folder, CancellationToken.None, names);
+        for (int i = 1; i < names.Length; i++) {
+            var value = File.ReadAllText(Path.Combine(folder, names[i]));
+            Check(value == names[i] + new string('x', 180015) + "正文", "contents");
+        }
+        try { Unpack(folder, CancellationToken.None, "../outside.txt"); throw new Exception("outside"); }
+        catch (InvalidDataException) {}
+        Check(!File.Exists(Path.Combine(top, "outside.txt")), "outside write");
+        try { Unpack(folder, CancellationToken.None, names[1]); throw new Exception("duplicate"); }
+        catch (IOException) {}
+        try { Unpack(folder, new CancellationToken(true), "cancelled"); throw new Exception("cancellation"); }
+        catch (OperationCanceledException) {}
+        Check(!File.Exists(Path.Combine(folder, "cancelled")), "cancelled write");
+    }
     static void Startup() {
         Program.Runtime = AppDomain.CurrentDomain.BaseDirectory;
         var library = Path.Combine(Environment.GetEnvironmentVariable("ARXIV_CACHE_ROOT"), "中文 目录");
@@ -220,6 +259,7 @@ static class Probe {
                 case "port": Port(); break;
                 case "status": Status(); break;
                 case "startup": Startup(); break;
+                case "expand": Expand(); break;
                 case "server.js": Child(); return 0;
                 default: return 1;
             }

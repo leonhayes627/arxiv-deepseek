@@ -12,7 +12,7 @@ import { answerMark, printedArgument } from './latex/inline-prose'
 import { readableMath, toReadable } from './latex/restore'
 import { codeLabel, modelSettingLabel } from './latex/identifiers'
 import { displayPayloads } from './latex/table-label'
-import { buildDir, srcDir } from './paths'
+import { activeSourceDir, buildDir } from './paths'
 import { conservativeReview } from './translation-review'
 import type { ProtectedToken, Segment } from './types'
 
@@ -213,8 +213,8 @@ export async function readerSegments(id: string, segments: Segment[]) {
   let aux = ''
   let parentheticalCite = false
   const leading = new Map<number, NonNullable<ReturnType<typeof leadingToken>>>()
-  const root = srcDir(id)
-  const source = rows.length
+  const root = await activeSourceDir(id).catch(() => '')
+  const source = rows.length && root
     ? await readerSource(root, segments).catch((e: NodeJS.ErrnoException) => e.code === 'ENOENT' ? null : undefined)
     : undefined
   if (source) {

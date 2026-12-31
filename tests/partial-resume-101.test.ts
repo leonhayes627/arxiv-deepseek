@@ -41,7 +41,7 @@ test('部分译文的离线重编、断点恢复和已确认的补译范围', { 
   assert.equal(p.CACHE_ROOT, dir)
   const { prepareSegments } = await import('../src/lib/latex/segments')
   const { activeJobCount, getSegments, getState, recompileCachedPaper, paperAction, reviewPaper } =
-    await import('../src/lib/pipeline')
+    await import('./text-pipeline')
   const write = (file: string, value: unknown) => fs.writeFile(file, JSON.stringify(value))
   const file = (id: string) => path.join(p.srcDir(id), 'main.tex')
   const checkpoints = async (id: string) => (await fs.readdir(p.paperDir(id))).filter(f => f.startsWith('reset-')).sort()

@@ -30,7 +30,7 @@ test('进程在段落和进度分别落盘时退出，恢复前核对真实断�
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
   const { prepareSegments } = await import('../src/lib/latex/segments')
-  const { paperAction, getState, getSegments, activeJobCount, subscribe } = await import('../src/lib/pipeline')
+  const { paperAction, getState, getSegments, activeJobCount, subscribe } = await import('./text-pipeline')
   const { getSettings } = await import('../src/lib/settings')
   const { DEFAULT_DEEPSEEK_MODEL } = await import('../src/lib/models')
   const settings = { provider: 'deepseek' as const, model: 'deepseek-flash', concurrency: 1 }

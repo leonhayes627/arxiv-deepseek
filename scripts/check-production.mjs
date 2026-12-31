@@ -107,6 +107,28 @@ We study $x^2$ in 16 samples.
   }
   assert.equal(calls, 0)
   const latest = await (await request('/api/settings')).json()
+  // A real compiler error stops the request before any charge, including
+  // when this is a resumed legacy task. No sample can become a checkpoint.
+  const entry = path.join(paper, 'src', 'main.tex')
+  const pristine = await fs.readFile(entry, 'utf8')
+  await fs.writeFile(entry, pristine.replace('\\begin{document}', '\\usepackage{azmissingprobe}\n\\begin{document}'))
+  const stopped = await originalFetch(origin + api + '?action=resume', {
+    method: 'POST', headers: { origin, 'X-Arxiv-Settings-Revision': latest.revision },
+  })
+  assert.equal(stopped.status, 200)
+  const failureStream = await originalFetch(origin + api + '/events', { signal: AbortSignal.timeout(180000) })
+  const failure = (await failureStream.text()).split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6))).at(-1)
+  assert.equal(failure.stage, 'paused')
+  assert.equal(failure.error?.code, 'LAYOUT_PREFLIGHT')
+  assert.match(failure.error.message, /azmissingprobe\.sty/)
+  assert.equal(failure.segmentTotal, 0)
+  assert.equal(calls, 0)
+  assert.ok(!(await fs.readdir(paper)).includes('.layout-check'))
+  const staleText = await request(api + '?action=resume&output=text&updatedAt=stale', {})
+  assert.equal(staleText.status, 409)
+  assert.equal(calls, 0)
+  console.log('缺宏包时已暂停，调用次数为零')
+  await fs.writeFile(entry, pristine)
   const task = await originalFetch(origin + api + '?action=resume', {
     method: 'POST', headers: { origin, 'X-Arxiv-Settings-Revision': latest.revision },
   })
@@ -121,6 +143,10 @@ We study $x^2$ in 16 samples.
   const state = messages.at(-1)
   assert.equal(state.stage, 'done', JSON.stringify({ error: state.error, warnings: state.warnings }))
   assert.equal(state.translation.model, model)
+  assert.ok(state.notes.some(note => note.includes('试编译')))
+  assert.ok(!(await fs.readdir(paper)).includes('.layout-check'))
+  assert.ok(!(await fs.readdir(path.join(paper, 'build'))).includes('main.pdf'))
+  await fs.access(path.join(paper, 'build', 'main.aux'))
   assert.ok(messages.some(m => m.stage === 'checking'))
   assert.equal(state.layout?.status, 'pass', JSON.stringify(state.layout))
   assert.equal(state.layout.rendered, 1)

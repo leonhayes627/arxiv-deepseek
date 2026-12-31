@@ -34,7 +34,7 @@ test('异常用量与排队期间的缺章都不能让译本丢失或多发请�
       choices: [{ message: { role: 'assistant', content: '我们研究模型 ' + n + ' 的表现。' }, finish_reason: 'stop' }] })
   })
   const p = await import('../src/lib/paths')
-  const { enqueue, paperAction, activeJobCount, getState, getSegments } = await import('../src/lib/pipeline')
+  const { enqueue, paperAction, activeJobCount, getState, getSegments } = await import('./text-pipeline')
   assert.equal(p.CACHE_ROOT, dir)
   async function prepare(id: string, main: string) {
     await fs.mkdir(p.srcDir(id), { recursive: true })

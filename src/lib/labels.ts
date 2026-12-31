@@ -6,6 +6,7 @@ export const STAGE_LABEL: Record<Stage, string> = {
   downloading: '下载源码',
   parsing: '解析结构',
   segmenting: '切分段落',
+  preflight: '免费预检',
   translating: '翻译',
   assembling: '组装',
   compiling: '编译 PDF',
@@ -19,6 +20,7 @@ export const STAGE_ORDER: Stage[] = [
   'downloading',
   'parsing',
   'segmenting',
+  'preflight',
   'translating',
   'assembling',
   'compiling',
@@ -30,6 +32,7 @@ export const STAGE_DESC: Record<string, string> = {
   downloading: '抓取 arXiv e-print 源码包',
   parsing: '定位主文件与文档类',
   segmenting: '保护式切段，抽离公式与命令',
+  preflight: '正在本机试编译中文 PDF，通过后才会调用 DeepSeek',
   translating: '逐段翻译，校验占位标记',
   assembling: '回填译文并注入中文支持',
   compiling: '测量表格和图文尺寸，生成中文 PDF',
@@ -56,6 +59,7 @@ export function shouldInspectScan(p: PaperState) {
 
 export function paperStatus(p: PaperState) {
   if (p.stage === 'translating') return '翻译中 ' + p.segmentDone + '/' + p.segmentTotal
+  if (p.stage === 'paused' && ['LAYOUT_PREFLIGHT', 'PREFLIGHT_INPUT'].includes(p.error?.code ?? '')) return '预检未通过'
   if (p.stage !== 'done') return p.preview && p.stage === 'degraded' ? '试排失败' : STAGE_LABEL[p.stage]
   if (p.fallbackCount) return p.preview ? '样张待复核' : '待补译 ' + p.fallbackCount + ' 段'
   if (p.pdfFallbackCount) return p.preview ? '样张待复核' : 'PDF 中保留原文 ' + p.pdfFallbackCount + ' 段'

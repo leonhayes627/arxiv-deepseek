@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -15,8 +16,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("arXiv 译读")]
 [assembly: AssemblyProduct("arXiv 译读")]
 [assembly: AssemblyDescription("DeepSeek 论文翻译与中英对照阅读")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyFileVersion("1.1.2.0")]
 
 internal static class Program {
     internal const string Title = "arXiv 译读";
@@ -94,6 +95,35 @@ internal static class Program {
         } catch (IOException) { return false; }
     }
 
+    // Tens of thousands of small TeX files share their parent directories.
+    // Reuse a single buffer and avoid opening each file again to set a timestamp.
+    // The complete archive and critical runtime files are still verified.
+    internal static void Expand(ZipArchive zip, string temp, CancellationToken stop, IProgress<string> status) {
+        var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        byte[] buffer = new byte[65536];
+        int completed = 0;
+        foreach (var entry in zip.Entries) {
+            if (++completed % 400 == 1)
+                status.Report("正在安装本地组件 " + (100L * completed / zip.Entries.Count) + "%    仅首次启动需要展开文件");
+            stop.ThrowIfCancellationRequested();
+            string target = Path.GetFullPath(Path.Combine(temp, entry.FullName));
+            if (entry.FullName.Contains(":") || !target.StartsWith(temp + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("安装包中包含无效路径。");
+            string parent = entry.Name.Length == 0 ? target : Path.GetDirectoryName(target);
+            if (created.Add(parent)) Directory.CreateDirectory(parent);
+            if (entry.Name.Length == 0) continue;
+            using (var source = entry.Open())
+            using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                int length;
+                while ((length = source.Read(buffer, 0, buffer.Length)) > 0) {
+                    stop.ThrowIfCancellationRequested();
+                    output.Write(buffer, 0, length);
+                }
+                if (output.Position != entry.Length) throw new InvalidDataException("安装包文件不完整。");
+            }
+        }
+    }
+
     internal static void Install(CancellationToken stop, IProgress<string> status) {
         string parent = Path.Combine(Home, "runtime");
         Directory.CreateDirectory(parent);
@@ -113,18 +143,7 @@ internal static class Program {
                 if (input == null || Hash(input) != Bundle.Id) throw new InvalidDataException("安装包校验失败，请重新获取完整的 EXE。");
                 input.Position = 0;
                 using (var zip = new ZipArchive(input, ZipArchiveMode.Read)) {
-                    int completed = 0;
-                    foreach (var entry in zip.Entries) {
-                        if (++completed % 400 == 1)
-                            status.Report("正在安装本地组件 " + (100 * completed / zip.Entries.Count) + "%    仅首次启动需要展开文件");
-                        stop.ThrowIfCancellationRequested();
-                        string target = Path.GetFullPath(Path.Combine(temp, entry.FullName));
-                        if (entry.FullName.Contains(":") || !target.StartsWith(temp + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("安装包中包含无效路径。");
-                        if (entry.Name.Length == 0) { Directory.CreateDirectory(target); continue; }
-                        Directory.CreateDirectory(Path.GetDirectoryName(target));
-                        entry.ExtractToFile(target);
-                    }
+                    Expand(zip, temp, stop, status);
                 }
             }
             File.WriteAllText(Path.Combine(temp, "complete"), Bundle.Id, Utf8);

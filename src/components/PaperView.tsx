@@ -50,7 +50,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const [planRetry, setPlanRetry] = useState(0)
   const [filter, setFilter] = useState<ReaderFilter>('all')
   const [review, setReview] = useState<ReviewSession>()
-  const [preflight, setPreflight] = useState<{ revision: string; plan?: RetryPlan; error?: string }>()
+  const [retryPreview, setRetryPreview] = useState<{ revision: string; plan?: RetryPlan; error?: string }>()
   const [printJob] = useState(readerPrintRequest)
   const toolbar = useRef<HTMLElement>(null)
   const view = useRef({ state, loaded, mode })
@@ -65,11 +65,14 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const interrupted = stage === 'failed' || stage === 'paused'
   const restoreOnly = interrupted && state.error?.code === 'RESTORE_INTERRUPTED'
   const duplicatePdf = interrupted && state.error?.code === 'PDF_ALREADY_TRANSLATED'
+  const canSkipLayout = stage === 'paused' && state.error?.code === 'LAYOUT_PREFLIGHT'
+  const layoutBlocked = canSkipLayout || (stage === 'paused' && state.error?.code === 'PREFLIGHT_INPUT')
+  const canPause = stage === 'translating' || stage === 'preflight'
   const showSegments = !elsewhere && !restoreOnly && !state.preview && !showPdf && !!state.segmentTotal
   const savedRevision = running ? '' : state.updatedAt
   const inspectScan = shouldInspectScan(state)
   const checkRetry = !!state.fallbackCount && inspectScan
-  const checked = inspectScan && preflight?.revision === savedRevision ? preflight : undefined
+  const checked = inspectScan && retryPreview?.revision === savedRevision ? retryPreview : undefined
   const slowPlan = useSlowRead(inspectScan && !checked && !!savedRevision, savedRevision + '/' + planRetry)
   const slowRows = useSlowRead(showSegments && loading, savedRevision + '/' + retry)
   const plan = checked?.plan
@@ -117,7 +120,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   useEffect(() => actionRequest.cancel, [actionRequest])
   useEffect(() => setFilter('all'), [savedRevision])
   useEffect(() => {
-    if (stage !== 'translating') {
+    if (stage !== 'translating' && stage !== 'preflight') {
       setPausing(false)
       setPauseNotice('')
       return
@@ -167,13 +170,13 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         if (controller.signal.aborted) return
         const plan = result.ok && !data?.error && readRetryPlan(data?.plan, savedRevision, state.fallbackCount ?? 0)
         if (!plan) {
-          setPreflight({ revision: savedRevision, error: localErrorText(data?.error, '请刷新后重新检查待补译段落。') })
+          setRetryPreview({ revision: savedRevision, error: localErrorText(data?.error, '请刷新后重新检查待补译段落。') })
           if (result.status === 409) void reconcile(controller.signal)
           return
         }
-        setPreflight({ revision: savedRevision, plan })
+        setRetryPreview({ revision: savedRevision, plan })
       } catch {
-        if (!controller.signal.aborted) setPreflight({ revision: savedRevision, error: '本地检查未完成，请重试。' })
+        if (!controller.signal.aborted) setRetryPreview({ revision: savedRevision, error: '本地检查未完成，请重试。' })
       }
     }
     void check()
@@ -243,7 +246,8 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     return () => { clearTimeout(timeout); controller.abort() }
   }, [id, api, showSegments, stage, running, retry, savedRevision, accept, obsolete])
 
-  async function act(action: PaperAction) {
+  async function act(action: PaperAction, textOnly = false) {
+    if (textOnly && (!canSkipLayout || action !== 'resume')) return
     if (busy || obsolete || elsewhere || actionRequest.active || (restoreOnly && action !== 'restore')) return
     if (action === 'pause' ? pausing : connection) return
     if (state.preview && action !== 'recompile') return
@@ -254,7 +258,11 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     if (action === 'reset' && !window.confirm(`使用 ${modelLabel(settings)} 重新翻译全文？已有段落将重新请求，会产生 API 费用。`)) return
     if (action === 'restore' && !window.confirm('恢复已保存的备份译本？它可能早于最近一次校对。当前译文、校对和 PDF 将被替换。')) return
     if (action === 'resume') {
-      const notice = duplicatePdf
+      const notice = textOnly
+        ? '跳过本次 PDF 排版，仅翻译未完成的文字？这会产生 DeepSeek API 费用。已有译文会保留，修复排版后可以免费重编。'
+        : layoutBlocked
+        ? '先免费重试排版预检。通过后将按当前 DeepSeek 设置继续翻译并计费，未通过则再次暂停。继续吗？'
+        : duplicatePdf
         ? '将先检查已有的同版译文。如果它已被移除，将按当前 DeepSeek 设置开始翻译并产生费用。继续吗？'
         : !interrupted && state.fallbackCount
         ? `仅补译未通过校验的 ${state.fallbackCount} 段，保留其他译文。补译会产生 DeepSeek API 费用，继续吗？`
@@ -267,6 +275,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
     const signal = actionRequest.begin()
     try {
       const query = new URLSearchParams({ action, updatedAt: state.updatedAt })
+      if (textOnly) query.set('output', 'text')
       const headers = action === 'reset' || action === 'resume' ? settingsHeaders(settings) : undefined
       const { response: res, data } = await postPaper(api + '?' + query, signal, undefined, headers)
       if (signal.aborted) return
@@ -280,7 +289,8 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       if (!confirmedAction(data?.state, state, action)) throw new PaperReplyError(res.status)
       accept(data.state)
       if (action === 'pause') {
-        if (data.state.stage === 'translating' && view.current.state.stage === 'translating') setPausing(true)
+        if (['preflight', 'translating'].includes(data.state.stage) &&
+            ['preflight', 'translating'].includes(view.current.state.stage)) setPausing(true)
       } else {
         setFilter('all')
         setMode('pdf')
@@ -293,7 +303,8 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       // lock. This is not proof that this particular action succeeded.
       if (!signal.aborted) {
         if (action !== 'pause') setError(uncertainAction(action, error))
-        else if ((!latest || latest.stage === 'translating') && view.current.state.stage === 'translating') {
+        else if ((!latest || ['preflight', 'translating'].includes(latest.stage)) &&
+            ['preflight', 'translating'].includes(view.current.state.stage)) {
           if (!(error instanceof PaperReplyError && error.timeout)) setPausing(true)
           setPauseNotice(uncertainAction(action, error))
         }
@@ -420,12 +431,15 @@ export default function PaperView({ initial }: { initial: PaperState }) {
             <button className="btn btn-ghost" disabled={!!busy} onClick={() => void startEdition(true)}
               title="保留每一页原稿，使用占位文字免费试排对照页">免费试排原页对照</button>}
           {!connection && !state.preview && canResume && <button className="btn" disabled={!!busy} onClick={() => void act('resume')}>
-            {hasText ? '继续翻译' : '重试'}</button>}
+            {layoutBlocked ? '重新预检并翻译' : hasText ? '继续翻译' : '重试'}</button>}
+          {!connection && canSkipLayout && canResume && !state.preview &&
+            <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('resume', true)}
+              title="本次跳过 PDF 编译，修复后可免费重编">仅翻译文字（计费）</button>}
           <a className="btn btn-ghost" href={'https://arxiv.org/pdf/' + arxiv} target="_blank" rel="noreferrer">
             英文原版 PDF <Icon name="external" size={15} />
           </a>
-          {!obsolete && stage === 'translating' && <button className="btn btn-ghost" disabled={!!busy || pausing} onClick={() => void act('pause')}>
-            <Icon name="pause" size={15} />{pauseNotice ? '重试暂停' : pausing ? '正在暂停…' : '暂停翻译'}</button>}
+          {!obsolete && canPause && <button className="btn btn-ghost" disabled={!!busy || pausing} onClick={() => void act('pause')}>
+            <Icon name="pause" size={15} />{pauseNotice ? '重试暂停' : pausing ? '正在暂停…' : stage === 'preflight' ? '暂停预检' : '暂停翻译'}</button>}
           {!connection && duplicatePdf && <>
             <Link className="btn" href={paperUrl(recordId(arxiv, false, !state.preservePages))}>打开已有译本</Link>
             {!missingSource && <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('resume')}
@@ -439,15 +453,15 @@ export default function PaperView({ initial }: { initial: PaperState }) {
               <button className="btn btn-ghost" onClick={() => void act('recompile')} disabled={!!busy}
                 title="仅使用本地译文，不请求翻译模型">{plan?.refresh ? '免费修复并重新编译'
                   : interrupted && !state.compileOnly ? '免费重编已有译文' : '重新编译'}</button>}
-            <button className="btn btn-ghost" onClick={() => void act('reset')} disabled={!!busy}
-              title={`使用 ${modelLabel(settings)} 重新翻译全文`}>重新翻译</button>
+            {!layoutBlocked && <button className="btn btn-ghost" onClick={() => void act('reset')} disabled={!!busy}
+              title={`使用 ${modelLabel(settings)} 重新翻译全文`}>重新翻译</button>}
           </>}
           {!connection && !state.preview && activity === 'idle' && !duplicatePdf && state.previousAvailable &&
             <button className="btn btn-ghost" onClick={() => void act('restore')} disabled={!!busy}>恢复上次译本</button>}
           {busy && <span className="spin" aria-label="处理中" />}
         </div>
         {error && <div role="alert" className="notice err">{error}</div>}
-        {stage === 'translating' && pauseNotice && <div role="alert" className="notice err">{pauseNotice}</div>}
+        {canPause && pauseNotice && <div role="alert" className="notice err">{pauseNotice}</div>}
         {!obsolete && missingSource && <div className="notice" role="status">
           部分章节源码缺失，当前使用已保存的译文。仍可阅读、打印和导出，独立公式和引用编号可能不完整。
         </div>}
@@ -470,6 +484,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
         {!obsolete && running && <>
           <div className="stages">
             {STAGE_ORDER.map((s, i) => {
+              if (s === 'preflight' && (state.preview || state.compileOnly)) return null
               const inner = s === 'translating' && state.segmentTotal > 0 ? state.segmentDone / state.segmentTotal * 100
                 : i < idx ? 100 : 0
               return (
@@ -500,7 +515,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
           </div>}
           {(checked?.error || slowPlan) && <div className="repair-plan" role={slowPlan ? 'status' : 'alert'}>
             {checked?.error || '仍在本地检查待补译段落，可以继续等待。'}{' '}
-            <button className="text-btn" onClick={() => { setPreflight(undefined); setPlanRetry(n => n + 1) }}>重新检查</button>
+            <button className="text-btn" onClick={() => { setRetryPreview(undefined); setPlanRetry(n => n + 1) }}>重新检查</button>
           </div>}
           {checkRetry && !(filter === 'untranslated' && showSegments) && <button className="text-btn" onClick={() => {
             setMode('parallel'); changeFilter('untranslated')

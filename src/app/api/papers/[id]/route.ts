@@ -50,7 +50,21 @@ export async function POST(req: Request, ctx: Context) {
         isBrowserRequest(req) && !parseRecordId(id)?.preview) {
       return Response.json({ error: '缺少论文版本信息，请刷新页面后再确认翻译。' }, { status: 409 })
     }
-    const state = await paperAction(id, action, updatedAt, requestedSettingsRevision(req))
+    // A text-only exception applies to this paused revision and this request
+    // alone. The queue compares the revision again inside the writer lock.
+    const output = params.get('output')
+    if (output !== null) {
+      if (output !== 'text' || params.getAll('output').length !== 1 || action !== 'resume' ||
+          params.getAll('action').length !== 1 || params.getAll('updatedAt').length !== 1 || !updatedAt) {
+        return Response.json({ error: '请选择有效的翻译方式并重新确认。' }, { status: 400 })
+      }
+      const previous = await getState(id)
+      if (!previous || previous.preview || previous.compileOnly || previous.updatedAt !== updatedAt ||
+          previous.stage !== 'paused' || previous.error?.code !== 'LAYOUT_PREFLIGHT') {
+        return Response.json({ error: '排版预检记录已变化，请刷新后再操作。' }, { status: 409 })
+      }
+    }
+    const state = await paperAction(id, action, updatedAt, requestedSettingsRevision(req), output ?? 'pdf')
     return Response.json({ state })
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : '操作失败' }, { status: 409 })

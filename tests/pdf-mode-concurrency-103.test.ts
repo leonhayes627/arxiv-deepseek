@@ -16,7 +16,7 @@ test('同一论文两个进程的自动与原页模式不会并发翻译同一 P
   process.env.ARXIV_PDFTEX_ROOT = path.join(dir, 'no-tex')
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
-  const { paperAction, activeJobCount, getState } = await import('../src/lib/pipeline')
+  const { paperAction, activeJobCount, getState } = await import('./text-pipeline')
   const stamp = '2026-03-01T06:00:00Z'
   const first = '%PDF-1.4\nfirst\n%%EOF'
   const second = '%PDF-1.4\nother\n%%EOF'
@@ -60,7 +60,7 @@ test('同一论文两个进程的自动与原页模式不会并发翻译同一 P
       "const p = require('./src/lib/paths')",
       "if (p.CACHE_ROOT !== process.env.ARXIV_CACHE_ROOT) throw Error('Wrong isolated directory')",
       "require('undici').fetch = async () => {throw Error('Offline test')}",
-      "const { paperAction, activeJobCount, getState } = require('./src/lib/pipeline')",
+      "const { paperAction, activeJobCount, getState } = require('./tests/text-pipeline')",
       "const id = process.argv[1]",
       "let calls = 0",
       "globalThis.fetch = async () => {calls++; return new Response(null,{status:402})}",

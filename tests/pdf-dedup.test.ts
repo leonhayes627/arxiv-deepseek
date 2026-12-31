@@ -30,7 +30,7 @@ test('两种正式排版模式只在最终对应同一份 PDF 时阻止重复翻
     return Response.json({ error: { code: 402 } }, { status: 402 })
   })
   const p = await import('../src/lib/paths')
-  const { activeJobCount, paperAction, getSegments, getState, enqueue } = await import('../src/lib/pipeline')
+  const { activeJobCount, paperAction, getSegments, getState, enqueue } = await import('./text-pipeline')
   const { prepareSegments } = await import('../src/lib/latex/segments')
   assert.equal(p.CACHE_ROOT, dir)
   const settings = { provider: 'deepseek' as const, model: 'deepseek-flash', concurrency: 1 }

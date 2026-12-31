@@ -11,6 +11,7 @@ export type Stage =
   | 'downloading'
   | 'parsing'
   | 'segmenting'
+  | 'preflight'
   | 'translating'
   | 'assembling'
   | 'compiling'

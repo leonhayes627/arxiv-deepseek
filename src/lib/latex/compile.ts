@@ -95,6 +95,7 @@ interface RunOpts {
   draft?: boolean
   jobName?: string
   location?: string
+  signal?: AbortSignal
 }
 
 interface RunResult {
@@ -118,6 +119,7 @@ function killTree(pid: number) {
 }
 
 function runProcess(bin: string, args: string[], opts: RunOpts): Promise<RunResult> {
+  opts.signal?.throwIfAborted()
   return new Promise((resolve) => {
     let settled = false
     let stdout = ''
@@ -135,11 +137,16 @@ function runProcess(bin: string, args: string[], opts: RunOpts): Promise<RunResu
       detached: process.platform !== 'win32',
     })
 
+    // A cancelled preflight must release the compiler before its workspace
+    // can be retired. Keep the normal timeout as a backstop for kill failures.
+    const abort = () => { if (!settled && child.pid && child.exitCode === null) void killTree(child.pid) }
+    opts.signal?.addEventListener('abort', abort, { once: true })
     const timer = setTimeout(async () => {
       timedOut = true
-      if (child.pid) await killTree(child.pid)
+      if (child.pid && child.exitCode === null) await killTree(child.pid)
       if (!settled) {
         settled = true
+        opts.signal?.removeEventListener('abort', abort)
         resolve({ code: null, timedOut, stdout: output() })
       }
     }, opts.timeoutMs)
@@ -160,6 +167,7 @@ function runProcess(bin: string, args: string[], opts: RunOpts): Promise<RunResu
 
     child.on('error', (err) => {
       clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', abort)
       if (!settled) {
         settled = true
         resolve({ code: -1, timedOut: false, stdout: `${stdout}\n[spawn error] ${err.message}` })
@@ -168,6 +176,7 @@ function runProcess(bin: string, args: string[], opts: RunOpts): Promise<RunResu
 
     child.on('close', (code) => {
       clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', abort)
       if (!settled) {
         settled = true
         resolve({ code, timedOut, stdout: output() })
@@ -216,7 +225,7 @@ export async function runLatex(engine: TexEngine, cwd: string, mainFile: string,
     if (opts.draft) args.push('-draftmode')
     if (opts.jobName && /^arxivzh[1-9]\d*$/.test(opts.jobName)) args.push('-jobname=' + opts.jobName)
     args.push('./' + mainFile)
-    return runProcess(resolveBin(ENGINE), args, { cwd, location, timeoutMs: opts.timeoutMs ?? 240_000 })
+    return runProcess(resolveBin(ENGINE), args, { cwd, location, signal: opts.signal, timeoutMs: opts.timeoutMs ?? 240_000 })
   })
 }
 
@@ -421,9 +430,35 @@ export interface CompileOptions {
   withBibtex?: boolean
   /** 仅用于定位首轮报错的段落，不生成或交付 PDF。 */
   probeOnly?: boolean
+  /** Render a real first pass, including images and fonts, before paid work. */
+  preflight?: boolean
+  signal?: AbortSignal
   /** 限制为支持中文的 hjfy-pdflatex */
   engine?: TexEngine
   timeoutMs?: number
+}
+
+type PdfIdentity = Awaited<ReturnType<typeof outputStat>>
+
+// Every materialized pass must create a fresh complete PDF. Checking the
+// exit code alone would accept an unchanged figure or a truncated output.
+async function freshOutput(pdfFile: string, before: PdfIdentity) {
+  const current = await outputStat(pdfFile)
+  let fresh = !!current?.isFile() && current.size > BigInt(8) && (!before ||
+    current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs ||
+    current.size !== before.size || current.ino !== before.ino)
+  if (fresh && current) {
+    const file = await fs.open(pdfFile, 'r')
+    try {
+      const header = Buffer.alloc(5)
+      await file.read(header, 0, 5, 0)
+      const size = Number(current.size)
+      const tail = Buffer.alloc(Math.min(size, 4096))
+      await file.read(tail, 0, tail.length, size - tail.length)
+      fresh = header.toString('ascii') === '%PDF-' && /%%EOF\s*$/.test(tail.toString('latin1'))
+    } finally { await file.close() }
+  }
+  return fresh
 }
 
 /** A renderer that exits mid-page can leave a truncated log without a
@@ -517,6 +552,7 @@ async function compilerDirectory<T>(opts: CompileOptions, use: (base: string) =>
  * 注意 cwd 就是论文目录，**不能用 -output-directory**，否则 \input / \includegraphics 相对路径全失效。
  */
 export async function compilePaper(opts: CompileOptions): Promise<CompileResult> {
+  opts.signal?.throwIfAborted()
   return compilerDirectory(opts, base => compileAt(opts, path.join(base, path.dirname(opts.mainFile))))
 }
 
@@ -574,7 +610,7 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
   const logPath = path.join(cwd, `${base}.log`)
   const pdfFile = path.join(cwd, `${base}.pdf`)
 
-  let priorPdf: Awaited<ReturnType<typeof outputStat>> = null
+  let priorPdf: PdfIdentity = null
   let lastLog = ''
   let rounds = 0
   let interrupted = false
@@ -584,13 +620,14 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
     // Compare against the start of this attempt, not the start of the job.
     if (!draft) priorPdf = await outputStat(pdfFile)
     return runLatex(engine, compilerCwd, mainFile, {
-      timeoutMs: opts.timeoutMs ?? 240_000, draft, jobName,
+      timeoutMs: opts.timeoutMs ?? 240_000, draft, jobName, signal: opts.signal,
     })
   }
 
   const runPass = async (label: string, draft = false) => {
     rounds++
     let r = await attempt(draft)
+    opts.signal?.throwIfAborted()
     lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
 
     if (!opts.probeOnly && !interrupted && interruptedPass(r, lastLog)) {
@@ -598,6 +635,7 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
       if (lists) await restoreLists(lists)
       rounds++
       r = await attempt(draft)
+      opts.signal?.throwIfAborted()
       lastLog = r.code === -1 ? r.stdout : await readLog(logPath, r.stdout)
     }
     const noPages = /^No pages of output\./m.test(lastLog) && (!draft || !lastLog.includes('AZP:'))
@@ -630,9 +668,9 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
     return true
   }
   await updatePlan(plan)
-  let draft = true
+  let draft = !opts.preflight
   let ok1 = await runPass('pass1', draft)
-  if (!ok1 && /(?:unknown|unrecognized|invalid) (?:option|argument).*?draftmode/i.test(lastLog)) {
+  if (draft && !ok1 && /(?:unknown|unrecognized|invalid) (?:option|argument).*?draftmode/i.test(lastLog)) {
     draft = false
     ok1 = await runPass('pass1')
   }
@@ -644,6 +682,12 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
         '当前模板没有生成页面，请检查文档类、依赖与正文。' : `${engine} ${diagnostic?.trim() || lastLog.split('\n')[0]}` })
     }
     return { ok: false, rounds, log: lastLog, errors }
+  }
+
+  if (opts.preflight) {
+    const ok = await freshOutput(pdfFile, priorPdf)
+    return { ok, rounds, log: lastLog, pdfPath: ok ? pdfFile : undefined,
+      errors: ok ? [] : [{ kind: 'other', message: '试编译未生成完整的新 PDF。' }] }
   }
 
   // Prefix probes only test the first pass. Final output must still go
@@ -710,25 +754,7 @@ async function compilePasses(opts: CompileOptions, compilerCwd: string, cwd: str
     if (restore) await writeFileAtomic(bibliography, restore)
   }
 
-  // A class can stop with exit code zero and leave a PDF that was copied
-  // with the source or produced by an unsuccessful earlier attempt.
-  const current = await outputStat(pdfFile)
-  const before = priorPdf as Awaited<ReturnType<typeof outputStat>>
-  let fresh = !!current?.isFile() && current.size > BigInt(8) && (!before ||
-    current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs ||
-    current.size !== before.size || current.ino !== before.ino)
-  if (fresh && ok3 && current) {
-    const file = await fs.open(pdfFile, 'r')
-    try {
-      const header = Buffer.alloc(5)
-      await file.read(header, 0, 5, 0)
-      const size = Number(current.size)
-      const tail = Buffer.alloc(Math.min(size, 4096))
-      await file.read(tail, 0, tail.length, size - tail.length)
-      fresh = header.toString('ascii') === '%PDF-' && /%%EOF\s*$/.test(tail.toString('latin1'))
-    } finally { await file.close() }
-  }
-  const ok = ok3 && fresh
+  const ok = ok3 && await freshOutput(pdfFile, priorPdf)
   const errors = parseLog(lastLog)
   if (!ok && !errors.length) {
     errors.push({ kind: 'other', message: '本次编译未生成有效的新 PDF，请检查模板与依赖。' })

@@ -35,7 +35,7 @@ test('本机设置、密钥保护、断点续译、重编译、历史恢复与�
   const events = await import('../src/app/api/papers/[id]/events/route')
   const pdf = await import('../src/app/api/papers/[id]/pdf/route')
   const { getSettings, getDeepSeekKey } = await import('../src/lib/settings')
-  const { paperAction, getState, getSegments, enqueue, listPapers } = await import('../src/lib/pipeline')
+  const { paperAction, getState, getSegments, enqueue, listPapers } = await import('./text-pipeline')
   const { srcDir, statePath, segmentsPath, pdfPath } = await import('../src/lib/paths')
 
   const post = (body: object, origin = 'http://localhost:3000') => api.POST(new Request('http://localhost:3000/api/settings',

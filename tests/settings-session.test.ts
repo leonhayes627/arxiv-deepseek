@@ -17,7 +17,7 @@ test('环境密钥或模型改变后旧窗口不能提交翻译，版本不携�
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const calls = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 402 }))
   const { getSettings, changeSettings } = await import('../src/lib/settings')
-  const { enqueue, activeJobCount, getState } = await import('../src/lib/pipeline')
+  const { enqueue, activeJobCount, getState } = await import('./text-pipeline')
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
   const id = '2510.98765'

@@ -1,4 +1,19 @@
-import { visibleSource } from './lex'
+import { documentStart, visibleSource } from './lex'
+
+// Only accept natbib's own numeric fallback at the end of an aux read.
+// Undefined citations or ordinary author/year warnings are not a trigger.
+export function needsNumericCitations(log: string) {
+  return /Package natbib Error:\s*Bibliography not compatible with author-year\s+citations\./.test(log) &&
+    /\\NAT@force@numbers\b/.test(log) && /Press <return> to continue in numerical citation style/.test(log)
+}
+
+export function numericCitations(source: string) {
+  const at = documentStart(source)
+  if (at < 0) return source
+  const setup = '\\makeatletter\\@ifpackageloaded{natbib}{\\setcitestyle{numbers}}{}\\makeatother\n'
+  if (source.slice(0, at).endsWith(setup)) return source
+  return source.slice(0, at) + setup + source.slice(at)
+}
 
 /** Triggered only by an actual version error. A recent nicematrix can
  * require a newer LaTeX format than a working XeTeX installation. */

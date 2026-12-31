@@ -34,7 +34,7 @@ test('磁盘、免费重编和版本保护', { timeout: 25000 }, async t => {
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
   const { enqueue, recompileCachedPaper, getSegments, getState, paperAction, retryPlan, activeJobCount, subscribe } =
-    await import('../src/lib/pipeline')
+    await import('./text-pipeline')
   const { prepareSegments } = await import('../src/lib/latex/segments')
   const write = (file: string, obj: unknown) => fs.writeFile(file, JSON.stringify(obj))
   const load = (file: string) => fs.readFile(file, 'utf8')

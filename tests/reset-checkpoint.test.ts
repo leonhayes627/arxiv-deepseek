@@ -39,7 +39,7 @@ test('重译下载失败仍能逐次找回人工校对、旧译本和部分进�
   })
   const paid = t.mock.method(globalThis, 'fetch', async () => { throw new Error('禁止联网') })
   const p = await import('../src/lib/paths')
-  const { paperAction, activeJobCount, getState, getSegments } = await import('../src/lib/pipeline')
+  const { paperAction, activeJobCount, getState, getSegments } = await import('./text-pipeline')
   assert.equal(p.CACHE_ROOT, root)
   const write = (file: string, data: unknown) => fs.writeFile(file, JSON.stringify(data))
   const checkpoints = async (id: string) => (await fs.readdir(p.paperDir(id))).filter(f => f.startsWith('reset-')).sort()

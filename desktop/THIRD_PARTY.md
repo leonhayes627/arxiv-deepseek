@@ -13,6 +13,6 @@ Windows 版携带以下相互独立的命令行程序、宏包、字体与文档
 
 ## 获取源码
 
-[同一版本的 GitHub Release](https://github.com/leonhayes627/arxiv-deepseek/releases/tag/v1.1.1) 提供应用源码和 pdfTeX-Support-Sources.zip。后者包含排版引擎源码、Cargo 依赖源码、TeX Live 源码及所选官方软件包、Ghostscript 和 Poppler 源码、字体、许可证与逐文件校验表。压缩包里的 inputs 目录可以离线重建排版组件。应用的构建代码和本地配置见项目里的 desktop/build-pdftex.py、desktop/pdftex.lock.json 和 desktop/build.mjs。
+[排版组件源码下载页（v1.1.1）](https://github.com/leonhayes627/arxiv-deepseek/releases/tag/v1.1.1) 提供本版沿用的 pdfTeX-Support-Sources.zip。此文件包含排版引擎源码、Cargo 依赖源码、TeX Live 源码及所选官方软件包、Ghostscript 和 Poppler 源码、字体、许可证与逐文件校验表。压缩包里的 inputs 目录可以离线重建排版组件。应用的构建代码和本地配置见项目里的 desktop/build-pdftex.py、desktop/pdftex.lock.json 和 desktop/build.mjs。
 
 TeX Live 软件包以固定版本和 SHA-512 校验值记录。在线镜像可能随着 TeX Live 更新而不再保留这些版本，推荐用发行版附件离线准备。请查看主项目的 README.md 了解构建步骤。

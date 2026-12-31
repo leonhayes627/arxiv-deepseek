@@ -11,7 +11,7 @@ const child = String.raw`
 const fs = require('node:fs')
 const p = require('./src/lib/paths')
 if (p.CACHE_ROOT !== process.env.ARXIV_CACHE_ROOT) throw Error('Wrong temporary root')
-const {enqueue, subscribe} = require('./src/lib/pipeline')
+const {enqueue, subscribe} = require('./tests/text-pipeline')
 const [id, target] = process.argv.slice(1)
 require('undici').fetch = async () => { throw Error('No network') }
 globalThis.fetch = async (url,init) => {
@@ -39,7 +39,7 @@ test('跨进程强制退出后，已报告的翻译进度可续、可导出、�
   process.env.DEEPSEEK_API_KEY = 'offline-checkpoint'
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const p = await import('../src/lib/paths')
-  const { paperAction, getSegments, getState, activeJobCount, listPapers } = await import('../src/lib/pipeline')
+  const { paperAction, getSegments, getState, activeJobCount, listPapers } = await import('./text-pipeline')
   assert.equal(p.CACHE_ROOT,root)
   await fs.mkdir(path.join(root,'_settings'),{recursive:true})
   await fs.writeFile(path.join(root,'_settings/translation.json'),JSON.stringify({

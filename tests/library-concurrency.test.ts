@@ -17,7 +17,7 @@ test('共享论文库的两个进程不会重复翻译，异常退出后可继�
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const p = await import('../src/lib/paths')
   assert.equal(p.CACHE_ROOT, dir)
-  const { enqueue, paperAction, getState, activeJobCount } = await import('../src/lib/pipeline')
+  const { enqueue, paperAction, getState, activeJobCount } = await import('./text-pipeline')
   const { acquireWriter } = await import('../src/lib/library-writer')
   const a = '2501.45432', b = '2501.45433'
   const tex = '\\documentclass{article}\n\\begin{document}\nWe compare two methods in this experiment.\n\\end{document}'
@@ -50,7 +50,7 @@ test('共享论文库的两个进程不会重复翻译，异常退出后可继�
       "const p = require('./src/lib/paths')",
       "if (p.CACHE_ROOT !== process.env.ARXIV_CACHE_ROOT) throw Error('Wrong isolated cache')",
       "require('undici').fetch = async () => {throw Error('Offline test')}",
-      "const { enqueue, getState, paperAction, activeJobCount } = require('./src/lib/pipeline')",
+      "const { enqueue, getState, paperAction, activeJobCount } = require('./tests/text-pipeline')",
       "const [id, mode] = process.argv.slice(1)",
       "let calls = 0",
       "globalThis.fetch = async () => {",

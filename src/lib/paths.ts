@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import os from 'node:os'
 import { realpathSync } from 'node:fs'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 
 /**
@@ -32,6 +33,23 @@ export function paperKey(arxivId: string): string {
 
 export const paperDir = (id: string) => path.join(CACHE_ROOT, paperKey(id))
 export const srcDir = (id: string) => path.join(paperDir(id), 'src')
+export const wrappedPdfDir = (id: string) => path.join(paperDir(id), '.pdf-wrapper')
+
+// Old downloads can consist solely of a TeX cover plus a complete PDF.
+// Keep that original tree untouched and resolve its published conversion
+// consistently for translation, the reader, deduplication, and later edits.
+export async function activeSourceDir(id: string) {
+  const derived = wrappedPdfDir(id)
+  const item = await fs.lstat(derived).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  if (!item) return srcDir(id)
+  if (!item.isDirectory() || item.isSymbolicLink() ||
+      !(await fs.lstat(path.join(derived, 'pdf-source.json')).catch(() => undefined))?.isFile()) {
+    throw new Error('原页对照目录异常，已保留所有文件并停止处理。')
+  }
+  return derived
+}
 export const buildDir = (id: string) => path.join(paperDir(id), 'build')
 export const statePath = (id: string) => path.join(paperDir(id), 'state.json')
 export const segmentsPath = (id: string) => path.join(paperDir(id), 'segments.json')

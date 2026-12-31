@@ -169,7 +169,7 @@ export default function NewPaperForm() {
         <span>试试</span>
         {EXAMPLES.map(ex => <button type="button" key={ex} className="chip" disabled={blocked}
           onClick={() => { setValue(ex); setError(''); input.current?.focus() }}>{ex}</button>)}
-        <span className="billing">试排使用占位文字，正式翻译按 DeepSeek 用量计费</span>
+        <span className="billing">开始翻译会先免费预检排版，通过后按 DeepSeek 用量计费</span>
       </div>
       {error && <div role="alert" className="notice err" style={{ overflowWrap: 'anywhere' }}>{error}</div>}
     </form>

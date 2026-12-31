@@ -235,6 +235,27 @@ async function sourceAlternative(dir: string, main: Awaited<ReturnType<typeof fi
   return pdf
 }
 
+/** Recognize an old, unconverted whole-paper PDF. Only the same explicit,
+ * complete include accepted on a fresh download may supply the original.
+ * Publish beside the cover in a single rename, without replacing its files. */
+export async function unpackCachedCover(from: string, main: Awaited<ReturnType<typeof findMainTex>>, target: string) {
+  if (path.dirname(from) !== path.dirname(target) || path.basename(target) !== '.pdf-wrapper' ||
+      path.basename(from) !== 'src') return false
+  const source = decodeTex(await fs.readFile(path.join(from, main.rel)))
+  if (!source.includes('\\includepdf')) return false
+  const pdf = await sourceAlternative(from, main)
+  if (!Buffer.isBuffer(pdf)) return false
+  const staging = await fs.mkdtemp(target + '-')
+  try {
+    await importPdf(pdf, staging)
+    await findMainTex(staging)
+    await renameWithRetry(staging, target)
+    return true
+  } finally {
+    await rmrf(staging)
+  }
+}
+
 /** Copy only source data from a cached submission into a fresh directory.
  * The caller can download the published PDF when this returns false. */
 export async function copyCachedSource(from: string, to: string, keepSourceText = false) {

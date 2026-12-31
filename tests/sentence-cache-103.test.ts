@@ -96,7 +96,7 @@ test('整条流水线在补译时断网，重启后只提交一条缺句，先�
   process.env.DEEPSEEK_MODEL = 'deepseek-flash'
   const files = await import('../src/lib/paths')
   assert.equal(files.CACHE_ROOT, dir)
-  const { enqueue, activeJobCount, paperAction, getState, getSegments } = await import('../src/lib/pipeline')
+  const { enqueue, activeJobCount, paperAction, getState, getSegments } = await import('./text-pipeline')
   const id = '2501.30573'
   await fs.mkdir(files.srcDir(id), { recursive: true })
   await fs.writeFile(path.join(files.srcDir(id), 'main.tex'),
