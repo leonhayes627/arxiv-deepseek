@@ -11,6 +11,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { promisify } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
 import { EnvHttpProxyAgent, fetch } from 'undici'
 import { copyDir, ensureDir, listFiles, renameWithRetry, rmrf } from './fsx'
 import type { PaperMeta } from './types'
@@ -28,13 +29,15 @@ class RateLimited extends Error {}
 class DownloadError extends Error {
   constructor(message: string, readonly retryable = false) { super(message) }
 }
-async function politeDelay(minGapMs = 3000) {
+async function politeDelay(signal?: AbortSignal) {
+  const minGapMs = 3000
   for (;;) {
+    signal?.throwIfAborted()
     const now = Date.now()
     if (retryAfter > now) throw new RateLimited(`arXiv 暂时限制下载，请约 ${Math.ceil((retryAfter - now) / 1000)} 秒后重试。`)
     const wait = lastRequest + minGapMs - now
     if (wait <= 0) break
-    await new Promise((r) => setTimeout(r, wait))
+    await delay(wait, undefined, { signal })
   }
   lastRequest = Date.now()
 }
@@ -68,10 +71,11 @@ function describeRequestError(error: unknown): string {
   return '下载失败，请检查网络或代理设置后重试。'
 }
 
-async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<Buffer> {
+async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000, signal?: AbortSignal): Promise<Buffer> {
   let lastErr: unknown
   for (let attempt = 0; attempt < tries; attempt++) {
-    await politeDelay()
+    await politeDelay(signal)
+    signal?.throwIfAborted()
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(new DownloadError(`连续 ${idleMs / 1000} 秒未收到数据`, true)), idleMs)
     try {
@@ -79,7 +83,7 @@ async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<
       const res = await fetch(url, {
         dispatcher: arxivAgent,
         headers: { 'User-Agent': UA, Accept: '*/*' },
-        signal: ctrl.signal,
+        signal: signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal,
         redirect: 'follow',
       })
       if (!res.ok) {
@@ -100,6 +104,7 @@ async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<
       const chunks: Uint8Array[] = []
       let size = 0
       for await (const chunk of res.body) {
+        signal?.throwIfAborted()
         size += chunk.byteLength
         if (size > MAX_DOWNLOAD) throw new DownloadError('文件超过 150 MB，已停止下载。')
         chunks.push(chunk)
@@ -108,12 +113,13 @@ async function fetchWithRetry(url: string, tries = 3, idleMs = 90_000): Promise<
       if (!chunks.length) throw new DownloadError('服务器返回空文件', true)
       return Buffer.concat(chunks)
     } catch (e) {
+      signal?.throwIfAborted()
       lastErr = ctrl.signal.aborted ? ctrl.signal.reason : e
       if (e instanceof RateLimited || (e instanceof DownloadError && !e.retryable)) break
     } finally {
       clearTimeout(timer)
     }
-    if (attempt + 1 < tries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
+    if (attempt + 1 < tries) await delay(1500 * (attempt + 1), undefined, { signal })
   }
   throw lastErr instanceof Error ? lastErr : new Error('下载失败')
 }
@@ -321,8 +327,16 @@ export async function downloadSource(
   version: string | undefined,
   destDir: string,
   preservePages = false,
-  request: RequestFile = fetchWithRetry,
+  transport?: RequestFile,
+  signal?: AbortSignal,
 ): Promise<{ kind: SourceKind }> {
+  signal?.throwIfAborted()
+  const request: RequestFile = async (url, tries, idleMs) => {
+    signal?.throwIfAborted()
+    const file = transport ? await transport(url, tries, idleMs) : await fetchWithRetry(url, tries, idleMs, signal)
+    signal?.throwIfAborted()
+    return file
+  }
   const fullId = paperId(arxivId, version)
   const parsed = parseArxivId(fullId)
   if (!parsed || paperId(parsed.id, parsed.version) !== fullId) throw new Error('arXiv 编号或版本无效。')
@@ -335,6 +349,7 @@ export async function downloadSource(
     const { resolveBin } = await import('./latex/compile')
     if (!resolveBin('pdftotext')) return
     const pdf = await publishedPdf(fullId, request).catch(() => undefined)
+    signal?.throwIfAborted()
     if (!pdf) return
     const staging = await fs.mkdtemp(destDir + '-published-')
     try {
@@ -355,6 +370,7 @@ export async function downloadSource(
     const staging = await fs.mkdtemp(destDir + '-extract-')
     try {
       const result = await unpackSource(buffer, staging)
+      signal?.throwIfAborted()
       const main = await findMainTex(staging)
       if (result.kind !== 'pdf') {
         const alternative = await sourceAlternative(staging, main)
@@ -379,6 +395,7 @@ export async function downloadSource(
         file = await request(`https://${host}/src/${fullId}`)
       } catch (error) {
         if (error instanceof RateLimited) throw error
+        signal?.throwIfAborted()
         const detail = describeRequestError(error)
         failures.push(host + '（' + (detail === 'NOT_FOUND' ? 'HTTP 404' : detail) + '）')
         if (detail.includes('150 MB')) break
@@ -389,6 +406,7 @@ export async function downloadSource(
       } catch (error) {
         // Do not turn disk failures, unsafe archive paths or extraction
         // limits into a second job. Only retry invalid or absent media.
+        signal?.throwIfAborted()
         if (!mediaFailure(error)) throw error
         failures.push(host + '（' + describeRequestError(error) + '）')
         if (error instanceof MissingTexMain) break
@@ -401,6 +419,7 @@ export async function downloadSource(
     pdf = await publishedPdf(fullId, request)
   } catch (error) {
     if (error instanceof RateLimited) throw error
+    signal?.throwIfAborted()
     const detail = error instanceof Error && error.message === 'NOT_FOUND'
       ? '请检查编号和版本。' : describeRequestError(error)
     const source = failures.length ? '未取得可用源码。' + failures.join('，') + '。' : ''
@@ -664,13 +683,14 @@ export function parseMetadata(xml: string, arxivId: string): Partial<PaperMeta> 
 }
 
 /** 从 arXiv API 取元数据（标题/作者/摘要），失败不影响主流程 */
-export async function fetchMetadata(arxivId: string): Promise<Partial<PaperMeta>> {
+export async function fetchMetadata(arxivId: string, signal?: AbortSignal): Promise<Partial<PaperMeta>> {
   try {
     const buf = await fetchWithRetry(
-      `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`, 1, 12_000,
+      `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`, 1, 12_000, signal,
     )
     return parseMetadata(buf.toString('utf8'), arxivId)
   } catch {
+    signal?.throwIfAborted()
     return {}
   }
 }

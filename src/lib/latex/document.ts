@@ -241,7 +241,7 @@ function symbolName(raw: string) {
   const math = /^\s*(?:\$([^$]+)\$|\\\(([^$]+)\\\)|\\ensuremath\{([^$]+)\})\s*$/.exec(raw)
   if (!math) return
   const value = (math[1] ?? math[2] ?? math[3]).trim().replace(/^\\(?:bm|boldsymbol|mathbf)\s*\{(.+)\}$/, '$1').trim()
-  const m = /^\\([A-Za-z]+)(?:\s*_\s*(?:\{(\d{1,4})\}|(\d)))?$/.exec(value)
+  const m = /^\\([A-Za-z]+)(?:\s*_\s*(?:\{(\d{1,4}(?:\.\d{1,4})?)\}|(\d)))?$/.exec(value)
   if (!m) return
   const base = greekNames.get(m[1].toLowerCase())
   if (!base || (m[1] !== m[1].toLowerCase() && !/^(?:Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega)$/.test(m[1]))) return

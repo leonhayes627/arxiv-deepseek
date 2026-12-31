@@ -1,6 +1,20 @@
 import { compactCode } from './latex/identifiers'
 import type { ProtectedToken, Segment } from './types'
 
+// Some replies substitute two ASCII or full-width square brackets for
+// each mathematical double bracket. Never interpret single brackets,
+// citation numbers, JSON examples or partially matching IDs as TeX tokens.
+export function normalizeMarkers(source: string, reply: string) {
+  const normalized = reply.replace(/⟦[\t\p{Zs}]*([0-9０-９]+)[\t\p{Zs}]*⟧/gu,
+    (_, n) => '⟦' + n.normalize('NFKC') + '⟧')
+  if (!source.includes('⟦') || /[\[\]［］]/.test(source) || !/\[\[|［［/.test(normalized)) return normalized
+  const candidate = normalized.replace(/(\[\[|［［)[\t\p{Zs}]*([0-9０-９]{1,6})[\t\p{Zs}]*(\]\]|］］)/gu,
+    (raw, left, n, right) => (left === '[[') === (right === ']]') ? '⟦' + n.normalize('NFKC') + '⟧' : raw)
+  if (/[\[\]［］]/.test(candidate)) return normalized
+  const expected = source.match(/⟦\d+⟧/g)
+  return expected && candidate.match(/⟦\d+⟧/g)?.join() === expected.join() ? candidate : normalized
+}
+
 function adjacentPair(source: string, value: string) {
   const a = source.match(/⟦\d+⟧/g) ?? [], b = value.match(/⟦\d+⟧/g) ?? []
   const i = a.findIndex((id, index) => id !== b[index])

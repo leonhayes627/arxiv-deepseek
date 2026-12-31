@@ -1,4 +1,5 @@
 import { needsReview, paperStatus } from '@/lib/labels'
+import { parseArxivId } from '@/lib/paper-id'
 import type { PaperState, Segment } from '@/lib/types'
 import { paperActivity } from './paper-session'
 
@@ -100,6 +101,21 @@ export function matchesHistory(state: PaperState, filter: string) {
   if (state.preview) return state.stage === 'degraded' && filter === 'unfinished'
   if (filter === 'unfinished') return state.stage === 'degraded' && !!state.fallbackCount
   return state.stage === filter
+}
+
+export const HISTORY_PAGE_SIZE = 40
+
+/** Search the complete library before applying the rendering limit. */
+export function searchHistory(papers: PaperState[], query: string, filter: string) {
+  const needle = query.trim().toLowerCase()
+  const ref = needle && parseArxivId(needle)
+  return papers.filter(paper => {
+    if (!matchesHistory(paper, filter)) return false
+    if (!needle) return true
+    const { id, version, title, titleZh, authors, primaryClass } = paper.meta
+    if (ref) return id === ref.id && (!ref.version || version === ref.version)
+    return [paper.id, titleZh, title, primaryClass, ...authors ?? []].join(' ').toLowerCase().includes(needle)
+  })
 }
 
 export function statusText(state: PaperState) {

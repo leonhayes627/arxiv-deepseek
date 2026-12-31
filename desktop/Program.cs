@@ -16,8 +16,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("arXiv 译读")]
 [assembly: AssemblyProduct("arXiv 译读")]
 [assembly: AssemblyDescription("DeepSeek 论文翻译与中英对照阅读")]
-[assembly: AssemblyVersion("1.1.2.0")]
-[assembly: AssemblyFileVersion("1.1.2.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 internal static class Program {
     internal const string Title = "arXiv 译读";

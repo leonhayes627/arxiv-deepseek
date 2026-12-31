@@ -29,7 +29,7 @@ export const STAGE_ORDER: Stage[] = [
 
 export const STAGE_DESC: Record<string, string> = {
   queued: '等待前面的论文处理完成',
-  downloading: '抓取 arXiv e-print 源码包',
+  downloading: '正在获取论文原稿和元数据，可以暂停后继续',
   parsing: '定位主文件与文档类',
   segmenting: '保护式切段，抽离公式与命令',
   preflight: '正在本机试编译中文 PDF，通过后才会调用 DeepSeek',
@@ -73,6 +73,12 @@ export function authorNames(authors: string[], limit = 5) {
     .replace(/\$\s*\^\s*(?:\{[^{}$]{1,18}\}|[\d*,†‡§¶\s]+|\\(?:ast|dagger|ddagger|star))\s*\$/g, '')
     .replace(/\s+/g, ' ').trim()).filter(Boolean)
   return names.slice(0, limit).join('、') + (names.length > limit ? ' 等' : '')
+}
+
+/** These phases can still lead to billable requests. Never pause a free
+ * recompile in the middle of committing edits or publishing its PDF. */
+export function canPauseTranslation(state: Pick<PaperState, 'stage' | 'preview' | 'compileOnly'>) {
+  return !state.preview && !state.compileOnly && ['queued', 'downloading', 'parsing', 'segmenting', 'preflight', 'translating'].includes(state.stage)
 }
 
 export function isRunning(stage: Stage): boolean {

@@ -7,7 +7,8 @@ export const dynamic = 'force-dynamic'
 export async function GET(req: Request) {
   const denied = checkLocalRequest(req)
   if (denied) return denied
-  const history = await listPaperHistory()
+  const summary = new URL(req.url).searchParams.get('view') === 'summary'
+  const history = await listPaperHistory(summary ? 'summary' : 'full')
   const headers = { 'Cache-Control': 'no-store' }
   if (history.unavailable) return Response.json({ error: '暂时无法读取论文库，请检查目录和访问权限。' }, { status: 503, headers })
   return Response.json(history, { headers })

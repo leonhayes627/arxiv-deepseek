@@ -396,6 +396,26 @@ function balanceHeader(style: string): string {
   })
 }
 
+// Legacy JSS includes the printed heading in the PDF destination name.
+// A UTF-8 destination in the .out file becomes an invalid \csname on the
+// next pass. Change only this known signature in the build copy and keep
+// the displayed bookmark, heading, label and hyperlink target unchanged.
+function jssBookmarks(tex: string) {
+  if (!tex.includes('\\pdfbookmark') || tex.includes('\\ArxivZhJssBookmark')) return tex
+  const visible = visibleSource(tex)
+  const declaration = /\\newcommand\{\\jsssec\}\[2\]\[default\]/.exec(visible)
+  if (!declaration) return tex
+  const bookmark = /\\pdfbookmark\[([123])\]\{#1\}\{(Section|Subsection|Subsubsection)\.\\the((?:sub){0,2}section)\.#1\}/g
+  const output = tex.replace(bookmark, (raw, level, name, counter, at) => {
+    if (at < declaration.index || !visible.startsWith(raw, at) || counter !== name.toLowerCase() ||
+        name !== ['Section', 'Subsection', 'Subsubsection'][Number(level) - 1]) return raw
+    return '\\global\\advance\\ArxivZhJssBookmark by 1\\relax' +
+      '\\pdfbookmark[' + level + ']{#1}{ArxivZh.JSS.\\the\\ArxivZhJssBookmark}'
+  })
+  if (output === tex) return tex
+  return output.slice(0, declaration.index) + '\\newcount\\ArxivZhJssBookmark\n' + output.slice(declaration.index)
+}
+
 export function localizeStyle(tex: string): string {
   // Older IEEE journal classes stack a 16pt gap below a zero-height
   // running title. Allocate that same space to the title itself. The
@@ -416,7 +436,7 @@ export function localizeStyle(tex: string): string {
   // Code is literal in the JSS class. Size its two verbatim environments
   // with FancyVerb, preserving the alignment of every input/output line.
   if (/\\ProvidesClass\s*\{jss\}/.test(visibleSource(tex))) {
-    tex = tex.replace('\\DefineVerbatimEnvironment{CodeInput}{Verbatim}{fontshape=sl}',
+    tex = jssBookmarks(tex).replace('\\DefineVerbatimEnvironment{CodeInput}{Verbatim}{fontshape=sl}',
       '\\DefineVerbatimEnvironment{CodeInput}{Verbatim}{fontshape=sl,fontsize=\\small}')
       .replace('\\DefineVerbatimEnvironment{CodeOutput}{Verbatim}{}',
         '\\DefineVerbatimEnvironment{CodeOutput}{Verbatim}{fontsize=\\small}')

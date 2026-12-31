@@ -192,6 +192,17 @@ h2 { font-size: 19px; font-weight: 620; }
 .search input { width: 180px; color: var(--text); }
 .filter select { border: 0; color: var(--text-2); }
 .list { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: #111925; }
+.history-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  border-top: 1px solid var(--line-soft);
+  padding: 11px 16px;
+  color: var(--dim);
+  font-size: 13px;
+}
+.history-more .text-btn { min-height: 36px; }
 .row { position: relative; }
 .row + .row { border-top: 1px solid var(--line-soft); }
 .row:hover { background: var(--panel-2); }

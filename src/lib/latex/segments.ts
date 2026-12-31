@@ -1,4 +1,5 @@
 import { collectMacroSpecs, scanLatex, titleText, type RawSegment } from './scan'
+import { noteSize } from './inline-prose'
 import { preserveIdentifiers, restorePayload, toReadable } from './restore'
 import { documentOrder, inputExists, paperNames, sourceResolver } from './document'
 import { floatMacroEvents } from './inputs'
@@ -140,12 +141,13 @@ function legacyTitle(raw: RawSegment, file: string, source: string, previous: Ma
 
 // Remove balanced title notes from the library card only. The complete
 // row, token positions, acknowledgements and editor draft stay intact.
+const titleNote = /^\\(?:thanks|footnote(?:text)?)\s*(?:\[[^\]]*\]\s*)?\{$/
 export function translatedTitle(row: Segment) {
-  if (!row.zhPayload || !row.tokens.some(t => /^\\thanks\s*\{$/.test(t.raw))) return row.zhText
+  if (!row.zhPayload || !row.tokens.some(t => titleNote.test(t.raw))) return row.zhText
   let depth = 0, start = 0, result = ''
   for (const m of row.zhPayload.matchAll(/⟦(\d+)⟧/g)) {
     const raw = row.tokens[Number(m[1])]?.raw ?? ''
-    if (!depth && /^\\thanks\s*\{$/.test(raw)) result += row.zhPayload.slice(start, m.index)
+    if (!depth && titleNote.test(raw)) result += row.zhPayload.slice(start, m.index)
     else if (!depth) continue
     if (raw.endsWith('{') && raw !== '\\{') depth++
     else if (raw === '}' && --depth === 0) start = m.index + m[0].length
@@ -192,16 +194,22 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
   const names = paperNames(sources.values())
   const verifyName = names.size ? verifyPaperNames(sources, main) : undefined
   const macros = collectMacroSpecs(sources.values())
+  macros.titleNames = names
   // Printed labels in existing translations may occupy one opaque token.
   // Retain that signature for this manuscript when rereading a paid result.
+  const hasProse = [...macros.values()].some(spec => spec.mode === 'prose')
   for (const row of cached) {
     const saved = row.zhPayload || row.reviewed
-    if (!saved && !macros.has('hl')) continue
+    // Whole-token footnotes can occur in untranslated model-name cells.
+    // Keep the same boundaries for completed rows during offline upgrades.
+    const literal = hasProse && row.status === 'done' && row.enText === row.zhText
+    if (!saved && !literal && !macros.has('hl')) continue
     for (const token of row.tokens) {
-      const name = /^\\([A-Za-z@]+)(?:\[[^\]\r\n]{0,512}\])?\{[\s\S]*\}$/.exec(token.raw)?.[1]
+      const name = /^\\([A-Za-z@]+)\s*(?:\[[^\]\r\n]{0,512}\]\s*)?\{[\s\S]*\}$/.exec(token.raw)?.[1]
       if (!name) continue
+      if (saved && noteSize.test(name)) (macros.opaqueNotes ??= new Set()).add(token.raw)
       const spec = macros.get(name)
-      if (spec?.mode === 'highlight') {
+      if (spec?.mode === 'highlight' || (spec?.mode === 'prose' && (saved || literal))) {
         (spec.opaque ??= new Set()).add(token.raw)
         continue
       }
@@ -225,6 +233,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
   }
   const printed = invokedFloats(sources, main)
   const byFile = new Map<string, Segment[]>()
+  const includedTitles: { file: string; start: number; text: string }[] = []
   const resolve = sourceResolver(sources)
   let id = 0
   for (const [file, source] of sources) {
@@ -236,9 +245,12 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       counts.set(original, (counts.get(original) ?? 0) + 1)
     }
     if (file === main) {
-      meta.title ??= scan.title?.replace(/\\([A-Za-z]+)\b/g, (raw, key: string) => names.get(key) ?? raw)
+      meta.title ??= scan.title || undefined
       meta.abstract ??= scan.abstract
       if (!meta.authors?.length) meta.authors = scan.authors
+    } else if (!meta.title && scan.title) {
+      const heading = scan.segments.find(s => s.kind === 'title' && !s.runningTitle)
+      if (heading) includedTitles.push({ file, start: heading.start, text: scan.title })
     }
     let tasks: ReturnType<typeof taskLabels> | undefined
     const rows = scan.segments.map(raw => {
@@ -306,7 +318,7 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
     })
     for (const row of rows) {
       if (row.kind !== 'title') continue
-      if (!row.runningTitle && row.origLatex?.includes('\\thanks')) {
+      if (!row.runningTitle && row.origLatex && /\\(?:thanks|footnote(?:text)?)\b/.test(row.origLatex)) {
         if (file === main && scan.title && meta.title === titleText(row.origLatex, false)) meta.title = scan.title
         if (row.zhText && meta.titleZh === row.zhText) meta.titleZh = translatedTitle(row)
       }
@@ -319,6 +331,12 @@ export function prepareSegments(sources: Map<string, string>, cached: Segment[],
       row.zhText = titleZh
     }
     byFile.set(file, rows)
+  }
+  // Do not pick the first title file from an archive. It can contain
+  // unused drafts and sample articles alongside the included front matter.
+  if (!meta.title && includedTitles.length) {
+    const used = documentOrder(main, sources, includedTitles)
+    if (used.length === 1) meta.title = used[0].text
   }
   // A chapter file can be listed before the main document. Wait until
   // title and abstract extraction is complete to make this decision.

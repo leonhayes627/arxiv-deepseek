@@ -12,7 +12,7 @@ import { exampleBody, jsonExampleProblem } from './translation-json'
 import { restoreCounts } from './translation-literals'
 import { excessProse, repeatedChoice, translationEnvelopeProblem } from './translation-review'
 import { combineSentences, recoverEnvelope, recoverLiterals, referenceOrder, repeatedPair,
-  sentenceReferenceOrder, trimCodeEcho } from './translation-markers'
+  normalizeMarkers, sentenceReferenceOrder, trimCodeEcho } from './translation-markers'
 import type { ProtectedToken, Segment, TranslationSettings } from './types'
 import type { SentenceProgress } from './sentence-progress'
 
@@ -272,7 +272,7 @@ function decodeResponse(value: unknown, prompt: string, protection: ReturnType<t
   // The PDF strips zero-width spaces and BOMs. Compare the same visible
   // text before validating data, except for characters in the source.
   const plain = /[\u200b\ufeff]/.test(prompt) ? reply : reply.replace(/[\u200b\ufeff]/g, '')
-  let text = plain.replace(/⟦[\t\p{Zs}]*([0-9０-９]+)[\t\p{Zs}]*⟧/gu, (_, id) => '⟦' + id.normalize('NFKC') + '⟧')
+  let text = normalizeMarkers(prompt, plain)
   if (sentenceOf && markers(prompt).length > markers(text).length) text = recoverEnvelope(text, prompt, sentenceOf)
   if (!protection) return text
   const { originals, aliases } = protection
@@ -584,14 +584,21 @@ function extraFormatting(source: string, raw: string) {
     (/\*\*[^*\n]+\*\*|\[[^\]\n]*\]\(https?:\/\//.test(raw) && !/\*\*|\]\(https?:\/\//.test(source))
 }
 
+const maxSentenceItems = 96
+
 function sentencePlan(seg: Segment) {
   const protection = protectedPrompt(seg, true)
   const prompt = protection?.segment ?? seg
   let sentences = seg.payload.length > 340 || (protection && seg.payload.length >= denseRetryLength)
     ? splitSentences(prompt) : []
-  // Additional boundaries must not displace an existing array at the cap.
-  if (sentences.length > 35) sentences = splitSentences(prompt, false)
-  return { protection, prompt, sentences: sentences.length > 1 && sentences.length <= 35 ? sentences : [] }
+  // Keep the previous split for persisted sentence receipts. For longer
+  // appendices, check individual items in one request as well. One failed
+  // sentence can then be retried without resubmitting the whole passage.
+  if (sentences.length > 35) {
+    const legacy = splitSentences(prompt, false)
+    if (legacy.length > 1 && (legacy.length <= 35 || sentences.length > maxSentenceItems)) sentences = legacy
+  }
+  return { protection, prompt, sentences: sentences.length > 1 && sentences.length <= maxSentenceItems ? sentences : [] }
 }
 
 /** Validate long or data-heavy paragraphs by sentence from the first call.
@@ -652,7 +659,7 @@ function duplicateProse(seg: Segment, raw: string) {
   if (seg.payload.length < 160 || seg.tokens.length || !raw.endsWith('。') ||
       !/^[\u4e00-\u9fff，。；、：\s]+$/.test(raw)) return false
   const target = raw.replace(/\s/g, '').slice(0, -1).split('。')
-  if (target.length < 2 || target.length > 35 || new Set(target).size === target.length ||
+  if (target.length < 2 || target.length > maxSentenceItems || new Set(target).size === target.length ||
       !plainProse(seg.payload, seg.kind)) return false
   const source = splitSentences(seg)
   if (new Set(source).size !== source.length ||

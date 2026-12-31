@@ -25,6 +25,7 @@ import { clearSnapshot, pdfDigest, readSnapshot, resetCheckpoint, restoreSnapsho
 import {
   getSegments, getState, hasSavedSentences, nextRevision, recoverInterruptedProgress, saveState, sentenceStore,
 } from './paper-store'
+import { canPauseTranslation } from './labels'
 import { validRecord, type SavedState } from './paper-state'
 import { getSettings, getDeepSeekKey, parseSettings } from './settings'
 import { acquirePdfWriter, acquireWriter } from './library-writer'
@@ -70,8 +71,12 @@ async function modify<T>(state: PaperState, run: () => Promise<T>) {
     return await run()
   } finally {
     const job = queue.jobs.get(state.id)
-    if (job) job.release = release
-    else await release()
+    if (job) {
+      // Publish a runnable job only after it owns the writer. An immediate
+      // pause from a queued event can now finish and release it safely.
+      job.release = release
+      startQueuedJob(job, runPipeline)
+    } else await release()
   }
 }
 
@@ -179,10 +184,24 @@ export async function paperAction(id: string, action: PaperAction, expectedUpdat
   // or snapshot could allow more paid requests, or target a later run.
   if (action === 'pause') {
     const job = queue.jobs.get(id)
-    if (!job || (job.state.stage !== 'translating' && job.state.stage !== 'preflight') || job.finishing) throw new Error('任务已离开翻译阶段。')
-    job.controller.abort(new TranslationError('PAUSED', job.state.stage === 'preflight'
-      ? '已暂停免费排版预检，本次未调用 DeepSeek。' : '翻译已暂停，已完成的段落会保留。'))
-    return job.state
+    if (!job || job.finishing || !canPauseTranslation(job.state)) throw new Error('当前任务已结束或已进入排版阶段。')
+    const { stage, updatedAt } = job.state
+    // A stale tab can be behind the current progress, but may not interrupt
+    // a newer run after a pause, recovery or explicit reset.
+    const observed = Date.parse(expectedUpdatedAt ?? '')
+    const early = stage !== 'translating' && stage !== 'preflight'
+    // Legacy pause calls did not always carry a timestamp. Honor those for
+    // active translation, while checking real revisions across job boundaries.
+    if ((early && (!job.queuedAt || (expectedUpdatedAt !== undefined && !Number.isFinite(observed)))) ||
+        (job.queuedAt && (observed < Date.parse(job.queuedAt) || observed > Date.parse(updatedAt)))) {
+      throw new Error('任务版本已变化，请刷新后再暂停。')
+    }
+    const message = stage === 'translating' ? '翻译已暂停，已完成的段落会保留。'
+      : stage === 'preflight' ? '已暂停免费排版预检，本次未调用 DeepSeek。'
+        : stage === 'queued' ? '已暂停排队，本次未调用 DeepSeek。' : '已暂停准备工作，本次未调用 DeepSeek。'
+    job.controller.abort(new TranslationError('PAUSED', message))
+    if (job.finishWaiting) await job.finishWaiting()
+    return job.terminal ?? job.state
   }
   return submit(id, async () => {
     if (queue.jobs.has(id)) throw new Error('这篇论文已在队列中。')
@@ -510,10 +529,8 @@ async function scheduleLocked(state: SavedState, action: 'reset' | 'resume' | 'r
     throw error
   }
   delete queue.publication
-  emit(state)
   // Only the queued state and the empty row set together commit a reset.
   for (const key of retired) await clearSnapshot(id, key)
-  startQueuedJob(job, runPipeline)
   return { ...state }
 }
 
@@ -533,6 +550,7 @@ async function runPipeline(job: Job): Promise<void> {
   }
 
   try {
+    signal.throwIfAborted()
     // ---- 1. 下载 ----
     let srcDir = await activeSourceDir(id)
     let cachedMain = await findCachedMain(srcDir)
@@ -550,14 +568,16 @@ async function runPipeline(job: Job): Promise<void> {
       await update({ stage: 'downloading' })
       const originalId = paperId(parsed!.id, version)
       const otherId = recordId(originalId, !state.preview, !!state.preservePages)
+      signal.throwIfAborted()
       reused = await reuseSource(otherId, srcDir)
-      if (!reused) await downloadSource(parsed!.id, version, srcDir, !!state.preservePages)
+      if (!reused) await downloadSource(parsed!.id, version, srcDir, !!state.preservePages, undefined, signal)
     }
     // An unversioned local source may predate the latest arXiv entry. Use
     // its own English metadata or let the scanner read it from the source.
     const meta = state.compileOnly || state.preview || (state.meta.title && state.meta.abstract)
       ? state.meta : !version && (cachedMain || reused)
-        ? reused?.meta ?? state.meta : await fetchMetadata(paperId(parsed!.id, version))
+        ? reused?.meta ?? state.meta : await fetchMetadata(paperId(parsed!.id, version), signal)
+    signal.throwIfAborted()
     if (meta.title) state.meta.title = meta.title
     if (meta.abstract) state.meta.abstract = meta.abstract
     if (meta.authors?.length) state.meta.authors = meta.authors
@@ -566,6 +586,7 @@ async function runPipeline(job: Job): Promise<void> {
 
     // ---- 2. 定位主文件 ----
     await update({ stage: 'parsing' })
+    signal.throwIfAborted()
     const main = cachedMain ?? await findMainTex(srcDir)
     state.meta.docClass = main.docClass
 
@@ -580,6 +601,7 @@ async function runPipeline(job: Job): Promise<void> {
       state.notes ??= []
       if (!state.notes.includes(notice)) state.notes.push(notice)
     }
+    signal.throwIfAborted()
     const cached = state.preview ? [] : await getSegments(id)
     const byFile = prepareSegments(sources, cached, state.meta, main.rel)
     const all = documentOrder(main.rel, sources, [...byFile.values()].flat())
@@ -648,6 +670,7 @@ async function runPipeline(job: Job): Promise<void> {
         seg.error ??= '无可用的缓存译文'
       }
     } else {
+      signal.throwIfAborted()
       if (output === 'pdf') {
         await update({ stage: 'preflight' })
         await checkBeforeTranslation(layoutInput, state.notes ??= [])

@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PaperAction } from '@/lib/pipeline'
 import type { PaperState, RetryPlan } from '@/lib/types'
-import { authorNames, badgeClass, needsReview, progressPercent, shouldInspectScan, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
+import { authorNames, badgeClass, canPauseTranslation, needsReview, progressPercent, shouldInspectScan, STAGE_DESC, STAGE_LABEL, STAGE_ORDER } from '@/lib/labels'
 import { modelLabel } from '@/lib/models'
 import { paperId, paperUrl, recordId } from '@/lib/paper-id'
 import { settingsHeaders, useSettings } from './TranslationSettings'
@@ -67,7 +67,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   const duplicatePdf = interrupted && state.error?.code === 'PDF_ALREADY_TRANSLATED'
   const canSkipLayout = stage === 'paused' && state.error?.code === 'LAYOUT_PREFLIGHT'
   const layoutBlocked = canSkipLayout || (stage === 'paused' && state.error?.code === 'PREFLIGHT_INPUT')
-  const canPause = stage === 'translating' || stage === 'preflight'
+  const canPause = canPauseTranslation(state)
   const showSegments = !elsewhere && !restoreOnly && !state.preview && !showPdf && !!state.segmentTotal
   const savedRevision = running ? '' : state.updatedAt
   const inspectScan = shouldInspectScan(state)
@@ -120,7 +120,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
   useEffect(() => actionRequest.cancel, [actionRequest])
   useEffect(() => setFilter('all'), [savedRevision])
   useEffect(() => {
-    if (stage !== 'translating' && stage !== 'preflight') {
+    if (!canPause) {
       setPausing(false)
       setPauseNotice('')
       return
@@ -140,7 +140,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       void progress.current?.refresh()
     }, 15000)
     return () => clearTimeout(timer)
-  }, [stage, pausing, pauseNotice])
+  }, [canPause, stage, pausing, pauseNotice])
 
   const reconcile = useCallback(async (signal: AbortSignal) => {
     if (signal.aborted) return
@@ -289,8 +289,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       if (!confirmedAction(data?.state, state, action)) throw new PaperReplyError(res.status)
       accept(data.state)
       if (action === 'pause') {
-        if (['preflight', 'translating'].includes(data.state.stage) &&
-            ['preflight', 'translating'].includes(view.current.state.stage)) setPausing(true)
+        if (canPauseTranslation(data.state) && canPauseTranslation(view.current.state)) setPausing(true)
       } else {
         setFilter('all')
         setMode('pdf')
@@ -303,8 +302,7 @@ export default function PaperView({ initial }: { initial: PaperState }) {
       // lock. This is not proof that this particular action succeeded.
       if (!signal.aborted) {
         if (action !== 'pause') setError(uncertainAction(action, error))
-        else if ((!latest || ['preflight', 'translating'].includes(latest.stage)) &&
-            ['preflight', 'translating'].includes(view.current.state.stage)) {
+        else if ((!latest || canPauseTranslation(latest)) && canPauseTranslation(view.current.state)) {
           if (!(error instanceof PaperReplyError && error.timeout)) setPausing(true)
           setPauseNotice(uncertainAction(action, error))
         }
@@ -439,7 +437,8 @@ export default function PaperView({ initial }: { initial: PaperState }) {
             英文原版 PDF <Icon name="external" size={15} />
           </a>
           {!obsolete && canPause && <button className="btn btn-ghost" disabled={!!busy || pausing} onClick={() => void act('pause')}>
-            <Icon name="pause" size={15} />{pauseNotice ? '重试暂停' : pausing ? '正在暂停…' : stage === 'preflight' ? '暂停预检' : '暂停翻译'}</button>}
+            <Icon name="pause" size={15} />{pauseNotice ? '重试暂停' : pausing ? '正在暂停…' :
+              stage === 'queued' ? '暂停排队' : stage === 'preflight' ? '暂停预检' : stage === 'translating' ? '暂停翻译' : '暂停任务'}</button>}
           {!connection && duplicatePdf && <>
             <Link className="btn" href={paperUrl(recordId(arxiv, false, !state.preservePages))}>打开已有译本</Link>
             {!missingSource && <button className="btn btn-ghost" disabled={!!busy} onClick={() => void act('resume')}

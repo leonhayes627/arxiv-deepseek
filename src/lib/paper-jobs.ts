@@ -10,6 +10,9 @@ export type Job = {
   state: SavedState; controller: AbortController; resume?: ResumeCheck; review?: ReviewPlan
   keyDigest?: string; settingsRevision?: string; glossary?: string; checkPdfDuplicate: boolean; requiredSources: string[]
   release?: () => Promise<void>
+  // Only exposed in memory once the pending row set is durable.
+  queuedAt?: string
+  finishWaiting?: () => Promise<void>
   finishing?: boolean; finished?: Promise<void>; terminal?: PaperState
 }
 type TaskQueue = {
@@ -74,7 +77,7 @@ export function submit<T>(id: string, fn: () => Promise<T>) {
 export function startQueuedJob(job: Job, runPipeline: (job: Job) => Promise<void>) {
   const { state } = job
   const { id } = state
-  const start = async () => {
+  const run = async () => {
     try {
       await runPipeline(job)
     } catch {
@@ -88,5 +91,20 @@ export function startQueuedJob(job: Job, runPipeline: (job: Job) => Promise<void
       if (job.terminal) emit(job.terminal)
     }
   }
-  job.finished = queue.tail = queue.tail.then(start, start)
+  // A paused job need not wait for an unrelated long paper to release its
+  // own lock. Its old queue slot must never execute again, including if the
+  // user has already resumed the same paper with a new Job object.
+  let claimed: Promise<void> | undefined
+  const start = () => {
+    if (claimed) return claimed
+    delete job.finishWaiting
+    return job.finished = claimed = run()
+  }
+  job.queuedAt = state.updatedAt
+  job.finishWaiting = () => {
+    if (!job.controller.signal.aborted) throw new Error('任务仍在排队。')
+    return start()
+  }
+  queue.tail = queue.tail.then(start, start)
+  emit(state)
 }

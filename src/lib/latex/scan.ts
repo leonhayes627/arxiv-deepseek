@@ -1,4 +1,6 @@
 import { mathBoundary } from './math-delimiters'
+import { titleText } from './title'
+export { titleText } from './title'
 import { equationIntertext } from './equation-prose'
 import { aliasDisplays, collectMathEdges, type MathAliases, type MathEdge } from './math-alias'
 import { codedColumn } from './table-label'
@@ -8,7 +10,7 @@ import { argumentStart, readBraceGroup, readCode, readOptional, skipSpaces } fro
 import { activeSource, collectFileInputs, inactiveRanges, readInput, type FileExists } from './inputs'
 import { texExtension } from './document'
 import { listingAlias, listingRanges, literalEnvironments, type ListingAlias } from './listings'
-import { answerMark, hasRevisionProse, highlightProse, prosePackages } from './inline-prose'
+import { anchoredHeading, answerMark, hasRevisionProse, highlightProse, noteSize, printedProse, prosePackages } from './inline-prose'
 export { readBraceGroup } from './lex'
 import type { ProtectedToken, Segment } from '../types'
 
@@ -24,6 +26,7 @@ import type { ProtectedToken, Segment } from '../types'
  */
 
 export interface RawSegment {
+  templateText?: true
   optionalCaption?: boolean
   runningTitle?: boolean
   start: number
@@ -233,10 +236,11 @@ function blockEnd(source: string, env: string, start: number, literal: boolean) 
 }
 
 type MacroSpec = ListingAlias | MathEdge | CommandSpec
+type MacroRegistry = Map<string, MacroSpec> & { opaqueNotes?: Set<string>; titleNames?: ReadonlyMap<string, string> }
 type CommandSpec = {
   required: number
   optional: boolean
-  mode: 'display' | 'inline-math' | 'protect' | 'last' | 'captions' | 'replacement' | 'format' | 'highlight'
+  mode: 'display' | 'inline-math' | 'protect' | 'last' | 'captions' | 'replacement' | 'format' | 'highlight' | 'prose'
   captions?: number[]
   panelText?: number[]
   checklist?: boolean
@@ -364,7 +368,7 @@ function* graphicDeclarations(source: string, uncertain: Set<string>) {
 /** Recognize explicit signatures only. Do not expand arbitrary TeX or
  * guess what a package macro might do from its name. A declaration in
  * the main file is often used in a separate chapter via \input. */
-export function collectMacroSpecs(files: Iterable<string>) {
+export function collectMacroSpecs(files: Iterable<string>): MacroRegistry {
   const specs = new Map<string, MacroSpec>()
   const edges: MathAliases = new Map()
   const ambiguous = new Set<string>()
@@ -458,6 +462,7 @@ export function collectMacroSpecs(files: Iterable<string>) {
               /^\\textcolor\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*\{\s*#1\s*\}$/.test(body) ||
               /^\{\s*(?:\\(?:bfseries|itshape|sffamily)\b\s*)?\\color\s*\{\s*[A-Za-z][A-Za-z0-9!.-]{0,48}\s*\}\s*(?:#1|\{\s*#1\s*\})\s*\}$/.test(body))
               ? 'format'
+              : !option && count === 1 && printedProse(body) ? 'prose'
               : captions.length ? 'captions' : undefined
       const signature = JSON.stringify({ count, mode, captions, optional: !!option })
       if (known.has(name) && known.get(name) !== signature) {
@@ -545,6 +550,14 @@ export function collectMacroSpecs(files: Iterable<string>) {
     if (!known.has(name) && !specs.has(name) && !ambiguous.has(name)) {
       specs.set(name, { mode: 'format', required: 1, optional: false, checklist: true })
     }
+  }
+  if (packages.tableNote() && !specs.has('tablefootnote')) {
+    specs.set('tablefootnote', { mode: 'prose', required: 1, optional: true })
+  }
+  // Don't open a formatting macro which another declaration could have
+  // reassigned to an input path, math symbol or identifier.
+  for (const [name, spec] of specs) {
+    if (spec.mode === 'prose' && (uncertain.has(name) || additional.has(name) || graphics.has(name))) specs.delete(name)
   }
   if (packages.highlight() && !specs.has('hl')) {
     specs.set('hl', { mode: 'highlight', required: 1, optional: false })
@@ -655,27 +668,6 @@ function contributorLines(visible: string) {
   return ranges
 }
 
-// Keep credits in the typeset title and its editable translation. Limit
-// removal to complete, balanced notes in the library's one-line metadata.
-export function titleText(source: string, stripNotes = true) {
-  let value = source
-  if (stripNotes && source.includes('\\thanks')) {
-    const note = /\\(?:\\|thanks\b)/g
-    let from = 0, result = ''
-    for (let m; (m = note.exec(source));) {
-      if (m[0] === '\\\\') continue
-      const group = readBraceGroup(source, argumentStart(source, note.lastIndex))
-      if (!group || source[group.ce] !== '}') continue
-      result += source.slice(from, m.index)
-      from = note.lastIndex = group.end
-    }
-    value = result + source.slice(from)
-  }
-  return value.replace(/\\par\s*$/, '')
-    .replace(/\\[a-zA-Z]+\*?(\[[^\]]*\])?\{([^{}]*)\}/g, '$2')
-    .replace(/[{}]/g, '').trim()
-}
-
 export function scanLatex(src: string, titleField = false,
   onDisplay?: (start: number, end: number, env: string, body: string) => void,
   macros = collectMacroSpecs([src]), depth = 0, exists?: FileExists, panelLiterals?: PanelLiteral[],
@@ -743,6 +735,17 @@ export function scanLatex(src: string, titleField = false,
     src[end] === '{' && src[end + 1] !== '}' &&
     /^(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge|bfseries|itshape)$/.test(name)
 
+  const noteFont = (name: string, at: number, end: number) => {
+    if (!active || !braceStack.length || !noteSize.test(name) || macros.has(name) || src[end] !== '{' ||
+        !/^\\footnote(?:text)?(?:\[[^\]\n]{0,64}\])?\{$/.test(tokens.at(-1)?.raw ?? '')) return false
+    const group = readBraceGroup(src, end)
+    if (!group || src[group.ce] !== '}' || group.ce - group.cs > 4096) return false
+    const text = src.slice(group.cs, group.ce)
+    return (text.match(/[A-Za-z]{2,}/g)?.length ?? 0) >= 4 &&
+      !/@|\\(?:begin|end|input|include|def|label|verb|email|corref)\b|#\d/.test(text) &&
+      !macros.opaqueNotes?.has(src.slice(at, group.end))
+  }
+
   const appendCaption = (cs: number, ce: number, optional = false, embedded = false) => {
     const fragment = src.slice(cs, ce)
     const sub = scanLatex(fragment, false, undefined, macros, depth + 1, exists)
@@ -772,7 +775,8 @@ export function scanLatex(src: string, titleField = false,
   // 章节子文件（\input 进来的）既没有 \documentclass 也没有 \begin{document}，
   // 它们整篇都是正文；否则会把整章当 preamble 跳过，一个字都不翻。
   const visible = activeSource(src, exists)
-  const inactive = inactiveRanges(src, exists)
+  const exposed: Array<{ start: number; end: number }> = []
+  const inactive = inactiveRanges(src, exists, exposed)
   let hidden = 0
   const isFragment = !/\\documentclass\b|\\begin\s*\{document\}/.test(visible)
   // A file of pure alignment rows carries its environment in the parent.
@@ -1183,6 +1187,20 @@ export function scanLatex(src: string, titleField = false,
         continue
       }
 
+      if (name === 'hypertarget' && inDoc && !titleField && !tableDepth && !macros.has(name)) {
+        const heading = anchoredHeading(src, end)
+        if (heading) {
+          flushSpan(i)
+          const inner = scanLatex(src.slice(heading.cs, heading.ce), false, undefined, macros, depth + 1, exists)
+          for (const row of inner.segments) {
+            if (row.kind !== 'heading') continue
+            const start = heading.cs + row.start
+            segments.push({ ...row, templateText: true, start, end: heading.cs + row.end, line: lineOf(lineStarts, start) })
+          }
+          i = heading.end
+          continue
+        }
+      }
       // 章节标题：可选短标题丢弃，长标题成段
       if (name === 'subtitle' || name === 'section' || name === 'subsection' || name === 'subsubsection' || name === 'chapter' || name === 'part' || name === 'paragraph' || name === 'subparagraph' || name === 'parabf' || name === 'parhead') {
         flushSpan(i)
@@ -1227,19 +1245,26 @@ export function scanLatex(src: string, titleField = false,
           continue
         }
       }
-      if (name === 'abstract' && src[end] === '{') {
-        const g = readBraceGroup(src, end)!
+      // JSS prints \Abstract and \Keywords, while Plain... supplies
+      // unformatted metadata. A preamble may also put a comment or a line
+      // break before the mandatory abstract argument.
+      const journal = docClass === 'jss' && !macros.has(name)
+      if (name === 'abstract' || (journal && name === 'Abstract')) {
+        const at = name === 'abstract' && inDoc ? end : argumentStart(src, end)
+        const g = readBraceGroup(src, at)
+        if (!g || src[g.ce] !== '}') { i = end; continue }
         flushSpan(i)
         const block = scanLatex(src.slice(g.cs, g.ce), false, undefined, macros, depth + 1, exists)
         for (const seg of block.segments) {
           segments.push({ ...seg, kind: 'abstract', start: seg.start + g.cs, end: seg.end + g.cs,
+            ...((at !== end || journal) && { templateText: true as const }),
             line: lineOf(lineStarts, g.cs + seg.start) })
         }
         abstractText ??= block.segments.map(s => s.payload.replace(/⟦\d+⟧/g, '')).join(' ').trim()
         i = g.end
         continue
       }
-      if (name === 'title' || name === 'icmltitle' || name === 'icmltitlerunning') {
+      if (name === 'title' || name === 'icmltitle' || name === 'icmltitlerunning' || (journal && name === 'Shorttitle')) {
         let k = argumentStart(src, end)
         const opt = readOptional(src, k)
         if (opt !== null) k = argumentStart(src, opt)
@@ -1247,11 +1272,13 @@ export function scanLatex(src: string, titleField = false,
           const g = readBraceGroup(src, k)!
           const prefix = /^(?:\s*\\(?:ex)?hyphenpenalty\s*=?\s*[+-]?\d{1,6}(?!\d)(?:\\relax\b)?)+\s*/.exec(visible.slice(g.cs, g.ce))
           const titleStart = g.cs + (prefix?.[0].length ?? 0)
-          title = titleText(visible.slice(titleStart, g.ce))
+          const running = name === 'icmltitlerunning' || name === 'Shorttitle'
+          if (!running || !title) title = titleText(visible.slice(titleStart, g.ce), true, macros.titleNames)
           flushSpan(i)
           const inner = scanLatex(src.slice(titleStart, g.ce), true, undefined, macros, depth + 1, exists)
           for (const seg of inner.segments) {
-            segments.push({ ...seg, runningTitle: name === 'icmltitlerunning' || undefined, start: titleStart + seg.start, end: titleStart + seg.end,
+            segments.push({ ...seg, runningTitle: running || undefined, start: titleStart + seg.start, end: titleStart + seg.end,
+              ...(name === 'Shorttitle' && { templateText: true as const }),
               line: lineOf(lineStarts, titleStart + seg.start) })
           }
           i = g.end
@@ -1411,13 +1438,13 @@ export function scanLatex(src: string, titleField = false,
       // Keywords may appear in the preamble (AMS, JHEP) or in the
       // document (ACM, Springer). Both these and acknowledgements can
       // also be zero-argument switches. Only scan a complete braced body.
-      if (name === 'keywords' || (inDoc && /^(?:acks|acknowledg(?:e)?ments?)$/.test(name))) {
+      if (name === 'keywords' || (journal && name === 'Keywords') || (inDoc && /^(?:acks|acknowledg(?:e)?ments?)$/.test(name))) {
         const group = readBraceGroup(src, argumentStart(src, end))
         if (group && src[group.ce] === '}' && !macros.has(name)) {
           flushSpan(i)
           const block = scanLatex(src.slice(group.cs, group.ce), false, undefined, macros, depth + 1, exists)
           for (const row of block.segments) {
-            segments.push({ ...row, kind: name === 'keywords' ? 'keywords' : row.kind,
+            segments.push({ ...row, kind: name.toLowerCase() === 'keywords' ? 'keywords' : row.kind,
               start: row.start + group.cs, end: row.end + group.cs,
               line: lineOf(lineStarts, group.cs + row.start) })
           }
@@ -1608,7 +1635,7 @@ export function scanLatex(src: string, titleField = false,
 
       // 行内文本命令：保护 `\cmd{`，内容继续当散文
       const inline = macros.get(name)
-      if (INLINE_COMMANDS.has(name) || inline?.mode === 'format' || captionFont(name, end)) {
+      if (INLINE_COMMANDS.has(name) || inline?.mode === 'format' || captionFont(name, end) || noteFont(name, i, end)) {
         let k = end
         const opt = readOptional(src, k)
         if (opt !== null) k = opt
@@ -1764,6 +1791,26 @@ export function scanLatex(src: string, titleField = false,
             flushSpan(i)
             for (const { cs, ce } of args.captions) appendCaption(cs, ce)
             i = args.end
+          } else if (spec.mode === 'prose') {
+            const raw = src.slice(i, args.end)
+            // Author credit and contact blocks are metadata. Keep them out
+            // of the translator even when the template uses a footnote.
+            const contact = /(?:@|\\(?:Letter|email|corref)\b|\bcorresponding\s+authors?\b|\bequal\s+contribution\b)/i.test(raw)
+            if (contact || spec.opaque?.has(raw)) {
+              if (active) pushProtected(raw, 'cmd', '')
+            } else if (active) {
+              pushProtected(src.slice(i, args.last), 'cmd', '')
+              braceStack.push('inline')
+              i = args.last
+              continue
+            } else {
+              const body = scanLatex(src.slice(args.last, args.end - 1), false, undefined, macros, depth + 1, exists)
+              for (const row of body.segments) {
+                const start = args.last + row.start
+                segments.push({ ...row, templateText: true, start, end: args.last + row.end, line: lineOf(lineStarts, start) })
+              }
+            }
+            i = args.end
           } else if (spec.mode === 'last') {
             // An explicit \newcommand{\revision}[2]{#2} only prints the
             // last argument. Keep discarded drafts and the wrapper intact.
@@ -1906,6 +1953,14 @@ export function scanLatex(src: string, titleField = false,
   }
 
   flushSpan(src.length)
+  if (exposed.length) {
+    let next = 0
+    for (const segment of segments) {
+      while (next < exposed.length && exposed[next].end <= segment.start) next++
+      const region = exposed[next]
+      if (region && region.start <= segment.start && region.end >= segment.end) segment.templateText = true
+    }
+  }
   return { segments, docClass, title, authors, abstract: abstractText, warnings }
 }
 

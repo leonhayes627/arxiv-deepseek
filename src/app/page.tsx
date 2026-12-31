@@ -25,7 +25,7 @@ function SignalPlot() {
 }
 
 export default async function HomePage() {
-  const history = await listPaperHistory()
+  const history = await listPaperHistory('summary')
   const installed = (tool: string) => existsSync(resolveBin(tool))
   const tex = installedEngines().length > 0
   const text = installed('pdftotext')

@@ -214,7 +214,8 @@ export function matchLocalScan(cached: Segment[], scanned: Segment[], sources: M
       .test(source.slice(Math.max(0, row.start - 160), row.start))
   }
   const addedRow = (row: Segment) => newDisclosure(row) || row.kind === 'keywords' || row.kind === 'caption' || row.kind === 'cell' ||
-    (row.kind === 'heading' && row.optionalCaption) || within(row, false) || newFile(row)
+    (row.kind === 'heading' && row.optionalCaption) || within(row, false) || newFile(row) ||
+    (row.templateText && !!row.origLatex && sources.get(row.file)?.slice(row.start, row.end) === row.origLatex)
   for (const saved of cached.flatMap(row => legacyCells(row, sources.get(row.file) ?? '') ?? row)) {
     const field = afterTableRule(saved, sources.get(saved.file) ?? '')
     const old = field ?? saved

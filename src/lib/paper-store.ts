@@ -4,7 +4,7 @@ import { readJson, writeJson } from './fsx'
 import { isRunning } from './labels'
 import { writingElsewhere } from './library-writer'
 import { emit, queue } from './paper-jobs'
-import { readableRecord, validRecord, type SavedState } from './paper-state'
+import { historyRecord, readableRecord, validRecord, type SavedState } from './paper-state'
 import { CACHE_ROOT, paperDir as paperDirOf, paperKey, segmentsPath, statePath } from './paths'
 import { openSentenceProgress } from './sentence-progress'
 import { recoveredRows, readyToConsolidate, segmentDigest, type RecentTranslations } from './translation-progress'
@@ -86,7 +86,7 @@ export async function getState(id: string): Promise<PaperState | null> {
 
 // A first launch may have no library directory. A disconnected drive or
 // unreadable record must not look like an empty history of paid work.
-export async function listPaperHistory(): Promise<{
+export async function listPaperHistory(view: 'summary' | 'full' = 'full'): Promise<{
   papers: PaperState[]; unreadable?: number; missing?: true; unavailable?: true
 }> {
   let entries
@@ -97,24 +97,38 @@ export async function listPaperHistory(): Promise<{
       : { papers: [], unavailable: true }
   }
   let unreadable = 0
-  const states = await Promise.all(entries.filter(e => e.isDirectory() && /^[a-f0-9]{12}$/.test(e.name))
-    .map(async e => {
-      try {
-        const dir = path.join(CACHE_ROOT, e.name)
-        const record = await readJson<DiskState | undefined>(path.join(dir, 'state.json'), undefined, true)
-        if (record === undefined) {
-          // Empty working directories and a downloaded source alone do
-          // not establish a saved translation. Published rows or a backup do.
-          const names = await fs.readdir(dir).catch(error => {
-            if (error.code === 'ENOENT') return []
-            throw error
-          })
-          if (!names.some(name => /^(?:segments\.json|paper\.pdf|previous(?:-segments)?\.json|previous\.pdf|reset-[a-f0-9]{32}(?:-segments)?\.(?:json|pdf))$/.test(name))) return null
-        } else if (validRecord(record) && paperKey(record.id) === e.name) return await liveState(record)
-      } catch { /* Do not expose paths, raw records or filesystem errors. */ }
-      unreadable++
-      return null
-    }))
+  const folders = entries.filter(e => e.isDirectory() && /^[a-f0-9]{12}$/.test(e.name))
+  const states: (PaperState | null)[] = new Array(folders.length)
+  async function readFolder(e: typeof folders[number]) {
+    try {
+      const dir = path.join(CACHE_ROOT, e.name)
+      const record = await readJson<DiskState | undefined>(path.join(dir, 'state.json'), undefined, true)
+      if (record === undefined) {
+        // Empty working directories and a downloaded source alone do
+        // not establish a saved translation. Published rows or a backup do.
+        const names = await fs.readdir(dir).catch(error => {
+          if (error.code === 'ENOENT') return []
+          throw error
+        })
+        if (!names.some(name => /^(?:segments\.json|paper\.pdf|previous(?:-segments)?\.json|previous\.pdf|reset-[a-f0-9]{32}(?:-segments)?\.(?:json|pdf))$/.test(name))) return null
+      } else if (validRecord(record) && paperKey(record.id) === e.name) {
+        const state = await liveState(record)
+        return view === 'summary' ? historyRecord(state) : state
+      }
+    } catch { /* Do not expose paths, raw records or filesystem errors. */ }
+    unreadable++
+    return null
+  }
+  // Large libraries are refreshed periodically by every open window.
+  // Limit open files, and keep the original order for equal timestamps.
+  let cursor = 0
+  async function worker() {
+    while (cursor < folders.length) {
+      const index = cursor++
+      states[index] = await readFolder(folders[index])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(12, folders.length) }, worker))
   const papers = states.filter((s): s is PaperState => !!s)
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
   return unreadable ? { papers, unreadable } : { papers }

@@ -3,6 +3,7 @@ import { authorNames, isRunning } from '@/lib/labels'
 import { parseRecordId, paperId } from '@/lib/paper-id'
 import { getExportSegments, getState } from '@/lib/pipeline'
 import { readerSegments } from '@/lib/reader'
+import { displayTitle } from '@/lib/latex/title'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -45,7 +46,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const onlyZh = params.get('mode') === 'zh'
   const arxiv = paperId(state.meta.id, state.meta.version)
   const title = rows.find(s => s.kind === 'title')
-  const en = state.meta.title?.trim() || title?.en
+  const en = displayTitle(state.meta.title ?? '') || title?.en
   const zh = (title?.reviewed && title.zh) || state.meta.titleZh?.trim() || title?.zh
   const warning = notes.length ? '【部分导出】' + notes.join('') : null
   const heading = new Set([zh, !onlyZh || !zh ? en : null].filter((s): s is string => !!s))

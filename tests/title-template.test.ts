@@ -8,10 +8,61 @@ import { fitIdentifierLists } from '../src/lib/latex/code-layout'
 import { paperNames } from '../src/lib/latex/document'
 import { localizeStyle, sanitizePreamble } from '../src/lib/latex/preamble'
 import { scanLatex } from '../src/lib/latex/scan'
-import { prepareSegments } from '../src/lib/latex/segments'
+import { prepareSegments, translatedTitle } from '../src/lib/latex/segments'
 import type { PaperMeta } from '../src/lib/types'
 
 const tex = String.raw
+
+test('metadata resolves project names, spacing and logos without modifying title commands', () => {
+  const source = tex`\documentclass{article}
+\newcommand{\modelname}{\textbf{DemoV3}}
+\title{\vspace{-3mm}\centering\modelname{}:\\[-.25em]
+\raisebox{-.005\textheight}{\includegraphics[width=1cm]{logo.pdf}}A Scientific Report\vspace{-6mm}}
+\begin{document}\maketitle\end{document}`
+  const meta: PaperMeta = { id: 'test' }
+  const rows = prepareSegments(new Map([['paper.tex', source]]), [], meta, 'paper.tex').get('paper.tex')!
+  assert.equal(meta.title, 'DemoV3: A Scientific Report')
+  assert.ok(rows.some(r => r.kind === 'title' && r.origLatex?.includes(tex`\modelname{}`)))
+  for (const r of rows) assert.equal(source.slice(r.start, r.end), r.origLatex)
+  assert.equal(scanLatex(tex`\title{\begin{tcolorbox}[width=\textwidth]\color{red}New Results\end{tcolorbox}}`).title, 'New Results')
+  assert.equal(paperNames([tex`\def\model{$\pi_{0.5}$}`]).get('model'), 'π₀.₅')
+  assert.equal(paperNames([tex`\def\model{$\pi_{0.5} + 1$}`]).has('model'), false)
+})
+
+test('title math stays literal including braces and matrix line breaks', () => {
+  const formula = tex`$\begin{pmatrix}a & \color{blue}b \\ c & x_{i+1}\end{pmatrix}$`
+  const text = tex`Costs \$5:\\` + formula + tex`\\[2pt] Results \(\bm{w}\)`
+  assert.equal(scanLatex('\\title{' + text + '}').title, tex`Costs \$5: ` + formula + tex` Results \(\bm{w}\)`)
+  assert.equal(scanLatex(tex`\title{2021 Measurements\\[Dataset] and Findings}`).title, '2021 Measurements [Dataset] and Findings')
+})
+
+test('only the included title is used when the main file has no metadata', () => {
+  const sources = new Map([['draft.tex', tex`\title{Old Draft}`],
+    ['header.tex', tex`\title{The Final Work}`],
+    ['main.tex', tex`\input{header}\begin{document}\maketitle\end{document}`]])
+  const meta: PaperMeta = { id: 'test' }
+  prepareSegments(sources, [], meta, 'main.tex')
+  assert.equal(meta.title, 'The Final Work')
+  const supplied = { id: 'test', title: 'Title supplied by the archive' }
+  prepareSegments(sources, [], supplied, 'main.tex')
+  assert.equal(supplied.title, 'Title supplied by the archive')
+  sources.set('main.tex', tex`\input{header}\input{draft}\begin{document}\maketitle\end{document}`)
+  const ambiguous: PaperMeta = { id: 'test' }
+  prepareSegments(sources, [], ambiguous, 'main.tex')
+  assert.equal(ambiguous.title, undefined)
+})
+
+test('title footnotes stay editable but do not become part of either library heading', () => {
+  const source = tex`\title{Study of Markets\footnote{We thank the \textbf{committee} for $x_i$.}}`
+  const meta: PaperMeta = { id: 'test' }
+  const [row] = prepareSegments(new Map([['f.tex', source]]), [], meta, 'f.tex').get('f.tex')!
+  assert.equal(meta.title, 'Study of Markets')
+  assert.match(row.payload, /committee/)
+  const zhPayload = row.payload.replace('Study of Markets', '市场研究').replace('We thank the ', '感谢').replace('committee', '委员会')
+  assert.equal(translatedTitle({ ...row, zhPayload, zhText: '市场研究感谢委员会' }), '市场研究')
+  assert.equal(scanLatex(tex`\title{Extra Data\footnote[3]{Acknowledgement} and Policy}`).title, 'Extra Data and Policy')
+})
+
 test('teaser in a title wrapper only exposes a printed caption, including inline mathematics', () => {
   const source = tex`\documentclass{article}
 \begin{document}

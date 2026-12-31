@@ -3,7 +3,9 @@
 export const PATH_SCAN_REVISION = 3
 // Revision 4 also reads captions stored in invoked float definitions and
 // text in conditional camera-ready wrappers. File paths are unchanged.
-export const SCAN_REVISION = 4
+// Revision 5 adds journal front matter, declared prose wrappers and
+// selected etoolbox bodies that older scans could skip.
+export const SCAN_REVISION = 5
 
 /** 论文处理阶段。degraded 表示"只出双语对照，未出中文 PDF"。 */
 export type Stage =
@@ -132,6 +134,8 @@ export interface Segment {
   optionalCaption?: boolean
   runningTitle?: boolean
   id: number
+  /** Content hidden by a recognized template wrapper in older scans. */
+  templateText?: true
   /** 相对 srcDir 的文件路径 */
   file: string
   /** 在文件中的字符区间 [start, end) */

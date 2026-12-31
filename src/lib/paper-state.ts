@@ -1,4 +1,5 @@
 import { STAGE_LABEL } from './labels'
+import { displayTitle } from './latex/title'
 import { parseRecordId } from './paper-id'
 import type { LayoutReport, PaperState } from './types'
 
@@ -68,6 +69,17 @@ function readableLayout(report: LayoutReport): LayoutReport {
     ...(!valid ? { incomplete: '旧版排版记录不完整，可免费重新编译更新检查结果。' }
       : report.incomplete && { incomplete: report.incomplete }),
   }
+}
+
+// The home page never displays abstracts or full diagnostics. Send those
+// only when a paper is opened, especially while polling a large library.
+export function historyRecord(state: PaperState): PaperState {
+  const fields = pick(state, ['id', 'preview', 'preservePages', 'scanRevision', 'fallbackCount', 'pdfFallbackCount',
+    'compileOnly', 'stage', 'segmentTotal', 'segmentDone', 'compileRounds', 'warnings', 'pdfPath',
+    'createdAt', 'updatedAt', 'translation', 'pdfSource', 'layout'])
+  const meta = pick(state.meta, ['id', 'version', 'title', 'titleZh', 'authors', 'primaryClass'])
+  if (meta.title) meta.title = displayTitle(meta.title)
+  return { ...fields, meta, ...(state.error && { error: pick(state.error, ['code', 'message']) }) }
 }
 
 // Display-only metadata can be absent or take an older shape. Keep readable

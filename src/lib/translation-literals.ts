@@ -18,7 +18,7 @@ function key(number: string, exp: number) {
   return mantissa ? mantissa + 'e' + (digits.length - mantissa.length - fraction.length + exp) : ''
 }
 
-const english = /(?<![\w.\/+−–—-])(\d{1,24}(?:\.\d{1,18})?)(?:([kKMBT])|\s+(thousand|million|billion|trillion))(?=[ ~]+(parameters?|tokens?|images?(?!-text)|examples?|samples?|instances?|videos?|caption[s]?|pairs?|documents?|instructions?|observations?|trajectories|episodes?|sentences?|pages?|data|records?|entries|users?|points?|photos?|frames?|questions?|steps?|subsets?|datasets?|items?|texts?|words?|annotations?|(articles?|(?:training|validation|test(?:ing)?) (?:images?|sentences?)|individual images?|(?:(?:Chinese|English)(?:-only)? )?image-text pairs?|short videos?|synthetic captions?|webpages?|descriptions?|iterations?|FLOPs))\b)/g
+const english = /(?<![\w.\/+−–—-])(\d{1,24}(?:\.\d{1,18})?)(?:([kKMBT])|\s+(thousand|million|billion|trillion))(?=[ ~]+(parameters?|tokens?|images?(?!-text)|examples?|samples?|instances?|videos?|caption[s]?|pairs?|documents?|instructions?|observations?|trajectories|episodes?|sentences?|pages?|data|records?|entries|users?|points?|photos?|frames?|questions?|steps?|subsets?|datasets?|items?|texts?|words?|annotations?|(articles?|publicly available data|gradient[- ]calculation steps?|RGB (?:facial )?images?|(?:training|validation|test(?:ing)?) (?:images?|sentences?)|individual images?|(?:(?:Chinese|English)(?:-only)? )?image-text pairs?|short videos?|synthetic captions?|webpages?|descriptions?|iterations?|FLOPs))\b)/g
 const chinese = /(?<![\w.．\/+−–—﹣-])(\d{1,24}(?:\.\d{1,18})?)[ \t]*(万亿|千万|百万|亿|万)(?![十百千万亿\d.%％/+\-])/g
 const ordinals = 'first second third fourth fifth sixth seventh eighth ninth'.split(' ')
 const word = '(' + ordinals.join('|') + ')'
@@ -75,7 +75,13 @@ function pairUnit(language = '') {
 }
 const contextUnits = new Map<string, RegExp>([
   ['parameter', /^个?参数/], ['subset', /^(?:个|组)?子集/],
-  ['image', /^(?:张|幅|个)?(?:图像|图片|照片)/],
+  ['image', /^(?:张|幅|个)?(?:配有(?:替代文本|说明文字)的)?(?:图像|图片|照片)/],
+  ['publicly available data', /^(?:条|组|份|个)?(?:公开(?:可用|可获取)?|开放)的?数据/],
+  ['gradient-calculation step', /^(?:步梯度计算|(?:个)?梯度计算步骤?)/],
+  ['rgb image', /^(?:张|幅|个)?RGB\s*(?:图像|图片|照片)/i],
+  ['rgb facial image', /^(?:张|幅|个)?RGB\s*(?:人脸|面部)(?:图像|图片|照片)/i],
+  ['token', /^(?:个)?(?:词元|标记|令牌|tokens?\b)/i],
+  ['sample', /^(?:条|个|份)?样本/], ['example', /^(?:条|个)?(?:示例|样例)/],
   ['training image', /^(?:张|幅|个)?训练(?:集的?)?(?:图像|图片|照片)/],
   ['validation image', /^(?:张|幅|个)?验证(?:集的?)?(?:图像|图片|照片)/],
   ['test image', /^(?:张|幅|个)?测试(?:集的?)?(?:图像|图片|照片)/],
@@ -92,6 +98,39 @@ const contextUnits = new Map<string, RegExp>([
   ['webpage', /^(?:个|张)?网页/], ['description', /^(?:条|个|份)?描述/],
   ['iteration', /^(?:次|轮)?迭代/], ['flop', /^(?:次\s*)?(?:FLOPs?\b|浮点(?:运算|操作))/],
 ])
+
+// A paragraph can translate 40K to 4万 while retaining e.g. 16K tokens.
+// Align every amount in order, including unchanged terms. A number alone,
+// a model suffix or an unrelated noun cannot account for a missing count.
+function mixedCounts(source: string, reply: string, candidates: RegExpExecArray[], converted: RegExpExecArray[]) {
+  if (candidates.length <= converted.length || candidates.length > 64 || !sameMarkers(source, reply)) return
+  const original = /(?<![\w.．/+−–—﹣-])\d{1,24}(?:\.\d{1,18})?[kKMBT](?![A-Za-z\d./%％])/g
+  const kept = [...reply.matchAll(original)]
+  if (kept.length + converted.length !== candidates.length) return
+  const scaled = new Set(converted)
+  const ordered = [...converted, ...kept].sort((a, b) => a.index - b.index)
+  const required = []
+  for (const [i, target] of ordered.entries()) {
+    const input = candidates[i]
+    const prefix = reply.slice(0, target.index)
+    if (!sameMarkers(source.slice(0, input.index), prefix)) return
+    if (scaled.has(target)) {
+      required.push(input)
+      continue
+    }
+    const noun = countNoun(input)
+    const tail = reply.slice(target.index + target[0].length).trimStart()
+    const term = contextUnits.get(noun)?.exec(tail)?.[0]
+    if (input[0] !== target[0] || !term || rateSuffix.test(tail.slice(term.length)) ||
+        /(?:\d[,，]|[+＋－−–—﹣\-\/~至到负正])\s*$/.test(prefix)) return
+  }
+  return required
+}
+
+function countNoun(input: RegExpExecArray) {
+  return input[4].toLowerCase().replace(/s$/, '').replace(/^testing /, 'test ')
+    .replace('gradient calculation', 'gradient-calculation')
+}
 
 export function restoreCounts(source: string, reply: string): string {
   if (/\b[1234]D\b/.test(source) && /[一二三四]维/.test(reply)) {
@@ -113,7 +152,9 @@ export function restoreCounts(source: string, reply: string): string {
   // every conversion. Additional cases require a matching noun at each
   // quantity, and an explicit verb to distinguish scaling from an interval.
   const plain = candidates.filter(m => !m[5])
-  const from = plain.length === to.length ? plain : candidates
+  const plainMatch = plain.length === to.length && plain.every((m, i) =>
+    key(m[1], scales.get(m[2] || m[3])![0]) === key(to[i][1], scales.get(to[i][2])![0]))
+  const from = plainMatch ? plain : mixedCounts(source, reply, candidates, to) ?? candidates
   if (from.length !== to.length) return reply
   const bound = from !== plain || to.some(m => scaleVerb.test(reply.slice(0, m.index)))
   if (bound && !sameMarkers(source, reply)) return reply
@@ -129,7 +170,7 @@ export function restoreCounts(source: string, reply: string): string {
     const before = reply.slice(0, output.index)
     if (ambiguous.test(left)) return reply
     if (bound) {
-      const noun = input[4].toLowerCase().replace(/s$/, '').replace(/^testing /, 'test ')
+      const noun = countNoun(input)
       const after = reply.slice(output.index! + output[0].length).trimStart()
       if (/(?:\b(?:model|version|negative|minus)|\b[A-Za-z]+\d+)[ ~]*$/i.test(left)) return reply
       const term = contextUnits.get(noun)?.exec(after)?.[0] ??

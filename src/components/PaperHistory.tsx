@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { badgeClass, needsReview } from '@/lib/labels'
 import type { PaperState } from '@/lib/types'
 import { paperId, paperUrl } from '@/lib/paper-id'
@@ -9,7 +9,7 @@ import { validRecord } from '@/lib/paper-state'
 import { modelLabel } from '@/lib/models'
 import Icon from './Icon'
 import { latestRequest, paperActivity } from './paper-session'
-import { matchesHistory, statusText } from './reader-state'
+import { HISTORY_PAGE_SIZE, searchHistory, statusText } from './reader-state'
 
 type HistoryView = { papers: PaperState[]; unavailable: boolean; unreadable: number; knownRecords: boolean }
 
@@ -44,6 +44,7 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
   })
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
+  const [limit, setLimit] = useState(HISTORY_PAGE_SIZE)
   const [retry, setRetry] = useState(0)
   const active = papers.some(p => paperActivity(p) !== 'idle')
   useEffect(() => {
@@ -62,7 +63,7 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
         if (active) void refresh()
       }, 15000)
       try {
-        const r = await fetch('/api/papers', { signal, cache: 'no-store' })
+        const r = await fetch('/api/papers?view=summary', { signal, cache: 'no-store' })
         const data = r.ok ? await r.json() : null
         if (signal.aborted) return
         setHistory(last => refreshedHistory(last, data))
@@ -85,10 +86,7 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
       clearTimeout(timer)
     }
   }, [active, retry])
-  const needle = query.trim().toLowerCase()
-  const shown = papers.filter(p =>
-    matchesHistory(p, filter) &&
-    (!needle || [p.id, p.meta.titleZh, p.meta.title, ...p.meta.authors ?? []].join(' ').toLowerCase().includes(needle)))
+  const shown = useMemo(() => searchHistory(papers, query, filter), [papers, query, filter])
 
   return (
     <section className="history">
@@ -97,12 +95,12 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
         <div className="history-tools">
           <label className="search">
             <Icon name="search" size={16} />
-            <input type="search" placeholder="搜索标题、作者或编号" aria-label="搜索翻译记录" value={query}
-              onChange={e => setQuery(e.target.value)} />
+            <input type="search" placeholder="标题、作者、编号或链接" aria-label="搜索翻译记录" value={query}
+              onChange={e => { setQuery(e.target.value); setLimit(HISTORY_PAGE_SIZE) }} />
           </label>
           <label className="filter">
             <Icon name="filter" size={16} />
-            <select aria-label="按状态筛选" value={filter} onChange={e => setFilter(e.target.value)}>
+            <select aria-label="按状态筛选" value={filter} onChange={e => { setFilter(e.target.value); setLimit(HISTORY_PAGE_SIZE) }}>
               <option value="">全部状态</option>
               <option value="done">已完成</option>
               <option value="preview">试排样张</option>
@@ -120,11 +118,11 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
         <button className="text-btn" onClick={() => setRetry(n => n + 1)}>重新加载</button>
       </div>}
       {unavailable && !papers.length ? null : shown.length === 0 ? <div className="empty">
-        {papers.length ? <>没有符合条件的记录。<button className="text-btn" onClick={() => { setQuery(''); setFilter('') }}>清空筛选</button></>
+        {papers.length ? <>没有符合条件的记录。<button className="text-btn" onClick={() => { setQuery(''); setFilter(''); setLimit(HISTORY_PAGE_SIZE) }}>清空筛选</button></>
           : '暂无翻译记录。输入 arXiv 编号即可创建第一篇译本。'}
       </div> : (
         <div className="list">
-          {shown.map(p => {
+          {shown.slice(0, limit).map(p => {
             const details = (
               <>
                 <span className="row-icon"><Icon name="file" size={20} /></span>
@@ -134,7 +132,7 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
                     <span>{paperId(p.meta.id, p.meta.version)}</span>
                     {(p.preservePages || p.pdfSource) && <span>原页对照</span>}
                     {p.meta.primaryClass && <span>{p.meta.primaryClass}</span>}
-                    {!!p.segmentTotal && <span>{p.segmentTotal} 段</span>}
+                    {!!p.segmentTotal && <span>{p.stage === 'translating' && p.segmentDone + ' / '}{p.segmentTotal} 段</span>}
                     {p.translation && <span>{modelLabel(p.translation)}</span>}
                   </div>
                 </div>
@@ -147,13 +145,19 @@ export default function PaperHistory({ initial, initialUnreadable = 0, initialUn
             )
             return <article key={p.id} className="row">
               {unavailable ? <div className="row-link" aria-disabled="true">{details}</div>
-                : <Link href={paperUrl(p.id)} className="row-link">{details}</Link>}
+                : <Link href={paperUrl(p.id)} prefetch={false} className="row-link">{details}</Link>}
               {!unavailable && p.stage === 'done' && p.pdfPath && <a className="icon-btn quick-download"
                 aria-label={'下载 ' + paperId(p.meta.id, p.meta.version) + (p.preview ? ' 试排样张' : ' 中文 PDF')}
                 title={p.preview ? '下载试排样张' : '下载中文 PDF'}
                 href={`/api/papers/${encodeURIComponent(p.id)}/pdf?download=1&v=${encodeURIComponent(p.updatedAt)}`} download><Icon name="download" size={17} /></a>}
             </article>
           })}
+          {limit < shown.length && <div className="history-more">
+            <span aria-live="polite">已显示 {limit} / {shown.length} 篇</span>
+            <button type="button" className="text-btn" onClick={() => setLimit(n => n + HISTORY_PAGE_SIZE)}>
+              再显示 {Math.min(HISTORY_PAGE_SIZE, shown.length - limit)} 篇
+            </button>
+          </div>}
         </div>
       )}
     </section>

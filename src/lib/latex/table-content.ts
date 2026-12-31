@@ -24,14 +24,25 @@ export function readScaledTable(src: string, name: string, end: number) {
     if (!height) return
     at = argumentStart(s, height)
   }
-  if (s[at] !== '{' || !s.startsWith('\\begin', argumentStart(s, at + 1))) return
+  if (s[at] !== '{') return
+  // Some papers select spacing and type size *inside* the scaled box.
+  // Skip a bounded sequence of declarations with literal dimensions. Never
+  // pass those parameters or the surrounding box to the prose scanner.
+  const fill = /\\(?:(?:centering|footnotesize|small|scriptsize|tiny)\b|tablestyle\s*\{\s*(?:\d{1,3}(?:\.\d{1,3})?|\.\d{1,3})(?:pt|em|ex|mm)\s*\}\s*\{\s*(?:\d{1,2}(?:\.\d{1,3})?|\.\d{1,3})\s*\})/y
+  let tableAt = argumentStart(s, at + 1)
+  for (let i = 0; i < 6; i++) {
+    fill.lastIndex = tableAt
+    if (!fill.test(s)) break
+    tableAt = argumentStart(s, fill.lastIndex)
+  }
+  if (!s.startsWith('\\begin', tableAt)) return
   const body = readBraceGroup(s, at)
   if (!body || s[body.ce] !== '}') return
-  const content = visibleSource(s.slice(body.cs, body.ce)).trim()
+  const content = visibleSource(s.slice(tableAt, body.ce)).trim()
   const table = /^\\begin\s*\{(tabular[x*]?)\}([\s\S]*)\\end\s*\{\1\}$/.exec(content)
   if (!table || /#\d|\\(?:begin|end|def|newcommand|input|include|includegraphics)\b/.test(table[2]) ||
       promptExample.test(table[2])) return
-  return { cs: end + body.cs, ce: end + body.ce, end: end + body.end }
+  return { cs: end + tableAt, ce: end + body.ce, end: end + body.end }
 }
 
 /** Inspect prose only. These substitutions never enter the source or the

@@ -1,6 +1,7 @@
 import type { ReaderSegment } from './reader-state'
 import { readBraceGroup, skipSpaces } from '@/lib/latex/lex'
 import { renderFormula } from '@/lib/latex/render-math'
+import { displayTitle } from '@/lib/latex/title'
 
 const displaySources = new WeakMap<HTMLElement, string>()
 
@@ -14,7 +15,7 @@ export function rememberDisplay(element: HTMLElement | null, source: string) {
 // title or subtitle in the manuscript must still appear as a separate row.
 export function readerTitles(meta: { title?: string; titleZh?: string }, rows: ReaderSegment[]) {
   const title = rows.find(row => row.kind === 'title')
-  const en = meta.title?.trim() || title?.en
+  const en = displayTitle(meta.title ?? '') || title?.en
   const revised = title?.reviewed && title.status === 'done' && title.en.trim() === en?.trim() && title.zh?.trim()
   const zh = revised || meta.titleZh?.trim() || rows.find(row => row.kind === 'title' && row.zh && row.zh !== row.en)?.zh
   return { en, zh }

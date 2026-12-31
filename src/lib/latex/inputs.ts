@@ -148,7 +148,7 @@ function disabledDigitLine(text: string, start: number, end: number) {
 
 /** Preserve source offsets. Only a balanced, unambiguous conditional may
  * hide prose. A scanner must break a segment at each hidden range. */
-function ranges(text: string, exists?: FileExists) {
+function ranges(text: string, source: string, exists?: FileExists, exposed?: Range[]) {
   const hidden: Range[] = []
   const groupAt = groupReader(text)
   const stack: Array<{ start: number; end: number; yes?: boolean; other?: Range; uncertain?: boolean }> = []
@@ -176,8 +176,23 @@ function ranges(text: string, exists?: FileExists) {
       const value = exists.toggles.get(text.slice(flag.cs, flag.ce))
       if (value === undefined) continue
       const yes = groupAt(argumentStart(text, flag.end))
-      const no = yes && groupAt(argumentStart(text, yes.end))
-      if (!yes || !no) continue
+      if (!yes) continue
+      // A real blank line supplies a single \par token as the false
+      // argument. A group in the next paragraph is independent. Inspect
+      // original bytes here so a comment-only line cannot masquerade as \par.
+      if (/^[ \t]*\r?\n[ \t]*\r?\n/.test(source.slice(yes.end, yes.end + 256))) {
+        if (value) {
+          hidden.push({ start, end: yes.cs }, { start: yes.ce, end: yes.end })
+          exposed?.push({ start: yes.cs, end: yes.ce })
+          commands.lastIndex = yes.cs
+        } else {
+          hidden.push({ start, end: yes.end })
+          commands.lastIndex = yes.end
+        }
+        continue
+      }
+      const no = groupAt(argumentStart(text, yes.end))
+      if (!no) continue
       // With no hidden content, leave the word boundaries of already
       // translated paragraphs alone. A template may select the exact
       // same float opener in both branches to share its placement.
@@ -242,10 +257,10 @@ function ranges(text: string, exists?: FileExists) {
   return result
 }
 
-export function inactiveRanges(source: string, exists?: FileExists) {
+export function inactiveRanges(source: string, exists?: FileExists, exposed?: Range[]) {
   if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(source) &&
       !numericGuard.test(source) && !(exists?.toggles?.size && source.includes('\\iftoggle'))) return []
-  return ranges(visibleSource(source), exists)
+  return ranges(visibleSource(source), source, exists, exposed)
 }
 
 export function activeSource(source: string, exists?: FileExists) {
@@ -253,7 +268,7 @@ export function activeSource(source: string, exists?: FileExists) {
   if (!/\\(?:iftrue|iffalse|endinput|(?:Input)?IfFileExists)(?![A-Za-z@])/.test(text) &&
       !numericGuard.test(text) && !(exists?.toggles?.size && text.includes('\\iftoggle'))) return text
   let pos = 0, result = ''
-  for (const r of ranges(text, exists)) {
+  for (const r of ranges(text, source, exists)) {
     result += text.slice(pos, r.start) + text.slice(r.start, r.end).replace(/[^\r\n]/g, ' ')
     pos = r.end
   }
